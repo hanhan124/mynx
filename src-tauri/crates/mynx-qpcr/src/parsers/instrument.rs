@@ -4,6 +4,7 @@ use mynx_contracts::qpcr_run::{PlateFormat, RunDocument, TaskType, WellPosition}
 use mynx_contracts::task::MynxError;
 use quick_xml::events::Event;
 use quick_xml::Reader;
+use quick_xml::XmlVersion;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -107,7 +108,7 @@ fn parse_xml(name: &str, bytes: &[u8]) -> Result<Vec<ParsedWell>, String> {
                     let mut column = None;
                     for attribute in event.attributes().flatten() {
                         let key = local(attribute.key.as_ref());
-                        let value = attribute.unescape_value().map_err(|error| error.to_string())?.into_owned();
+                        let value = attribute.normalized_value(XmlVersion::Implicit1_0).map_err(|error| error.to_string())?.into_owned();
                         match key.as_str() { "id" | "well" | "position" | "name" => position = parse_position(&value), "row" => row = value.parse::<u8>().ok(), "column" | "col" => column = value.parse::<u8>().ok(), _ => {} }
                     }
                     parsed.position = position.or_else(|| match (row, column) { (Some(r), Some(c)) => WellPosition::new(r.saturating_sub(1), c.saturating_sub(1)), _ => None });
@@ -148,7 +149,7 @@ fn parse_point_attributes(well: &mut ParsedWell, tag: &str, event: &quick_xml::e
     let mut x = None; let mut y = None;
     for attribute in event.attributes().flatten() {
         let key = local(attribute.key.as_ref());
-        let Ok(value) = attribute.unescape_value() else { continue; };
+        let Ok(value) = attribute.normalized_value(XmlVersion::Implicit1_0) else { continue; };
         let number = value.parse::<f64>().ok();
         match key.as_str() { "cycle" | "temperature" | "temp" | "x" => x = number, "rfu" | "fluorescence" | "y" | "value" => y = number, "cq" | "ct" => well.cq = number.filter(|value| value.is_finite()), "channel" | "dye" => well.channel = value.into_owned(), _ => {} }
     }
