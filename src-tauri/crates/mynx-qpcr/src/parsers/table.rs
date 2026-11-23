@@ -30,7 +30,11 @@ pub fn parse_table(path: &str) -> Result<RunDocument, MynxError> {
         let position = well_col.and_then(|column| row.get(column)).and_then(|value| WellPosition::parse(value)).or_else(|| { let position = WellPosition { row: (next_position / 12) as u8, column: (next_position % 12) as u8 }; next_position += 1; Some(position) });
         let Some(position) = position else { continue; };
         let mut well = document.wells.iter().find(|item| item.position == position).cloned().unwrap_or_else(|| crate::run_document::empty_well(position));
-        if let Some(column) = cq_col { if let Some(value) = row.get(column).and_then(|value| parse_cq(value)) { well.cq_channels.insert(channel_col.and_then(|index| row.get(index)).filter(|value| !value.trim().is_empty()).cloned().unwrap_or_else(|| "default".into()), Some(value)); } }
+        if let Some(column) = cq_col {
+            let channel = channel_col.and_then(|index| row.get(index)).filter(|value| !value.trim().is_empty()).cloned().unwrap_or_else(|| "default".into());
+            let value = row.get(column).and_then(|value| parse_cq(value));
+            well.cq_channels.insert(channel, value);
+        }
         if let (Some(cycle), Some(rfu)) = (cycle_col.and_then(|column| row.get(column)).and_then(|value| value.parse::<f64>().ok()), rfu_col.and_then(|column| row.get(column)).and_then(|value| value.parse::<f64>().ok())) { well.amplification.push(mynx_contracts::qpcr_run::AmplificationPoint { cycle, rfu }); }
         if let (Some(temp), Some(rfu)) = (temp_col.and_then(|column| row.get(column)).and_then(|value| value.parse::<f64>().ok()), rfu_col.and_then(|column| row.get(column)).and_then(|value| value.parse::<f64>().ok())) { let raw = well.melt_curve.iter().map(|point| (point.temp_c, point.rfu)).chain(std::iter::once((temp, rfu))).collect::<Vec<_>>(); let (curve, peaks) = analyze_melt_curve(&raw, 0.0); well.melt_curve = curve; well.melt_peaks = peaks; }
         replace_well(&mut document, well);

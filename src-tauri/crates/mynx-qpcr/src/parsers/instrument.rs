@@ -66,7 +66,7 @@ fn parse_payloads(path: &str, instrument: &str, payloads: &[(String, Vec<u8>)]) 
     for item in parsed {
         let Some(position) = item.position else { continue; };
         let mut well = crate::run_document::empty_well(position);
-        if let Some(cq) = item.cq { well.cq_channels.insert(if item.channel.is_empty() { "default".into() } else { item.channel.clone() }, Some(cq)); }
+        well.cq_channels.insert(if item.channel.is_empty() { "default".into() } else { item.channel.clone() }, item.cq);
         well.amplification = item.amplification.into_iter().map(|(cycle, rfu)| mynx_contracts::qpcr_run::AmplificationPoint { cycle, rfu }).collect();
         let (curve, peaks) = analyze_melt_curve(&item.melt, 0.0);
         well.melt_curve = curve;
