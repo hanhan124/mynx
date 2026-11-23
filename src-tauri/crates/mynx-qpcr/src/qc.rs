@@ -14,6 +14,8 @@ fn finding_id(category: QcCategory, positions: &[WellPosition]) -> String {
 pub fn diagnostics(document: &RunDocument, config: QcConfig) -> QcReport {
     let mut findings = Vec::new();
     let mut groups: BTreeMap<(String, String), Vec<&WellData>> = BTreeMap::new();
+    let mut target_tms: BTreeMap<String, Vec<(WellPosition, f64)>> = BTreeMap::new();
+    let mut reference_cqs: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     for well in &document.wells {
         let Some(assignment) = document.assignments.wells.get(&well.position.label()) else { continue; };
         if assignment.excluded || assignment.sample_name.is_empty() || assignment.target_name.is_empty() { continue; }
@@ -21,6 +23,12 @@ pub fn diagnostics(document: &RunDocument, config: QcConfig) -> QcReport {
             if well.cq_channels.values().any(|cq| cq.is_some()) {
                 findings.push(QcFinding { id: finding_id(QcCategory::NtcAmplification, &[well.position]), level: QcLevel::Error, category: QcCategory::NtcAmplification, wells: vec![well.position], message: format!("{} 检测到 NTC 扩增", well.position.label()), details: BTreeMap::from([(String::from("position"), json!(well.position.label()))]).into_iter().collect(), suggested_action: "review".into(), user_confirmed: false });
             }
+        }
+        if let Some(tm) = well.melt_peaks.iter().find(|peak| peak.is_primary).map(|peak| peak.temp_c) {
+            target_tms.entry(assignment.target_name.clone()).or_default().push((well.position, tm));
+        }
+        if assignment.is_reference_gene {
+            if let Some(cq) = well.cq_channels.values().find_map(|value| *value) { reference_cqs.entry(assignment.target_name.clone()).or_default().push(cq); }
         }
         groups.entry((assignment.sample_name.clone(), assignment.target_name.clone())).or_default().push(well);
         if let Some(cq) = well.cq_channels.values().find_map(|value| *value) {
@@ -51,10 +59,26 @@ pub fn diagnostics(document: &RunDocument, config: QcConfig) -> QcReport {
             findings.push(QcFinding { id: finding_id(QcCategory::MeltCurveAnomaly, &[well.position]), level: QcLevel::Warning, category: QcCategory::MeltCurveAnomaly, wells: vec![well.position], message: format!("{} 熔解曲线检测到 {} 个峰", well.position.label(), peaks.len()), details: BTreeMap::from([(String::from("peakCount"), json!(peaks.len()))]).into_iter().collect(), suggested_action: "review".into(), user_confirmed: false });
         }
     }
+    for (target, values) in &target_tms {
+        let mut temperatures = values.iter().map(|(_, temperature)| *temperature).collect::<Vec<_>>();
+        let Some(center) = median(&mut temperatures) else { continue; };
+        for (position, temperature) in values {
+            let deviation = (temperature - center).abs();
+            if deviation > config.tm_deviation_c {
+                findings.push(QcFinding { id: finding_id(QcCategory::MeltCurveAnomaly, &[*position]), level: QcLevel::Warning, category: QcCategory::MeltCurveAnomaly, wells: vec![*position], message: format!("{} 的 {} Tm {:.1}°C 偏离同靶标中位数 {:.1}°C", position.label(), target, temperature, center), details: BTreeMap::from([(String::from("tm"), json!(temperature)), (String::from("medianTm"), json!(center)), (String::from("deviation"), json!(deviation))]).into_iter().collect(), suggested_action: "exclude".into(), user_confirmed: false });
+            }
+        }
+    }
+    let reference_gene_recommendation = reference_cqs.iter().filter_map(|(target, values)| {
+        if values.len() < 2 { return None; }
+        let mean = values.iter().sum::<f64>() / values.len() as f64;
+        let variance = values.iter().map(|value| (value - mean).powi(2)).sum::<f64>() / (values.len() - 1) as f64;
+        Some((variance.sqrt(), target.clone()))
+    }).min_by(|left, right| left.0.total_cmp(&right.0)).map(|(_, target)| target);
     let excluded = document.assignments.wells.values().filter(|assignment| assignment.excluded).count() as u32;
     let warnings = findings.iter().filter(|finding| finding.level == QcLevel::Warning).count() as u32;
     let errors = findings.iter().filter(|finding| finding.level == QcLevel::Error).count() as u32;
-    QcReport { v: mynx_contracts::WIRE_VERSION, timestamp: chrono_like_now(), findings, summary: QcSummary { total_wells: document.wells.len() as u32, excluded_wells: excluded, warnings, errors, reference_gene_recommendation: None } }
+    QcReport { v: mynx_contracts::WIRE_VERSION, timestamp: chrono_like_now(), findings, summary: QcSummary { total_wells: document.wells.len() as u32, excluded_wells: excluded, warnings, errors, reference_gene_recommendation } }
 }
 
 fn chrono_like_now() -> String {
