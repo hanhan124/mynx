@@ -11,6 +11,7 @@
 pub mod charts;
 pub mod image;
 pub mod qpcr;
+pub mod qpcr_run;
 pub mod r;
 pub mod rnaseq;
 pub mod settings;

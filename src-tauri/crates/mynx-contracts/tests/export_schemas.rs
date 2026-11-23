@@ -4,6 +4,7 @@
 
 use mynx_contracts::charts::ChartRunEvent;
 use mynx_contracts::image::ConvertEvent;
+use mynx_contracts::qpcr_run::{QcReport, RunDocument};
 use mynx_contracts::rnaseq::RnaSeqConfig;
 use mynx_contracts::settings::SettingsDoc;
 use mynx_contracts::task::{LogLine, MynxError, TaskRecord};
@@ -66,7 +67,11 @@ fn export_json_schemas() {
             write_doc(
                 "result.schema.json",
                 "Mynx results",
-                vec![("logLine", schema_value::<LogLine>())],
+                vec![
+                    ("logLine", schema_value::<LogLine>()),
+                    ("runDocument", schema_value::<RunDocument>()),
+                    ("qcReport", schema_value::<QcReport>()),
+                ],
             );
         })
         .expect("spawn worker")

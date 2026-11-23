@@ -19,10 +19,17 @@ pub mod charts;
 mod jsval;
 mod sheet;
 mod transform;
+pub mod curve;
+pub mod parsers;
+pub mod qc;
+pub mod run_document;
 
 pub use audit::audit;
 pub use calculate::calculate;
 pub use charts::inject_charts;
 pub use transform::transform;
+pub use parsers::{parse_eds, parse_pcrd, parse_rdml, parse_run_file, parse_table};
+pub use qc::{apply_findings, diagnostics};
+pub use run_document::export_to_sheet;
 
 pub use mynx_contracts::task::MynxError;

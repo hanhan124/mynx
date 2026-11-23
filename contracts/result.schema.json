@@ -41,5 +41,569 @@
         ]
       }
     }
+  },
+  "runDocument": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "RunDocument",
+    "type": "object",
+    "properties": {
+      "v": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0,
+        "default": 1
+      },
+      "metadata": {
+        "$ref": "#/$defs/RunMetadata"
+      },
+      "plate": {
+        "$ref": "#/$defs/PlateFormat"
+      },
+      "wells": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/WellData"
+        }
+      },
+      "assignments": {
+        "$ref": "#/$defs/WellAssignments"
+      },
+      "qcReport": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/QcReport"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "required": [
+      "metadata",
+      "plate",
+      "wells",
+      "assignments"
+    ],
+    "$defs": {
+      "RunMetadata": {
+        "type": "object",
+        "properties": {
+          "instrument": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sourceFile": {
+            "type": "string"
+          },
+          "runDate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "softwareVersion": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "sourceFile",
+          "warnings"
+        ]
+      },
+      "PlateFormat": {
+        "type": "string",
+        "enum": [
+          "wells96",
+          "wells384"
+        ]
+      },
+      "WellData": {
+        "type": "object",
+        "properties": {
+          "position": {
+            "$ref": "#/$defs/WellPosition"
+          },
+          "cqChannels": {
+            "type": "object",
+            "additionalProperties": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            }
+          },
+          "amplification": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/AmplificationPoint"
+            }
+          },
+          "meltCurve": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/MeltPoint"
+            }
+          },
+          "meltPeaks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/MeltPeak"
+            }
+          }
+        },
+        "required": [
+          "position",
+          "cqChannels",
+          "amplification",
+          "meltCurve",
+          "meltPeaks"
+        ]
+      },
+      "WellPosition": {
+        "type": "object",
+        "properties": {
+          "row": {
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "column": {
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255
+          }
+        },
+        "required": [
+          "row",
+          "column"
+        ]
+      },
+      "AmplificationPoint": {
+        "type": "object",
+        "properties": {
+          "cycle": {
+            "type": "number",
+            "format": "double"
+          },
+          "rfu": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "required": [
+          "cycle",
+          "rfu"
+        ]
+      },
+      "MeltPoint": {
+        "type": "object",
+        "properties": {
+          "tempC": {
+            "type": "number",
+            "format": "double"
+          },
+          "rfu": {
+            "type": "number",
+            "format": "double"
+          },
+          "derivative": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          }
+        },
+        "required": [
+          "tempC",
+          "rfu"
+        ]
+      },
+      "MeltPeak": {
+        "type": "object",
+        "properties": {
+          "tempC": {
+            "type": "number",
+            "format": "double"
+          },
+          "height": {
+            "type": "number",
+            "format": "double"
+          },
+          "isPrimary": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "tempC",
+          "height",
+          "isPrimary"
+        ]
+      },
+      "WellAssignments": {
+        "type": "object",
+        "properties": {
+          "wells": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/$defs/WellAssignment"
+            }
+          },
+          "templateName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "wells"
+        ]
+      },
+      "WellAssignment": {
+        "type": "object",
+        "properties": {
+          "sampleName": {
+            "type": "string"
+          },
+          "targetName": {
+            "type": "string"
+          },
+          "taskType": {
+            "$ref": "#/$defs/TaskType"
+          },
+          "isReferenceGene": {
+            "type": "boolean"
+          },
+          "isCalibratorSample": {
+            "type": "boolean"
+          },
+          "excluded": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sampleName",
+          "targetName",
+          "taskType",
+          "isReferenceGene",
+          "isCalibratorSample",
+          "excluded"
+        ]
+      },
+      "TaskType": {
+        "type": "string",
+        "enum": [
+          "unknown",
+          "standard",
+          "ntc",
+          "positive"
+        ]
+      },
+      "QcReport": {
+        "type": "object",
+        "properties": {
+          "v": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "string"
+          },
+          "findings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/QcFinding"
+            }
+          },
+          "summary": {
+            "$ref": "#/$defs/QcSummary"
+          }
+        },
+        "required": [
+          "v",
+          "timestamp",
+          "findings",
+          "summary"
+        ]
+      },
+      "QcFinding": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "level": {
+            "$ref": "#/$defs/QcLevel"
+          },
+          "category": {
+            "$ref": "#/$defs/QcCategory"
+          },
+          "wells": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/WellPosition"
+            }
+          },
+          "message": {
+            "type": "string"
+          },
+          "details": {
+            "type": [
+              "object",
+              "array",
+              "string",
+              "number",
+              "boolean",
+              "null"
+            ]
+          },
+          "suggestedAction": {
+            "type": "string"
+          },
+          "userConfirmed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "level",
+          "category",
+          "wells",
+          "message",
+          "details",
+          "suggestedAction",
+          "userConfirmed"
+        ]
+      },
+      "QcLevel": {
+        "type": "string",
+        "enum": [
+          "info",
+          "warning",
+          "error"
+        ]
+      },
+      "QcCategory": {
+        "type": "string",
+        "enum": [
+          "replicateOutlier",
+          "meltCurveAnomaly",
+          "ntcAmplification",
+          "lowAbundance",
+          "referenceGeneStability"
+        ]
+      },
+      "QcSummary": {
+        "type": "object",
+        "properties": {
+          "totalWells": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "excludedWells": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "warnings": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "errors": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "referenceGeneRecommendation": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "totalWells",
+          "excludedWells",
+          "warnings",
+          "errors"
+        ]
+      }
+    }
+  },
+  "qcReport": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "QcReport",
+    "type": "object",
+    "properties": {
+      "v": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0
+      },
+      "timestamp": {
+        "type": "string"
+      },
+      "findings": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/QcFinding"
+        }
+      },
+      "summary": {
+        "$ref": "#/$defs/QcSummary"
+      }
+    },
+    "required": [
+      "v",
+      "timestamp",
+      "findings",
+      "summary"
+    ],
+    "$defs": {
+      "QcFinding": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "level": {
+            "$ref": "#/$defs/QcLevel"
+          },
+          "category": {
+            "$ref": "#/$defs/QcCategory"
+          },
+          "wells": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/WellPosition"
+            }
+          },
+          "message": {
+            "type": "string"
+          },
+          "details": {
+            "type": [
+              "object",
+              "array",
+              "string",
+              "number",
+              "boolean",
+              "null"
+            ]
+          },
+          "suggestedAction": {
+            "type": "string"
+          },
+          "userConfirmed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "level",
+          "category",
+          "wells",
+          "message",
+          "details",
+          "suggestedAction",
+          "userConfirmed"
+        ]
+      },
+      "QcLevel": {
+        "type": "string",
+        "enum": [
+          "info",
+          "warning",
+          "error"
+        ]
+      },
+      "QcCategory": {
+        "type": "string",
+        "enum": [
+          "replicateOutlier",
+          "meltCurveAnomaly",
+          "ntcAmplification",
+          "lowAbundance",
+          "referenceGeneStability"
+        ]
+      },
+      "WellPosition": {
+        "type": "object",
+        "properties": {
+          "row": {
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "column": {
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255
+          }
+        },
+        "required": [
+          "row",
+          "column"
+        ]
+      },
+      "QcSummary": {
+        "type": "object",
+        "properties": {
+          "totalWells": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "excludedWells": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "warnings": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "errors": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "referenceGeneRecommendation": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "totalWells",
+          "excludedWells",
+          "warnings",
+          "errors"
+        ]
+      }
+    }
   }
 }

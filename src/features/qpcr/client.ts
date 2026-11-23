@@ -10,6 +10,9 @@ import type { QpcrAuditResult } from "../../lib/contracts/generated/qpcr/QpcrAud
 import type { SheetSnapshot } from "../../lib/contracts/generated/qpcr/SheetSnapshot.js";
 import type { TransformResult } from "../../lib/contracts/generated/qpcr/TransformResult.js";
 import type { WorkbookPatch } from "../../lib/contracts/generated/qpcr/WorkbookPatch.js";
+import type { QcConfig } from "../../lib/contracts/generated/qpcr_run/QcConfig.js";
+import type { QcReport } from "../../lib/contracts/generated/qpcr_run/QcReport.js";
+import type { RunDocument } from "../../lib/contracts/generated/qpcr_run/RunDocument.js";
 import type { LogLine } from "../../lib/contracts/generated/task/LogLine.js";
 import type {
   ApplyPatchResult,
@@ -283,6 +286,26 @@ export function qpcrCalculate(request: CalcRequest): Promise<CalcResult> {
 
 export function qpcrInjectCharts(request: ChartInjectionRequest): Promise<boolean> {
   return call("qpcr_inject_charts", { request });
+}
+
+/** Imports an instrument archive or a qPCR result table into RunDocument. */
+export function qpcrParseRunFile(path: string): Promise<RunDocument> {
+  return call("qpcr_parse_run_file", { path });
+}
+
+/** Bridges edited wells into the legacy Target/Sample/Cq transform input. */
+export function qpcrExportRunToTable(document: RunDocument, channel?: string): Promise<SheetSnapshot> {
+  return call("qpcr_export_run_to_table", { document, channel: channel ?? null });
+}
+
+/** Computes explainable QC suggestions without mutating the run. */
+export function qpcrRunQcDiagnostics(document: RunDocument, config?: QcConfig): Promise<QcReport> {
+  return call("qpcr_run_qc_diagnostics", { document, config: config ?? null });
+}
+
+/** Applies only user-confirmed QC finding ids to the editable assignments. */
+export function qpcrApplyQcSuggestions(document: RunDocument, findingIds: string[]): Promise<RunDocument> {
+  return call("qpcr_apply_qc_suggestions", { document, findingIds });
 }
 
 /**

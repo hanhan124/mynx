@@ -6,6 +6,7 @@ pub mod charts;
 pub mod chat;
 pub mod image;
 pub mod qpcr;
+pub mod qpcr_run;
 pub mod r_runtime;
 pub mod rnaseq;
 pub mod settings;
