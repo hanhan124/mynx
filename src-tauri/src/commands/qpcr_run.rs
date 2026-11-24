@@ -4,7 +4,8 @@ use mynx_contracts::qpcr::SheetSnapshot;
 use mynx_contracts::qpcr_run::{
     PlateFormat, QcConfig, QcReport, RunCalculation, RunDocument, RunTableMapping, RunTablePreview,
 };
-use mynx_contracts::task::{MynxError, TaskKind};
+use mynx_contracts::task::{ErrorCode, MynxError, TaskKind};
+use std::path::Path;
 use tauri::{ipc::Channel, AppHandle, State};
 use tauri_plugin_fs::FsExt;
 
@@ -23,6 +24,38 @@ pub async fn qpcr_parse_run_file(
         mynx_qpcr::parsers::parse_run_plate(&path, run_index.unwrap_or(0))
     })
     .await
+}
+
+#[tauri::command]
+pub async fn qpcr_save_cfx_run_file(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    document: RunDocument,
+    path: String,
+    on_started: Channel<u64>,
+) -> Result<(), MynxError> {
+    if !app.fs_scope().is_allowed(&path) {
+        return Err(MynxError::validation("请选择要保存的 CFX PCRD 文件路径。"));
+    }
+    let job = state.jobs.start(TaskKind::QpcrExcel, "qPCR CFX save");
+    let _ = on_started.send(job.id);
+    let token = job.token.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        mynx_qpcr::export::cfx_pcrd::export_cfx_pcrd_with_cancel(
+            &document,
+            Path::new(&path),
+            || token.is_cancelled(),
+        )
+    })
+    .await
+    .map_err(|error| MynxError::internal(error.to_string()))
+    .and_then(|result| result);
+    match &result {
+        Ok(()) => job.succeed(),
+        Err(error) if error.code == ErrorCode::Cancelled => job.mark_cancelled(),
+        Err(error) => job.fail(error.message.clone()),
+    }
+    result
 }
 
 #[tauri::command]

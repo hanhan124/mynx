@@ -38,6 +38,9 @@
 | Excel 原生图表（chart XML 注入、chartColor 颜色、errBars） | Rust zip + XML 移植（chart-xml.ts 1:1） | 输出 XML 对比 |
 | qpcr_plot_runner.R 参数（QpcrPlotRunConfig ~60 字段） | 同一 JSON（Rust 类型生成 TS 绑定） | 兼容 |
 | Rscript 检测 / 依赖安装入口 / 取消 / ASCII 输入副本 | Rust 运行器（行为逐行对齐） | 兼容 |
+| Bio-Rad CFX `.pcrd` 原始数据与孔板修改 | 读取标准加密容器；写回样本名、生物学分组、靶标、角色、对照组/内参标记和排除状态；同步靶标分析集合，保留原复孔编号及原始 `runData`，回读校验后原子写回/另存 | CFX Maestro 重开并成功重算验证；受监管/用户密码保护文件拒绝写回 |
+| CFX `.pcrd` 计算 Cq | 原生文件只含原始读数与分析参数，未持久化软件计算的 Cq；Mynx 需导入 CFX Cq 导出表计算 ΔΔCt | 不以近似曲线阈值冒充仪器 Cq |
+| Thermo/ABI `.eds` 与 RDML 原生写回 | 当前解析到 RunDocument，但不写回原生容器 | 只读；另存 Mynx JSON 模板或标准结果表 |
 
 ## RNA-seq
 

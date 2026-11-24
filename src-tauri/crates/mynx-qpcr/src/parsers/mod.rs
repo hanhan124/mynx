@@ -2,6 +2,7 @@
 //! RunDocument, with warnings retained in metadata for traceability.
 
 mod instrument;
+mod cfx_pcrd;
 mod standard;
 mod table;
 

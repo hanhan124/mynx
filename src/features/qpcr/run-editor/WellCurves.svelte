@@ -45,6 +45,7 @@
   <div class="flex flex-wrap items-center gap-2">
     <strong class="text-callout">{wellLabel(well.position)}</strong>
     {#if assignment?.sampleName}<span class="mynx-truncate text-footnote" title={assignment.sampleName}>{assignment.sampleName}</span>{/if}
+    {#if assignment?.biologicalGroup}<span class="mynx-truncate text-footnote text-text-secondary" title={assignment.biologicalGroup}>{assignment.biologicalGroup}</span>{/if}
     {#if channels.length}
       <label class="flex items-center gap-2 text-footnote">
         {t("qpcr.runChannel")}

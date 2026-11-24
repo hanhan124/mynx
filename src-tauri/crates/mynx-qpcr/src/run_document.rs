@@ -38,6 +38,7 @@ pub fn blank_document(plate: PlateFormat, source_file: String) -> RunDocument {
                 WellAssignment {
                     sample_name: String::new(),
                     target_name: String::new(),
+                    biological_group: String::new(),
                     task_type: mynx_contracts::qpcr_run::TaskType::Unknown,
                     is_reference_gene: false,
                     is_calibrator_sample: false,
@@ -110,6 +111,7 @@ pub fn resize_plate(document: RunDocument, plate: PlateFormat) -> Result<RunDocu
 fn empty_assignment(value: &WellAssignment) -> bool {
     value.sample_name.is_empty()
         && value.target_name.is_empty()
+        && value.biological_group.is_empty()
         && value.channel_targets.is_empty()
         && value.task_type == TaskType::Unknown
         && !value.excluded

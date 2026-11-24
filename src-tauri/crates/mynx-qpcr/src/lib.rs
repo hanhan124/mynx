@@ -20,6 +20,7 @@ mod jsval;
 mod sheet;
 mod transform;
 pub mod curve;
+pub mod export;
 pub mod parsers;
 pub mod qc;
 pub mod run_document;

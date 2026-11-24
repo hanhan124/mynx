@@ -151,7 +151,7 @@
           {#each Array(columns) as _, column (column)}
             {@const position = { row, column }}
             {@const label = wellLabel(position)}
-            {@const details = [assignments[label]?.sampleName, assignments[label]?.targetName,
+            {@const details = [assignments[label]?.sampleName, assignments[label]?.biologicalGroup, assignments[label]?.targetName,
               assignments[label]?.excluded && t("qpcr.excludeWells")].filter(Boolean).join(" · ")}
             <td role="gridcell" aria-selected={selection.has(label)}>
               <button type="button" data-cell={label} tabindex={focus === label ? 0 : -1}

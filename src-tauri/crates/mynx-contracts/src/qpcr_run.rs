@@ -156,6 +156,9 @@ pub enum TaskType {
 pub struct WellAssignment {
     pub sample_name: String,
     pub target_name: String,
+    #[schemars(description = "Optional biological group used by instrument formats such as CFX.")]
+    #[serde(default)]
+    pub biological_group: String,
     pub task_type: TaskType,
     pub is_reference_gene: bool,
     pub is_calibrator_sample: bool,

@@ -20,7 +20,7 @@ const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const FALLBACK: &str = "请在仪器软件中导出 RDML（保留曲线）或 CSV/Excel 结果表。";
 
 pub fn parse_pcrd(path: &str) -> Result<RunDocument, MynxError> {
-    parse_xml_export(path, "Bio-Rad")
+    super::cfx_pcrd::parse_pcrd(path)
 }
 
 pub(super) fn parse_xml_export(path: &str, instrument: &str) -> Result<RunDocument, MynxError> {

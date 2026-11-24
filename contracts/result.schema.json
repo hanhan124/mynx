@@ -370,6 +370,11 @@
           "targetName": {
             "type": "string"
           },
+          "biologicalGroup": {
+            "description": "Optional biological group used by instrument formats such as CFX.",
+            "type": "string",
+            "default": ""
+          },
           "taskType": {
             "$ref": "#/$defs/TaskType"
           },

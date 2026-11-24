@@ -1,14 +1,17 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { open, save } from "@tauri-apps/plugin-dialog";
+  import { CommandError, tasksCancel } from "../../../app/tauri.js";
   import { t, localizeErrorMessage } from "../../../app/i18n.svelte";
   import { app, pushToast } from "../../../app/state.svelte";
   import type { PlateFormat } from "../../../lib/contracts/generated/qpcr_run/PlateFormat.js";
   import type { RunPlateTemplate } from "../../../lib/contracts/generated/qpcr_run/RunPlateTemplate.js";
+  import type { RunDocument } from "../../../lib/contracts/generated/qpcr_run/RunDocument.js";
   import type { TaskType } from "../../../lib/contracts/generated/qpcr_run/TaskType.js";
   import type { WellAssignment } from "../../../lib/contracts/generated/qpcr_run/WellAssignment.js";
   import {
     qpcrApplyPlateTemplate, qpcrApplyQcSuggestions, qpcrResizePlate, qpcrRunQcDiagnostics,
-    readFileBytes, writeFileBytes, QPCR_WIRE_VERSION,
+    qpcrSaveCfxRunFile, readFileBytes, writeFileBytes, QPCR_WIRE_VERSION,
   } from "../client.js";
   import { baseName } from "../state.svelte.js";
   import { type RunEditorState, applyAssignment, commitChange, undo, redo, wellLabel } from "./state.svelte.js";
@@ -20,6 +23,7 @@
   let role = $state<TaskType | "">("");
   let sample = $state("");
   let target = $state("");
+  let biologicalGroup = $state("");
   let colorMode = $state<"sample" | "target" | "qc">("qc");
   let reference = $state<boolean | null>(null);
   let calibrator = $state<boolean | null>(null);
@@ -28,16 +32,32 @@
   let qcPhase = $state<"idle" | "running" | "success" | "error">("idle");
   let plateAction = $state(false);
   let plateError = $state("");
+  let nativeSavePhase = $state<"idle" | "running" | "success" | "error" | "cancelled">("idle");
+  let nativeSaveJob = $state<number | null>(null);
+  let nativeSaveError = $state("");
+  let nativeFilePath = $state("");
+  let savedDocument = $state.raw<RunDocument | null>(null);
+  $effect(() => {
+    if (savedDocument === null) {
+      untrack(() => {
+        nativeFilePath = editor.document.metadata.sourceFile;
+        savedDocument = editor.document;
+      });
+    }
+  });
   const qcReport = $derived(editor.document.qcReport);
+  const isCfxRun = $derived(editor.document.metadata.sourceFile.toLowerCase().endsWith(".pcrd"));
+  const hasUnsavedNativeChanges = $derived(savedDocument !== null && editor.document !== savedDocument);
   const pendingExclusions = $derived(qcReport?.findings.filter((finding) =>
     finding.suggestedAction === "exclude" && !finding.userConfirmed) ?? []);
   const selectedWell = $derived(editor.document.wells.find((well) => editor.selectedWells.at(-1) === wellLabel(well.position)) ?? null);
   const canAssign = $derived(editor.selectedWells.length > 0 &&
-    (sample.trim() || target.trim() || role || reference !== null || calibrator !== null));
+    (sample.trim() || target.trim() || biologicalGroup.trim() || role || reference !== null || calibrator !== null));
 
   function assign(): void {
     const patch: Partial<WellAssignment> = {};
     if (sample.trim()) patch.sampleName = sample;
+    if (biologicalGroup.trim()) patch.biologicalGroup = biologicalGroup;
     if (target.trim()) {
       patch.targetName = target;
       patch.channelTargets = {};
@@ -137,7 +157,7 @@
       const wells: typeof assignments.wells = {};
       for (const [label, assignment] of Object.entries(assignments.wells)) {
         if (assignment && (assignment.sampleName || assignment.targetName || assignment.taskType !== "unknown" ||
-          assignment.isReferenceGene || assignment.isCalibratorSample || Object.keys(assignment.channelTargets ?? {}).length)) {
+          assignment.biologicalGroup || assignment.isReferenceGene || assignment.isCalibratorSample || Object.keys(assignment.channelTargets ?? {}).length)) {
           wells[label] = { ...assignment, excluded: false };
         }
       }
@@ -151,6 +171,45 @@
       showPlateError(error);
     } finally {
       plateAction = false;
+    }
+  }
+
+  async function saveCfxRun(): Promise<void> {
+    if (nativeSavePhase === "running") return;
+    const sourceDocument = editor.document;
+    nativeSavePhase = "running";
+    nativeSaveError = "";
+    nativeSaveJob = null;
+    try {
+      const path = await save({
+        defaultPath: nativeFilePath,
+        filters: [{ name: "Bio-Rad CFX PCRD", extensions: ["pcrd"] }],
+      });
+      if (!path) {
+        nativeSavePhase = "idle";
+        return;
+      }
+      const source = {
+        ...sourceDocument,
+        metadata: { ...sourceDocument.metadata, sourceFile: nativeFilePath },
+      };
+      await qpcrSaveCfxRunFile(source, path, (id) => (nativeSaveJob = id));
+      nativeFilePath = path;
+      const saved = { ...sourceDocument, metadata: { ...sourceDocument.metadata, sourceFile: path } };
+      if (editor.document === sourceDocument) editor.document = saved;
+      savedDocument = saved;
+      nativeSavePhase = "success";
+      pushToast("success", t("qpcr.nativeSaved"));
+    } catch (error) {
+      if (error instanceof CommandError && error.code === "cancelled") {
+        nativeSavePhase = "cancelled";
+        return;
+      }
+      nativeSavePhase = "error";
+      const message = error instanceof Error ? error.message : String(error);
+      nativeSaveError = localizeErrorMessage(message, app.language) || message;
+    } finally {
+      nativeSaveJob = null;
     }
   }
 </script>
@@ -171,8 +230,17 @@
   <div class="flex flex-wrap gap-2">
     <button type="button" class="mynx-btn" disabled={plateAction} onclick={() => void useTemplate()}>{t("qpcr.importTemplate")}</button>
     <button type="button" class="mynx-btn" disabled={plateAction} onclick={() => void saveTemplate()}>{t("qpcr.exportTemplate")}</button>
+    {#if isCfxRun}
+      <button type="button" class="mynx-btn" disabled={nativeSavePhase === "running"} onclick={() => void saveCfxRun()}>{t("qpcr.saveCfxRun")}</button>
+      {#if nativeSavePhase === "running" && nativeSaveJob !== null}
+        <button type="button" class="mynx-btn" onclick={() => void tasksCancel(nativeSaveJob!)}>{t("qpcr.rawImportCancel")}</button>
+      {/if}
+      <span class="self-center text-footnote text-text-secondary">{hasUnsavedNativeChanges ? t("qpcr.nativeUnsaved") : t("qpcr.nativeSavedState")}</span>
+    {/if}
   </div>
   {#if plateError}<p class="text-footnote text-danger" role="alert">{t("qpcr.plateActionError", { detail: plateError })}</p>{/if}
+  {#if isCfxRun}<p class="text-footnote text-text-secondary">{t("qpcr.nativeSaveHint")}</p>{/if}
+  {#if nativeSavePhase === "error"}<p class="text-footnote text-danger" role="alert">{t("qpcr.nativeSaveFailed", { detail: nativeSaveError })}</p>{/if}
   {#if editor.document.metadata.warnings.length}
     <details class="text-footnote text-text-secondary">
       <summary>{t("qpcr.runWarnings")} ({editor.document.metadata.warnings.length})</summary>
@@ -185,6 +253,7 @@
   <fieldset class="grid gap-2 sm:grid-cols-3" disabled={plateAction || !editor.selectedWells.length}>
     <legend class="text-callout">{t("qpcr.batchAssignment")}</legend>
     <input class="mynx-input" bind:value={sample} placeholder={t("qpcr.sample")} aria-label={t("qpcr.sample")} />
+    <input class="mynx-input" bind:value={biologicalGroup} placeholder={t("qpcr.biologicalGroup")} aria-label={t("qpcr.biologicalGroup")} />
     <input class="mynx-input" bind:value={target} placeholder={t("qpcr.target")} aria-label={t("qpcr.target")} />
     <select class="mynx-input" bind:value={role} aria-label={t("qpcr.role")}>
       <option value="">{t("qpcr.role")} · {t("qpcr.batchNoChange")}</option>

@@ -311,6 +311,14 @@ export function qpcrParseRunFile(
   return call("qpcr_parse_run_file", { path, runIndex, onStarted: importChannel(onStarted) });
 }
 
+export function qpcrSaveCfxRunFile(
+  document: RunDocument,
+  path: string,
+  onStarted: (id: number) => void,
+): Promise<void> {
+  return call("qpcr_save_cfx_run_file", { document, path, onStarted: importChannel(onStarted) });
+}
+
 export function qpcrPreviewRunTable(path: string, sheet: string | null, onStarted: (id: number) => void): Promise<RunTablePreview> {
   return call("qpcr_preview_run_table", { path, sheet, onStarted: importChannel(onStarted) });
 }
