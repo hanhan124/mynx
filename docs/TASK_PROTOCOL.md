@@ -59,6 +59,7 @@ ok, failed, totalInput, totalOutput, watermarkApplied }`。
 | --- | --- |
 | qpcr_transform | SheetSnapshot → TransformResult（WorkbookPatch + 基因/组名） |
 | qpcr_calculate | CalcRequest → CalcResult（Summary/基因表 patch + chart_series） |
+| qpcr_calculate_run | RunDocument + 通道、内参、对照组 → RunCalculation（新工作簿用 patch + chart_series） |
 | qpcr_plot_run | QpcrPlotRunConfig → QpcrPlotRunResult；日志 Channel<LogLine>；任务化可取消；错误哨兵 QPCR_PLOT_CANCELLED |
 
 qPCR Excel 流程：前端 ExcelJS 兼容 worker 提取 SheetSnapshot（值 + 黄色填补
@@ -66,6 +67,8 @@ qPCR Excel 流程：前端 ExcelJS 兼容 worker 提取 SheetSnapshot（值 + �
 结构 100% 来自 Rust（golden fixture 对比锁定行为）。
 自定义组名由 worker 写回 `Transformed Data`；同时创建或更新 `Group Mapping`
 工作表记录原始组名与当前自定义组名，不改变计算读取的 `Transformed Data` 列结构。
+
+原始孔板分析按板序保留样本内各靶标的重复位置，只计算靶标和内参 Cq 齐全的配对。排除和未检出保留为空位，报告记录选定通道、内参、对照组及确认的 QC 排除。ExcelJS worker 将 Rust 的 patch 渲染到新建工作簿。
 
 ### RNA-seq
 | 命令 | 说明 |

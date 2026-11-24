@@ -53,6 +53,7 @@ pub fn run() {
             commands::qpcr::qpcr_save_workbook,
             commands::qpcr_run::qpcr_parse_run_file,
             commands::qpcr_run::qpcr_export_run_to_table,
+            commands::qpcr_run::qpcr_calculate_run,
             commands::qpcr_run::qpcr_run_qc_diagnostics,
             commands::qpcr_run::qpcr_apply_qc_suggestions,
             commands::rnaseq::rnaseq_default_config,

@@ -58,14 +58,27 @@ struct SummaryRow {
 }
 
 pub fn calculate(request: CalcRequest) -> Result<CalcResult, MynxError> {
+    calculate_with_missing_pairs(request, false)
+}
+
+/// Raw runs preserve unavailable replicate slots explicitly. Only complete
+/// pairs contribute to their summaries and calibrator divisor.
+pub(crate) fn calculate_with_missing_pairs(
+    request: CalcRequest,
+    allow_missing_pairs: bool,
+) -> Result<CalcResult, MynxError> {
     // ── Validation, in the exact legacy order so an invalid parameter
     //    never leaves a half-cleared workbook behind. ─────────────────────
     if request.repeat_count < 1 {
         return Err(MynxError::validation("重复次数必须是大于等于 1 的整数"));
     }
     let method = request.options.method;
-    let control_group = request.options.control_group.trim().to_string();
-    if method == CalcMethod::ControlRelative && control_group.is_empty() {
+    let control_group = if allow_missing_pairs {
+        request.options.control_group.as_str()
+    } else {
+        request.options.control_group.trim()
+    };
+    if method == CalcMethod::ControlRelative && control_group.trim().is_empty() {
         return Err(MynxError::validation("相对对照方法需要指定对照组"));
     }
     let select_num = validate_select_num(request.options.select_num, request.repeat_count)?;
@@ -81,11 +94,14 @@ pub fn calculate(request: CalcRequest) -> Result<CalcResult, MynxError> {
         return Err(MynxError::not_found("Transformed Data sheet not found"));
     }
 
-    let ref_col = find_column(&source, &request.ref_gene)?;
+    let ref_col = find_column(&source, &request.ref_gene, !allow_missing_pairs)?;
 
     // Validate all group boundaries before any sheet is regenerated, so a
     // bad repeat count cannot leave a half-cleared workbook.
-    let group_ranges = read_group_ranges(&source, request.repeat_count)?;
+    let group_ranges = read_group_ranges(
+        &source,
+        (!allow_missing_pairs).then_some(request.repeat_count),
+    )?;
 
     // Gene columns start at C (Num/Group are skipped). Must match the
     // transform output, which writes genes from column 3.
@@ -93,8 +109,12 @@ pub fn calculate(request: CalcRequest) -> Result<CalcResult, MynxError> {
     for c in 3..=source.column_count() {
         let (value, _) = source.cell(1, c);
         let name = js_string_of_value(value);
-        let name = name.trim();
-        if !name.is_empty() && name != request.ref_gene {
+        let name = if allow_missing_pairs {
+            name.as_str()
+        } else {
+            name.trim()
+        };
+        if !name.trim().is_empty() && name != request.ref_gene {
             gene_names.push(name.to_string());
         }
     }
@@ -124,7 +144,7 @@ pub fn calculate(request: CalcRequest) -> Result<CalcResult, MynxError> {
     let mut chart_series: Vec<QpcrChartSeries> = Vec::new();
 
     for target_gene in &gene_names {
-        let target_col = find_column(&source, target_gene)?;
+        let target_col = find_column(&source, target_gene, !allow_missing_pairs)?;
 
         let mut sheet_name = js_cap_31(target_gene);
         if PROTECTED_SHEETS.contains(&sheet_name.as_str()) {
@@ -192,8 +212,11 @@ pub fn calculate(request: CalcRequest) -> Result<CalcResult, MynxError> {
         if method == CalcMethod::ControlRelative {
             let ctrl = blocks.iter().find(|b| {
                 b.group_name == control_group
-                    && b.all_valid
-                    && b.raw_re.len() as u32 == request.repeat_count
+                    && (if allow_missing_pairs {
+                        !b.raw_re.is_empty()
+                    } else {
+                        b.all_valid && b.raw_re.len() as u32 == request.repeat_count
+                    })
             });
             let ctrl = match ctrl {
                 Some(ctrl) => ctrl,
@@ -223,8 +246,16 @@ pub fn calculate(request: CalcRequest) -> Result<CalcResult, MynxError> {
             let mut re_values: Vec<f64> = Vec::new();
             for (r, _) in block.ref_vals.iter().enumerate() {
                 let mut cells: Vec<PatchCell> = vec![cell::empty(); 7];
-                cells[0] = cell::num(block.ref_vals[r]);
-                cells[1] = cell::num(block.target_vals[r]);
+                cells[0] = if allow_missing_pairs && block.ref_vals[r].is_nan() {
+                    cell::empty()
+                } else {
+                    cell::num(block.ref_vals[r])
+                };
+                cells[1] = if allow_missing_pairs && block.target_vals[r].is_nan() {
+                    cell::empty()
+                } else {
+                    cell::num(block.target_vals[r])
+                };
                 cells[5] = cell::text(block.group_name.clone());
                 cells[6] = cell::text(method_note.clone());
                 let r_val = block.ref_vals[r];
@@ -241,10 +272,12 @@ pub fn calculate(request: CalcRequest) -> Result<CalcResult, MynxError> {
                 gene_sheet.write_row_at(output_row + r as u32, cells);
             }
 
-            if block.all_valid
-                && block.raw_re.len() as u32 == request.repeat_count
-                && re_values.len() as u32 == request.repeat_count
-            {
+            let valid_summary = if allow_missing_pairs {
+                !re_values.is_empty()
+            } else {
+                block.all_valid && re_values.len() as u32 == request.repeat_count
+            };
+            if valid_summary {
                 let avg = re_values.iter().fold(0.0, |a, b| a + b) / re_values.len() as f64;
                 let stdev = sample_stdev(&re_values);
                 gene_sheet.write_cell(output_row, 4, cell::num(avg));
@@ -255,15 +288,22 @@ pub fn calculate(request: CalcRequest) -> Result<CalcResult, MynxError> {
                 let mut s_cells: Vec<PatchCell> = vec![cell::empty(); summary_width];
                 s_cells[0] = cell::text(target_gene.clone());
                 s_cells[1] = cell::text(block.group_name.clone());
-                for (i, re) in re_values.iter().enumerate() {
-                    s_cells[2 + i] = cell::num(*re);
+                let mut ratios = re_values.iter();
+                for (i, (reference, target)) in
+                    block.ref_vals.iter().zip(&block.target_vals).enumerate()
+                {
+                    if !reference.is_nan() && !target.is_nan() {
+                        if let Some(ratio) = ratios.next() {
+                            s_cells[2 + i] = cell::num(*ratio);
+                        }
+                    }
                 }
-                s_cells[2 + re_values.len()] = cell::num(avg);
-                s_cells[3 + re_values.len()] = cell::num(stdev);
+                s_cells[2 + request.repeat_count as usize] = cell::num(avg);
+                s_cells[3 + request.repeat_count as usize] = cell::num(stdev);
                 s_cells[method_col - 1] = cell::text(method_note.clone());
                 // Trailing raw Ct columns, copied with the yellow imputation
                 // markers.
-                for i in 0..request.repeat_count as usize {
+                for i in 0..block.ref_vals.len() {
                     s_cells[method_col + i] = ct_cell(block.ref_vals[i], block.ref_filled[i]);
                     s_cells[method_col + request.repeat_count as usize + i] =
                         ct_cell(block.target_vals[i], block.target_filled[i]);
@@ -435,7 +475,10 @@ struct GroupRange {
     end_row: u32,
 }
 
-fn read_group_ranges(source: &SheetView, repeat_count: u32) -> Result<Vec<GroupRange>, MynxError> {
+fn read_group_ranges(
+    source: &SheetView,
+    repeat_count: Option<u32>,
+) -> Result<Vec<GroupRange>, MynxError> {
     let mut last_data_row = 1u32;
     for r in (2..=source.row_count()).rev() {
         let (value, _) = source.cell(r, 2);
@@ -451,8 +494,12 @@ fn read_group_ranges(source: &SheetView, repeat_count: u32) -> Result<Vec<GroupR
     while row <= last_data_row {
         let (value, _) = source.cell(row, 2);
         let group_name = js_string_of_value(value);
-        let group_name = group_name.trim().to_string();
-        if group_name.is_empty() {
+        let group_name = if repeat_count.is_some() {
+            group_name.trim().to_string()
+        } else {
+            group_name
+        };
+        if group_name.trim().is_empty() {
             row += 1;
             continue;
         }
@@ -460,13 +507,18 @@ fn read_group_ranges(source: &SheetView, repeat_count: u32) -> Result<Vec<GroupR
         while row <= last_data_row {
             let (value, _) = source.cell(row, 2);
             let name = js_string_of_value(value);
-            if name.trim() != group_name {
+            let name = if repeat_count.is_some() {
+                name.trim()
+            } else {
+                name.as_str()
+            };
+            if name != group_name {
                 break;
             }
             row += 1;
         }
         let actual = row - start_row;
-        if actual != repeat_count {
+        if let Some(repeat_count) = repeat_count.filter(|expected| *expected != actual) {
             return Err(MynxError::validation(format!(
                 "分组 \"{}\" 从第 {} 行开始有 {} 个重复，但当前设置为 {} 个。请检查重复次数或 Transformed Data 数据。",
                 group_name, start_row, actual, repeat_count
@@ -481,11 +533,13 @@ fn read_group_ranges(source: &SheetView, repeat_count: u32) -> Result<Vec<GroupR
     Ok(ranges)
 }
 
-fn find_column(source: &SheetView, name: &str) -> Result<u32, MynxError> {
-    for c in 1..=source.column_count() {
+fn find_column(source: &SheetView, name: &str, trim: bool) -> Result<u32, MynxError> {
+    let first_gene_column = if trim { 1 } else { 3 };
+    for c in first_gene_column..=source.column_count() {
         let (value, _) = source.cell(1, c);
         let cell = js_string_of_value(value);
-        if cell.trim() == name {
+        let value = if trim { cell.trim() } else { cell.as_str() };
+        if value == name {
             return Ok(c);
         }
     }
@@ -797,7 +851,6 @@ mod tests {
         }
     }
     use super::*;
-    
 
     fn row(repeats: Vec<f64>) -> SummaryRow {
         SummaryRow {

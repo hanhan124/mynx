@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use ts_rs::TS;
 
+use crate::qpcr::CalcResult;
+
 fn default_wire_version() -> u32 { crate::WIRE_VERSION }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
@@ -120,6 +122,15 @@ pub struct RunDocument {
     pub wells: Vec<WellData>,
     pub assignments: WellAssignments,
     pub qc_report: Option<QcReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "qpcr_run/")]
+#[serde(rename_all = "camelCase")]
+pub struct RunCalculation {
+    pub v: u32,
+    pub repeat_count: u32,
+    pub result: CalcResult,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
