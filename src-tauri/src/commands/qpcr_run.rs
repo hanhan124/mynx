@@ -27,7 +27,7 @@ pub async fn qpcr_parse_run_file(
 }
 
 #[tauri::command]
-pub async fn qpcr_save_cfx_run_file(
+pub async fn qpcr_save_native_run_file(
     app: AppHandle,
     state: State<'_, SharedState>,
     document: RunDocument,
@@ -35,17 +35,15 @@ pub async fn qpcr_save_cfx_run_file(
     on_started: Channel<u64>,
 ) -> Result<(), MynxError> {
     if !app.fs_scope().is_allowed(&path) {
-        return Err(MynxError::validation("请选择要保存的 CFX PCRD 文件路径。"));
+        return Err(MynxError::validation("请选择要保存的原生 qPCR 文件路径。"));
     }
-    let job = state.jobs.start(TaskKind::QpcrExcel, "qPCR CFX save");
+    let job = state.jobs.start(TaskKind::QpcrExcel, "qPCR native save");
     let _ = on_started.send(job.id);
     let token = job.token.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        mynx_qpcr::export::cfx_pcrd::export_cfx_pcrd_with_cancel(
-            &document,
-            Path::new(&path),
-            || token.is_cancelled(),
-        )
+        mynx_qpcr::export::save_native_run_file(&document, Path::new(&path), || {
+            token.is_cancelled()
+        })
     })
     .await
     .map_err(|error| MynxError::internal(error.to_string()))

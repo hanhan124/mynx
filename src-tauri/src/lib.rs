@@ -52,7 +52,7 @@ pub fn run() {
             commands::qpcr::qpcr_inject_charts,
             commands::qpcr::qpcr_save_workbook,
             commands::qpcr_run::qpcr_parse_run_file,
-            commands::qpcr_run::qpcr_save_cfx_run_file,
+            commands::qpcr_run::qpcr_save_native_run_file,
             commands::qpcr_run::qpcr_preview_run_table,
             commands::qpcr_run::qpcr_import_mapped_table,
             commands::qpcr_run::qpcr_resize_plate,

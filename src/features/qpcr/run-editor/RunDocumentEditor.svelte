@@ -11,7 +11,7 @@
   import type { WellAssignment } from "../../../lib/contracts/generated/qpcr_run/WellAssignment.js";
   import {
     qpcrApplyPlateTemplate, qpcrApplyQcSuggestions, qpcrResizePlate, qpcrRunQcDiagnostics,
-    qpcrSaveCfxRunFile, readFileBytes, writeFileBytes, QPCR_WIRE_VERSION,
+    qpcrSaveNativeRunFile, readFileBytes, writeFileBytes, QPCR_WIRE_VERSION,
   } from "../client.js";
   import { baseName } from "../state.svelte.js";
   import { type RunEditorState, applyAssignment, commitChange, undo, redo, wellLabel } from "./state.svelte.js";
@@ -46,7 +46,13 @@
     }
   });
   const qcReport = $derived(editor.document.qcReport);
-  const isCfxRun = $derived(editor.document.metadata.sourceFile.toLowerCase().endsWith(".pcrd"));
+  const nativeFormat = $derived(editor.document.metadata.nativeFormat);
+  const nativeExtension = $derived((editor.document.metadata.runIndex === 0 || nativeFormat === "rdml")
+    ? nativeFormat === "cfxPcrd" ? "pcrd" :
+      nativeFormat === "thermoEdsXml" || nativeFormat === "thermoEdsJson" ? "eds" :
+        nativeFormat === "rdml" ? (editor.document.metadata.sourceFile.toLowerCase().endsWith(".rdm") ? "rdm" : "rdml") : null
+    : null);
+  const isNativeRun = $derived(nativeExtension !== null);
   const hasUnsavedNativeChanges = $derived(savedDocument !== null && editor.document !== savedDocument);
   const pendingExclusions = $derived(qcReport?.findings.filter((finding) =>
     finding.suggestedAction === "exclude" && !finding.userConfirmed) ?? []);
@@ -174,7 +180,7 @@
     }
   }
 
-  async function saveCfxRun(): Promise<void> {
+  async function saveNativeRun(): Promise<void> {
     if (nativeSavePhase === "running") return;
     const sourceDocument = editor.document;
     nativeSavePhase = "running";
@@ -183,7 +189,7 @@
     try {
       const path = await save({
         defaultPath: nativeFilePath,
-        filters: [{ name: "Bio-Rad CFX PCRD", extensions: ["pcrd"] }],
+        filters: [{ name: t("qpcr.saveNativeRun"), extensions: [nativeExtension ?? "pcrd"] }],
       });
       if (!path) {
         nativeSavePhase = "idle";
@@ -193,7 +199,7 @@
         ...sourceDocument,
         metadata: { ...sourceDocument.metadata, sourceFile: nativeFilePath },
       };
-      await qpcrSaveCfxRunFile(source, path, (id) => (nativeSaveJob = id));
+      await qpcrSaveNativeRunFile(source, path, (id) => (nativeSaveJob = id));
       nativeFilePath = path;
       const saved = { ...sourceDocument, metadata: { ...sourceDocument.metadata, sourceFile: path } };
       if (editor.document === sourceDocument) editor.document = saved;
@@ -230,8 +236,8 @@
   <div class="flex flex-wrap gap-2">
     <button type="button" class="mynx-btn" disabled={plateAction} onclick={() => void useTemplate()}>{t("qpcr.importTemplate")}</button>
     <button type="button" class="mynx-btn" disabled={plateAction} onclick={() => void saveTemplate()}>{t("qpcr.exportTemplate")}</button>
-    {#if isCfxRun}
-      <button type="button" class="mynx-btn" disabled={nativeSavePhase === "running"} onclick={() => void saveCfxRun()}>{t("qpcr.saveCfxRun")}</button>
+    {#if isNativeRun}
+      <button type="button" class="mynx-btn" disabled={nativeSavePhase === "running"} onclick={() => void saveNativeRun()}>{t("qpcr.saveNativeRun")}</button>
       {#if nativeSavePhase === "running" && nativeSaveJob !== null}
         <button type="button" class="mynx-btn" onclick={() => void tasksCancel(nativeSaveJob!)}>{t("qpcr.rawImportCancel")}</button>
       {/if}
@@ -239,7 +245,7 @@
     {/if}
   </div>
   {#if plateError}<p class="text-footnote text-danger" role="alert">{t("qpcr.plateActionError", { detail: plateError })}</p>{/if}
-  {#if isCfxRun}<p class="text-footnote text-text-secondary">{t("qpcr.nativeSaveHint")}</p>{/if}
+  {#if isNativeRun}<p class="text-footnote text-text-secondary">{t("qpcr.nativeSaveHint")}</p>{/if}
   {#if nativeSavePhase === "error"}<p class="text-footnote text-danger" role="alert">{t("qpcr.nativeSaveFailed", { detail: nativeSaveError })}</p>{/if}
   {#if editor.document.metadata.warnings.length}
     <details class="text-footnote text-text-secondary">
