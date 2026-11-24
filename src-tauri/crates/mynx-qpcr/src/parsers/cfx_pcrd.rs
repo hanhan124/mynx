@@ -9,7 +9,9 @@ use crate::{
     run_document::{blank_document, well_index},
 };
 use mynx_contracts::{
-    qpcr_run::{AmplificationPoint, PlateFormat, RunDocument, TaskType, WellPosition},
+    qpcr_run::{
+        AmplificationPoint, NativeRunFormat, PlateFormat, RunDocument, TaskType, WellPosition,
+    },
     task::MynxError,
 };
 use roxmltree::{Document, Node};
@@ -157,6 +159,7 @@ fn parse_document(xml: &Document<'_>, path: &str) -> Result<RunDocument, MynxErr
     let (amplification_step, melt_step) = select_steps(&reads);
     let mut document = blank_document(plate, path.to_string());
     document.metadata.instrument = Some("Bio-Rad CFX".into());
+    document.metadata.native_format = Some(NativeRunFormat::CfxPcrd);
     if let Some(header) = first_child(root, "header") {
         document.metadata.software_version =
             attr(header, "createdByClientAppVersion").map(str::to_string);

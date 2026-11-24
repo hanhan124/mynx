@@ -38,6 +38,16 @@ impl PlateFormat {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "qpcr_run/")]
+#[serde(rename_all = "camelCase")]
+pub enum NativeRunFormat {
+    CfxPcrd,
+    ThermoEdsXml,
+    ThermoEdsJson,
+    Rdml,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(export, export_to = "qpcr_run/")]
 #[serde(rename_all = "camelCase")]
@@ -71,6 +81,8 @@ impl WellPosition {
 pub struct RunMetadata {
     pub instrument: Option<String>,
     pub source_file: String,
+    #[serde(default)]
+    pub native_format: Option<NativeRunFormat>,
     pub run_date: Option<String>,
     pub software_version: Option<String>,
     pub warnings: Vec<String>,

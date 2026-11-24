@@ -40,7 +40,7 @@
 | Rscript 检测 / 依赖安装入口 / 取消 / ASCII 输入副本 | Rust 运行器（行为逐行对齐） | 兼容 |
 | Bio-Rad CFX `.pcrd` 原始数据与孔板修改 | 读取标准加密容器；写回样本名、生物学分组、靶标、角色、对照组/内参标记和排除状态；同步靶标分析集合，保留原复孔编号及原始 `runData`，回读校验后原子写回/另存 | CFX Maestro 重开并成功重算验证；受监管/用户密码保护文件拒绝写回 |
 | CFX `.pcrd` 计算 Cq | 原生文件只含原始读数与分析参数，未持久化软件计算的 Cq；Mynx 需导入 CFX Cq 导出表计算 ΔΔCt | 不以近似曲线阈值冒充仪器 Cq |
-| Thermo/ABI `.eds` 与 RDML 原生写回 | 当前解析到 RunDocument，但不写回原生容器 | 只读；另存 Mynx JSON 模板或标准结果表 |
+| Thermo/ABI `.eds` 与 RDML 原生写回 | 仅对检测到的 Thermo/ABI EDS XML (`apldbio/sds/plate_setup.xml`)、QuantStudio EDS JSON (`setup/plate_setup.json`) 和标准 RDML 开放原生保存；写回样本/靶标/任务/排除状态及格式支持的 ΔΔCt 设置，保留原始曲线条目；先写同目录临时副本并重新导入校验，再原子保存。未知 EDS 布局、加密/不支持的 ZIP 条目和无法由格式表达的多内参/多校准组合拒绝写回。RDML 修改共享样本/靶标定义前会检查其他运行引用，避免跨运行静默改动 | Rust 级往返导入校验已实现；尚未用 Thermo/ABI 官方软件或多种 RDML 消费端完成人工重开验证，因此现阶段作为有明确格式限制的实验性保存；未识别的原始格式只读，可导出 Mynx JSON 模板或标准结果表 |
 
 ## RNA-seq
 

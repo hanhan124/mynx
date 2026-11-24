@@ -98,6 +98,17 @@
           "sourceFile": {
             "type": "string"
           },
+          "nativeFormat": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/NativeRunFormat"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "runDate": {
             "type": [
               "string",
@@ -133,6 +144,15 @@
         "required": [
           "sourceFile",
           "warnings"
+        ]
+      },
+      "NativeRunFormat": {
+        "type": "string",
+        "enum": [
+          "cfxPcrd",
+          "thermoEdsXml",
+          "thermoEdsJson",
+          "rdml"
         ]
       },
       "PlateFormat": {

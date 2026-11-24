@@ -85,6 +85,6 @@ Rust workspace。主应用直接位于仓库根目录。
 | tauri 运行时栈版本对齐 legacy lock（tao 0.35.3 等） | 最新 tao/tauri-runtime 与 tauri 2.11.5 API 不兼容。 |
 | Tauri JS API/插件按 Rust minor 版本精确锁定 | Tauri 启动器会拒绝跨 minor 的 API/插件组合；根目录 `package.json` 与 Cargo.lock 保持 2.11.5 运行栈兼容。 |
 | QpcrPlotRunConfig 的 JSON Schema 用存根 | schemars 1.0 对该类型无限递归（未定位根因）；TS 绑定为权威。 |
-| 原始 qPCR 读取与 CFX 原生保存 | OpenReadout 读取 EDS 与 RDML 的孔位、通道、仪器 Cq 和曲线。Rust CFX 适配器读取标准 CFX `.pcrd` 的 ZipCrypto/XML 板图与原始荧光读数；`WellAssignment` 分开存储样本名、生物学分组、靶标与角色。保存时只改写板图 XML，同步 CFX 对照组标记与按靶标划分的分析孔集合，保留原有复孔编号和原始 `runData`，并在同目录临时文件完成容器回读校验后原子替换用户选定的 `.pcrd`。受监管/用户密码保护的 CFX 文件不改写。`.pcrd` 不含已计算 Cq，ΔΔCt 仍需仪器 Cq 导出表；EDS/RDML 当前只读。 |
+| 原始 qPCR 读取与原生写回 | OpenReadout 读取 EDS 与 RDML 的孔位、通道、仪器 Cq 和曲线。Rust 按来源格式分发到 CFX `.pcrd`、已识别的 Thermo/ABI EDS XML/JSON 与 RDML 保存适配器。编辑态 `WellAssignment` 与原始读数分离；写回只改板图/分析元数据，先保存到带原扩展名的同目录临时文件并重新解析、逐孔校验，再原子替换/另存。未知容器、受保护文件、会影响 RDML 其他运行的共享定义变更和目标格式无法表达的设置组合拒绝写回。CFX Maestro 重开/重算已实测；EDS 与 RDML 目前有 Rust 往返校验，官方应用重开仍需人工验证。`.pcrd` 本身不含已计算 Cq，ΔΔCt 兼容旧工作流仍可通过仪器 Cq 导出表输入。 |
 | hash 路由自研（10 行） | 仅 6 条路由 + menu 事件兼容；避免引入 Svelte 4 生态路由器。 |
 | 不再注册 tauri-plugin-store | 新持久化为 SQLite；Rust 直接读旧 config.json 迁移，权限面缩小。 |

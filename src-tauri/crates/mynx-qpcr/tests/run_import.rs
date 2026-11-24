@@ -1,6 +1,8 @@
-use mynx_contracts::qpcr_run::{PlateFormat, QcCategory, QcConfig, RunDocument};
+use mynx_contracts::qpcr_run::{PlateFormat, QcCategory, QcConfig, RunDocument, TaskType};
 use mynx_qpcr::{
-    apply_findings, diagnostics, parse_run_file,
+    apply_findings, diagnostics,
+    export::save_native_run_file,
+    parse_run_file,
     parsers::parse_run_plate,
     run_document::{apply_plate_template, calculate_run_with_reference_channel, resize_plate},
 };
@@ -57,6 +59,58 @@ fn rdml_keeps_names_channels_curves_and_separate_runs() {
     assert_eq!(second.wells[383].position.label(), "P24");
     assert_eq!(second.wells[383].cq_channels["HEX"], Some(27.0));
     assert!(second.wells[0].cq_channels.is_empty());
+}
+
+#[test]
+fn rdml_native_save_roundtrips_plate_edits_without_changing_curves() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.rdml");
+    let output = temp.path().join("edited.rdml");
+    let xml = r#"<rdml xmlns="http://www.rdml.org" version="1.3">
+        <dye id="FAM"/><dye id="HEX"/>
+        <sample id="Sample &amp; Control"><type>unkn</type></sample>
+        <target id="Ref"><type>ref</type><dyeId id="HEX"/></target>
+        <target id="Marker"><type>toi</type><dyeId id="FAM"/></target>
+        <experiment id="Experiment"><run id="Plate one">
+            <pcrFormat><rows>8</rows><columns>12</columns><rowLabel>ABC</rowLabel><columnLabel>123</columnLabel></pcrFormat>
+            <react id="1"><sample id="Sample &amp; Control"/>
+                <data><tar id="Ref"/><cq>21.5</cq><adp><cyc>1</cyc><fluor>2</fluor></adp></data>
+                <data><tar id="Marker"/><cq>23.5</cq><mdp><tmp>80</tmp><fluor>40</fluor></mdp></data>
+            </react>
+        </run></experiment>
+    </rdml>"#;
+    write_zip(&source, &[("rdml_data.xml", xml)]);
+
+    let mut edited = parse_run_file(source.to_str().unwrap()).unwrap();
+    let before = edited.wells[0].traces["FAM"].melt_curve[0].rfu;
+    let assignment = edited.assignments.wells.get_mut("A01").unwrap();
+    assignment.sample_name = "Edited Sample 1".into();
+    assignment.biological_group = "Treatment group".into();
+    assignment.task_type = TaskType::Standard;
+    assignment.is_calibrator_sample = true;
+    assignment.is_reference_gene = true;
+    assignment.reference_channels = Some(vec!["HEX".into()]);
+    assignment
+        .channel_targets
+        .insert("FAM".into(), "Edited Marker".into());
+    assignment.excluded = true;
+
+    save_native_run_file(&edited, &output, || false).unwrap();
+    let mut overwrite = edited.clone();
+    overwrite.metadata.source_file = output.to_string_lossy().into_owned();
+    save_native_run_file(&overwrite, &output, || false).unwrap();
+    let reopened = parse_run_file(output.to_str().unwrap()).unwrap();
+    let saved = &reopened.assignments.wells["A01"];
+    assert_eq!(saved.sample_name, "Edited Sample 1");
+    assert_eq!(saved.biological_group, "Treatment group");
+    assert_eq!(saved.task_type, TaskType::Standard);
+    assert!(saved.is_calibrator_sample);
+    assert!(saved.excluded);
+    assert_eq!(saved.target_for("FAM"), "Edited Marker");
+    assert_eq!(saved.target_for("HEX"), "Ref");
+    assert!(saved.reference_for("HEX"));
+    assert!(!saved.reference_for("FAM"));
+    assert_eq!(reopened.wells[0].traces["FAM"].melt_curve[0].rfu, before);
 }
 
 #[test]

@@ -54,6 +54,7 @@ pub fn blank_document(plate: PlateFormat, source_file: String) -> RunDocument {
         metadata: mynx_contracts::qpcr_run::RunMetadata {
             instrument: None,
             source_file,
+            native_format: None,
             run_date: None,
             software_version: None,
             warnings: Vec::new(),
