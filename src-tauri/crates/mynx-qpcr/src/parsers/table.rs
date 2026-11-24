@@ -58,7 +58,15 @@ fn read_rows(path: &str) -> Result<Vec<Vec<String>>, MynxError> {
     let bytes = fs::read(path).map_err(|error| MynxError::io(error.to_string()))?;
     let text = String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string();
     let delimiter = if text.chars().take(4096).filter(|character| *character == '\t').count() > text.chars().take(4096).filter(|character| *character == ',').count() { b'\t' } else { b',' };
-    let mut reader = ReaderBuilder::new().delimiter(delimiter).flexible(true).from_reader(text.as_bytes());
+    delimited_rows(&text, delimiter)
+}
+
+fn delimited_rows(text: &str, delimiter: u8) -> Result<Vec<Vec<String>>, MynxError> {
+    let mut reader = ReaderBuilder::new()
+        .has_headers(false)
+        .delimiter(delimiter)
+        .flexible(true)
+        .from_reader(text.as_bytes());
     reader.records().map(|record| record.map(|record| record.iter().map(str::to_string).collect()).map_err(|error| MynxError::validation(format!("表格解析失败: {}", error)))).collect()
 }
 
@@ -83,5 +91,13 @@ mod tests {
         assert_eq!(parse_task("NTC"), TaskType::Ntc);
         assert_eq!(parse_task("positive control"), TaskType::Positive);
         assert_eq!(parse_task("unknown"), TaskType::Unknown);
+    }
+
+    #[test]
+    fn csv_keeps_first_header_and_quoted_fields() {
+        let rows = delimited_rows("Well,Sample,Target,Cq\nA1,\"Control, baseline\",Ref,20\n", b',')
+            .expect("CSV parses");
+        assert_eq!(rows[0], ["Well", "Sample", "Target", "Cq"]);
+        assert_eq!(rows[1], ["A1", "Control, baseline", "Ref", "20"]);
     }
 }
