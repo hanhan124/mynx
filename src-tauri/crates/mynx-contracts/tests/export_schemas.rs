@@ -5,7 +5,8 @@
 use mynx_contracts::charts::ChartRunEvent;
 use mynx_contracts::image::ConvertEvent;
 use mynx_contracts::qpcr_run::{
-    QcReport, RunCalculation, RunDocument, RunPlateTemplate, RunTableMapping,
+    QcReport, QpcrExperimentDocument, RunCalculation, RunDocument, RunPlateTemplate,
+    RunTableMapping,
 };
 use mynx_contracts::rnaseq::RnaSeqConfig;
 use mynx_contracts::settings::SettingsDoc;
@@ -64,6 +65,7 @@ fn export_json_schemas() {
                 vec![
                     ("rnaseqConfig", schema_value::<RnaSeqConfig>()),
                     ("settingsDoc", schema_value::<SettingsDoc>()),
+                    ("qpcrExperimentDocument", schema_value::<QpcrExperimentDocument>()),
                     ("runPlateTemplate", schema_value::<RunPlateTemplate>()),
                     ("runTableMapping", schema_value::<RunTableMapping>()),
                 ],

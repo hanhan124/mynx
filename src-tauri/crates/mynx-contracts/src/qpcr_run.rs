@@ -218,6 +218,35 @@ pub struct RunDocument {
     pub qc_report: Option<QcReport>,
 }
 
+/// A Mynx project that combines independent instrument plates for one analysis.
+/// Each source run remains intact so edits can still be saved to its own format.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "qpcr_run/")]
+#[serde(rename_all = "camelCase")]
+pub struct QpcrExperimentDocument {
+    #[serde(default = "default_wire_version")]
+    pub v: u32,
+    pub name: String,
+    pub plates: Vec<QpcrExperimentPlate>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "qpcr_run/")]
+#[serde(rename_all = "camelCase")]
+pub enum QpcrPlateSource {
+    VendorRaw,
+    ExportedResults,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "qpcr_run/")]
+#[serde(rename_all = "camelCase")]
+pub struct QpcrExperimentPlate {
+    pub id: String,
+    pub source: QpcrPlateSource,
+    pub document: RunDocument,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(export, export_to = "qpcr_run/")]
 #[serde(rename_all = "camelCase")]

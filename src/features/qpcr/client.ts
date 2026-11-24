@@ -13,6 +13,7 @@ import type { WorkbookPatch } from "../../lib/contracts/generated/qpcr/WorkbookP
 import type { QcConfig } from "../../lib/contracts/generated/qpcr_run/QcConfig.js";
 import type { QcReport } from "../../lib/contracts/generated/qpcr_run/QcReport.js";
 import type { RunDocument } from "../../lib/contracts/generated/qpcr_run/RunDocument.js";
+import type { QpcrExperimentDocument } from "../../lib/contracts/generated/qpcr_run/QpcrExperimentDocument.js";
 import type { RunCalculation } from "../../lib/contracts/generated/qpcr_run/RunCalculation.js";
 import type { RunTableMapping } from "../../lib/contracts/generated/qpcr_run/RunTableMapping.js";
 import type { RunTablePreview } from "../../lib/contracts/generated/qpcr_run/RunTablePreview.js";
@@ -343,6 +344,18 @@ export function qpcrCalculateRun(
   referenceChannel?: string,
 ): Promise<RunCalculation> {
   return call("qpcr_calculate_run", { document, channel, referenceGene, controlGroup, referenceChannel });
+}
+
+export function qpcrCalculateExperiment(
+  experiment: QpcrExperimentDocument,
+  channel: string,
+  referenceGene: string,
+  controlGroup: string,
+  referenceChannel?: string,
+): Promise<RunCalculation> {
+  return call("qpcr_calculate_experiment", {
+    experiment, channel, referenceGene, controlGroup, referenceChannel,
+  });
 }
 
 /** Bridges edited wells into the legacy Target/Sample/Cq transform input. */

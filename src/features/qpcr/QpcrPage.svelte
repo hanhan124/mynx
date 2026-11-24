@@ -19,7 +19,7 @@
   import IconRefresh from "@tabler/icons-svelte/icons/refresh";
   import IconTerminal from "@tabler/icons-svelte/icons/terminal-2";
   import IconTrash from "@tabler/icons-svelte/icons/trash";
-  import { t } from "../../app/i18n.svelte";
+  import { localizeErrorMessage, t } from "../../app/i18n.svelte";
   import { panelWidths, savePanelWidths, setPanelWidth } from "../../app/panel-widths.svelte";
   import ColumnResizeHandle from "../../components/ColumnResizeHandle.svelte";
   import { app, pushToast } from "../../app/state.svelte";
@@ -27,12 +27,15 @@
   import CopyableText from "../../components/CopyableText.svelte";
   import QpcrWorksheetPreview from "./QpcrWorksheetPreview.svelte";
   import RunDocumentEditor from "./run-editor/RunDocumentEditor.svelte";
+  import RunAnalysis from "./run-editor/RunAnalysis.svelte";
   import RunTableMapper from "./run-editor/RunTableMapper.svelte";
   import type { RunDocument } from "../../lib/contracts/generated/qpcr_run/RunDocument.js";
+  import type { QpcrExperimentDocument } from "../../lib/contracts/generated/qpcr_run/QpcrExperimentDocument.js";
+  import type { QpcrPlateSource } from "../../lib/contracts/generated/qpcr_run/QpcrPlateSource.js";
   import { createRunEditorState, type RunEditorState } from "./run-editor/state.svelte";
   import type { SheetSnapshot } from "../../lib/contracts/generated/qpcr/SheetSnapshot.js";
   import { safeNumber } from "./plot-config.js";
-  import { listDir, qpcrAudit, qpcrParseRunFile, workerExtractSheet, writeFileBytes } from "./client.js";
+  import { listDir, qpcrAudit, qpcrParseRunFile, readFileBytes, workerExtractSheet, writeFileBytes, QPCR_WIRE_VERSION } from "./client.js";
   import type { QpcrAuditResult } from "../../lib/contracts/generated/qpcr/QpcrAuditResult.js";
   import { qpcrAnalysisTemplate } from "./analysis-template.js";
   import { groupRange, toggleGroup } from "./group-selection.js";
@@ -148,11 +151,24 @@
   let transformedPreviewStatus = $state<"idle" | "loading" | "ready" | "error">("idle");
   let plotPreviewFiles = $state<string[]>([]);
   let plotPreviewStatus = $state<"idle" | "loading" | "ready" | "error">("idle");
-  let runEditor = $state.raw<RunEditorState | null>(null);
+  type PlateSession = { id: string; source: QpcrPlateSource; editor: RunEditorState };
+  type ImportBatch = { paths: string[]; source: QpcrPlateSource; nextIndex: number };
+  let plateSessions = $state.raw<PlateSession[]>([]);
+  let activePlateId = $state("");
+  let experimentName = $state("");
   let runImportStatus = $state<"idle" | "running" | "success" | "error" | "cancelled">("idle");
-  let runImportError = $state("");
+  let runImportProgress = $state("");
+  let runImportErrors = $state<{ path: string; message: string }[]>([]);
+  let importBatch = $state<ImportBatch | null>(null);
   let runImportJob = $state<number | null>(null);
   let runMapPath = $state("");
+
+  const activePlate = $derived(plateSessions.find((plate) => plate.id === activePlateId) ?? null);
+  const experimentDocument = $derived({
+    v: QPCR_WIRE_VERSION,
+    name: experimentName.trim(),
+    plates: plateSessions.map((plate) => ({ id: plate.id, source: plate.source, document: plate.editor.document })),
+  } satisfies QpcrExperimentDocument);
 
   const hasFile = $derived(qpcr.workbookHandle !== null);
   const transformed = $derived(hasTransformedData());
@@ -467,7 +483,7 @@
           if (path) void loadWorkbook(path);
           else {
             const runPath = payload.paths.find((item) => /\.(pcrd|eds|rdml|rdm|lc96p|ixo|xml|csv|tsv|txt)$/i.test(item));
-            if (runPath && !runMapPath) void importRun(runPath);
+            if (runPath && !runMapPath) void startImportBatch([runPath], "vendorRaw");
           }
         } else {
           dragOver = false;
@@ -494,44 +510,205 @@
     if (typeof selected === "string") await loadWorkbook(selected);
   }
 
-  async function pickRunFile(mapColumns = false): Promise<void> {
+  function normalizeSelection(selection: string | string[] | null): string[] {
+    return typeof selection === "string" ? [selection] : selection ?? [];
+  }
+
+  async function pickVendorFiles(): Promise<void> {
     const selected = await openDialog({
-      multiple: false,
-      filters: [{ name: mapColumns ? t("qpcr.mapTable") : t("qpcr.rawImport"),
-        extensions: mapColumns ? ["xlsx", "xls", "csv", "tsv", "txt"] : ["pcrd", "eds", "rdml", "rdm", "lc96p", "ixo", "xml", "xlsx", "xls", "csv", "tsv", "txt"] }],
+      multiple: true,
+      filters: [{ name: t("qpcr.vendorImportTitle"), extensions: ["pcrd", "eds", "rdml", "rdm", "lc96p", "ixo", "xml"] }],
     });
-    if (typeof selected !== "string") return;
+    await startImportBatch(normalizeSelection(selected), "vendorRaw");
+  }
+
+  async function pickExportedFiles(mapColumns = false): Promise<void> {
+    const selected = await openDialog({
+      multiple: !mapColumns,
+      filters: [{ name: t("qpcr.resultsImportTitle"), extensions: ["xlsx", "xls", "csv", "tsv", "txt"] }],
+    });
+    const paths = normalizeSelection(selected);
     if (mapColumns) {
-      runMapPath = selected;
-      runImportStatus = "idle";
+      if (paths[0]) {
+        runImportStatus = "idle";
+        runImportErrors = [];
+        runMapPath = paths[0];
+      }
       return;
     }
-    await importRun(selected);
+    await startImportBatch(paths, "exportedResults");
   }
 
-  function useRun(document: RunDocument): void {
-    runEditor = createRunEditorState(document);
-    runImportStatus = "success";
-    runMapPath = "";
-    runImportError = "";
+  function addPlate(document: RunDocument, source: QpcrPlateSource): boolean {
+    const id = `${document.metadata.sourceFile.toLowerCase()}#${document.metadata.runIndex}`;
+    if (plateSessions.some((plate) => plate.id === id)) {
+      runImportErrors = [...runImportErrors, { path: document.metadata.sourceFile, message: t("qpcr.experimentDuplicatePlate") }];
+      return false;
+    }
+    plateSessions = [...plateSessions, { id, source, editor: createRunEditorState(document) }];
+    activePlateId = id;
+    if (!experimentName.trim()) experimentName = fileLabelOf(document.metadata.sourceFile).replace(/\.[^.]+$/, "");
+    return true;
   }
 
-  async function importRun(path: string, runIndex = 0): Promise<void> {
-    if (runImportStatus === "running") return;
+  function plateDisplayName(plate: PlateSession): string {
+    const document = plate.editor.document;
+    const runName = document.metadata.runNames?.[document.metadata.runIndex ?? 0];
+    return [fileLabelOf(document.metadata.sourceFile), runName].filter(Boolean).join(" · ");
+  }
+
+  function addImportError(path: string, reason: unknown): void {
+    const message = reason instanceof Error ? reason.message : String(reason);
+    runImportErrors = [...runImportErrors, { path, message: localizeErrorMessage(message, app.language) || message }];
+  }
+
+  async function startImportBatch(paths: string[], source: QpcrPlateSource): Promise<void> {
+    if (paths.length === 0 || importBatch || runMapPath) return;
+    runImportErrors = [];
     runImportStatus = "running";
-    runImportError = "";
-    try {
-      useRun(await qpcrParseRunFile(path, (id) => (runImportJob = id), runIndex));
-    } catch (error) {
-      if (error instanceof CommandError && error.code === "cancelled") {
-        runImportStatus = "cancelled";
-      } else {
-        runImportStatus = "error";
-        runImportError = error instanceof Error ? error.message : String(error);
-        if (/\.(xlsx|xls|csv|tsv|txt)$/i.test(path)) runMapPath = path;
+    importBatch = { paths, source, nextIndex: 0 };
+    await continueImportBatch();
+  }
+
+  async function continueImportBatch(): Promise<void> {
+    while (importBatch) {
+      const batch = importBatch;
+      if (batch.nextIndex >= batch.paths.length) {
+        importBatch = null;
+        runImportJob = null;
+        runImportStatus = runImportErrors.length > 0 && plateSessions.length === 0 ? "error" : "success";
+        return;
       }
-    } finally {
-      runImportJob = null;
+      const path = batch.paths[batch.nextIndex];
+      importBatch = { ...batch, nextIndex: batch.nextIndex + 1 };
+      runImportStatus = "running";
+      runImportProgress = t("qpcr.experimentImportProgress", {
+        current: String(batch.nextIndex + 1), total: String(batch.paths.length), name: fileLabelOf(path),
+      });
+      let parsedRuns = 0;
+      try {
+        const first = await qpcrParseRunFile(path, (id) => (runImportJob = id), 0);
+        parsedRuns += 1;
+        const runCount = Math.max(1, first.metadata.runNames?.length ?? 0);
+        addPlate(first, batch.source);
+        for (let runIndex = 1; runIndex < runCount; runIndex += 1) {
+          const run = await qpcrParseRunFile(path, (id) => (runImportJob = id), runIndex);
+          parsedRuns += 1;
+          addPlate(run, batch.source);
+        }
+      } catch (reason) {
+        if (reason instanceof CommandError && reason.code === "cancelled") {
+          importBatch = null;
+          runImportJob = null;
+          runImportStatus = "cancelled";
+          return;
+        }
+        if (batch.source === "exportedResults" && parsedRuns === 0) {
+          runMapPath = path;
+          runImportStatus = "idle";
+          runImportJob = null;
+          return;
+        }
+        addImportError(path, parsedRuns > 0
+          ? t("qpcr.experimentPartialFileImport", { count: String(parsedRuns) })
+          : reason);
+      } finally {
+        runImportJob = null;
+      }
+    }
+  }
+
+  function handleMappedRun(document: RunDocument): void {
+    addPlate(document, "exportedResults");
+    runMapPath = "";
+    if (importBatch) void continueImportBatch();
+    else runImportStatus = "success";
+  }
+
+  function closeRunMapper(): void {
+    if (importBatch && runMapPath) {
+      runImportErrors = [...runImportErrors, { path: runMapPath, message: t("qpcr.experimentImportSkipped") }];
+    }
+    runMapPath = "";
+    if (importBatch) void continueImportBatch();
+  }
+
+  function movePlate(index: number, offset: -1 | 1): void {
+    const destination = index + offset;
+    if (destination < 0 || destination >= plateSessions.length) return;
+    const next = [...plateSessions];
+    [next[index], next[destination]] = [next[destination], next[index]];
+    plateSessions = next;
+  }
+
+  function removePlate(id: string): void {
+    const plate = plateSessions.find((item) => item.id === id);
+    if (!plate) return;
+    const name = fileLabelOf(plate.editor.document.metadata.sourceFile);
+    if (!window.confirm(t("qpcr.experimentRemoveConfirm", { name }))) return;
+    const index = plateSessions.findIndex((item) => item.id === id);
+    plateSessions = plateSessions.filter((item) => item.id !== id);
+    if (activePlateId === id) activePlateId = plateSessions[Math.max(0, index - 1)]?.id ?? plateSessions[0]?.id ?? "";
+  }
+
+  function isExperimentDocument(value: unknown): value is QpcrExperimentDocument {
+    if (!value || typeof value !== "object") return false;
+    const project = value as Partial<QpcrExperimentDocument>;
+    if (project.v !== QPCR_WIRE_VERSION || typeof project.name !== "string" || !Array.isArray(project.plates) ||
+      project.plates.length === 0 || project.plates.length > 128) return false;
+    const ids: string[] = [];
+    return project.plates.every((item) => {
+      if (!item || typeof item.id !== "string" || !item.id || ids.includes(item.id) ||
+        (item.source !== "vendorRaw" && item.source !== "exportedResults") || !item.document ||
+        typeof item.document.metadata?.sourceFile !== "string" || !Array.isArray(item.document.wells) ||
+        !item.document.assignments?.wells || !["wells96", "wells384"].includes(item.document.plate)) return false;
+      ids.push(item.id);
+      return true;
+    });
+  }
+
+  async function saveExperimentProject(): Promise<void> {
+    if (experimentDocument.plates.length === 0) return;
+    try {
+      const projectStem = Array.from(experimentName.trim().replace(/[<>:"/\\|?*]/g, "-"), (character) =>
+        character.charCodeAt(0) <= 31 ? "-" : character).join("").slice(0, 80) || "qpcr-experiment";
+      const path = await saveDialog({
+        defaultPath: `${projectStem}.mynx-qpcr.json`,
+        filters: [{ name: t("qpcr.experimentProject"), extensions: ["json"] }],
+      });
+      if (!path) return;
+      const bytes = new TextEncoder().encode(JSON.stringify(experimentDocument));
+      if (bytes.byteLength > 256 * 1024 * 1024) throw new Error(t("qpcr.experimentProjectTooLarge"));
+      await writeFileBytes(path, bytes.buffer, true);
+      pushToast("success", t("qpcr.experimentProjectSaved"));
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : String(reason);
+      pushToast("error", localizeErrorMessage(message, app.language) || message);
+    }
+  }
+
+  async function openExperimentProject(): Promise<void> {
+    try {
+      if (plateSessions.length > 0 && !window.confirm(t("qpcr.experimentReplaceConfirm"))) return;
+      const selected = await openDialog({ multiple: false, filters: [{ name: t("qpcr.experimentProject"), extensions: ["json"] }] });
+      if (typeof selected !== "string") return;
+      const bytes = await readFileBytes(selected);
+      if (bytes.byteLength > 256 * 1024 * 1024) throw new Error(t("qpcr.experimentProjectTooLarge"));
+      const project: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+      if (!isExperimentDocument(project)) throw new Error(t("qpcr.experimentProjectInvalid"));
+      plateSessions = project.plates.map((plate) => ({
+        id: plate.id, source: plate.source, editor: createRunEditorState(plate.document),
+      }));
+      experimentName = project.name;
+      activePlateId = plateSessions[0]?.id ?? "";
+      runMapPath = "";
+      importBatch = null;
+      runImportErrors = [];
+      runImportStatus = "success";
+      pushToast("success", t("qpcr.experimentProjectLoaded"));
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : String(reason);
+      pushToast("error", localizeErrorMessage(message, app.language) || message);
     }
   }
 
@@ -870,40 +1047,94 @@
                 </button>
               {/if}
             </div>
-            <div class="rounded-md border border-border bg-surface-2 p-2">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="text-callout font-medium">{t("qpcr.rawImport")}</span>
-                <button type="button" class="mynx-btn ml-auto" onclick={() => void pickRunFile()} disabled={runImportStatus === "running" || !!runMapPath}>{t("qpcr.open")}</button>
-                <button type="button" class="mynx-btn" onclick={() => void pickRunFile(true)} disabled={runImportStatus === "running" || !!runMapPath}>{t("qpcr.mapTable")}</button>
-                {#if runImportStatus === "running" && runImportJob !== null}
-                  <button type="button" class="mynx-btn" onclick={() => void tasksCancel(runImportJob!)}>{t("qpcr.rawImportCancel")}</button>
-                {/if}
+            <section class="flex min-w-0 flex-col gap-3" aria-labelledby="qpcr-experiment-import-title">
+              <div class="flex flex-wrap items-end gap-2">
+                <div class="min-w-0 flex-1">
+                  <h2 id="qpcr-experiment-import-title" class="text-callout font-semibold">{t("qpcr.experimentImportTitle")}</h2>
+                  <p class="text-footnote text-text-secondary">{t("qpcr.experimentImportIntro")}</p>
+                </div>
+                <button type="button" class="mynx-btn" onclick={() => void openExperimentProject()} disabled={runImportStatus === "running" || !!importBatch}>{t("qpcr.experimentProjectOpen")}</button>
+                <button type="button" class="mynx-btn" onclick={() => void saveExperimentProject()} disabled={plateSessions.length === 0 || runImportStatus === "running" || !!importBatch}>{t("qpcr.experimentProjectSave")}</button>
               </div>
-              <p class="mt-1 text-footnote text-text-secondary">{t("qpcr.rawImportHint")}</p>
-              {#if runImportStatus === "running"}<progress class="mt-1 w-full" aria-label={t("qpcr.executing")}></progress>{/if}
-              {#if runImportStatus !== "idle" && runImportStatus !== "running"}{@render phaseBadge(runImportStatus)}{/if}
-              {#if runImportStatus === "error"}<p class="mt-1 text-footnote text-danger" role="alert">{t("qpcr.rawImportFailed", { detail: runImportError })}</p>{/if}
-            </div>
+
+              <div class="grid min-w-0 gap-3 lg:grid-cols-2">
+                <section class="mynx-card flex min-w-0 flex-col gap-2 p-3" aria-labelledby="qpcr-vendor-import-title">
+                  <h3 id="qpcr-vendor-import-title" class="flex items-center gap-2 text-callout font-semibold">
+                    <IconDna size={16} stroke={1.75} aria-hidden="true" />{t("qpcr.vendorImportTitle")}
+                  </h3>
+                  <p class="min-h-10 text-footnote text-text-secondary">{t("qpcr.vendorImportHint")}</p>
+                  <button type="button" class="mynx-btn self-start" onclick={() => void pickVendorFiles()} disabled={runImportStatus === "running" || !!importBatch || !!runMapPath}>
+                    <IconFolderOpen size={14} stroke={1.75} aria-hidden="true" />{t("qpcr.addVendorFiles")}
+                  </button>
+                </section>
+                <section class="mynx-card flex min-w-0 flex-col gap-2 p-3" aria-labelledby="qpcr-results-import-title">
+                  <h3 id="qpcr-results-import-title" class="flex items-center gap-2 text-callout font-semibold">
+                    <IconFileSpreadsheet size={16} stroke={1.75} aria-hidden="true" />{t("qpcr.resultsImportTitle")}
+                  </h3>
+                  <p class="min-h-10 text-footnote text-text-secondary">{t("qpcr.resultsImportHint")}</p>
+                  <div class="flex flex-wrap gap-2">
+                    <button type="button" class="mynx-btn" onclick={() => void pickExportedFiles()} disabled={runImportStatus === "running" || !!importBatch || !!runMapPath}>{t("qpcr.addResultsFiles")}</button>
+                    <button type="button" class="mynx-btn" onclick={() => void pickExportedFiles(true)} disabled={runImportStatus === "running" || !!importBatch || !!runMapPath}>{t("qpcr.mapTable")}</button>
+                  </div>
+                </section>
+              </div>
+
+              {#if runImportStatus === "running"}
+                <div role="status" aria-live="polite" class="flex flex-wrap items-center gap-2 text-footnote text-text-secondary">
+                  <progress class="min-w-24 flex-1" aria-label={t("qpcr.executing")}></progress>
+                  <span>{runImportProgress}</span>
+                  {#if runImportJob !== null}<button type="button" class="mynx-btn" onclick={() => void tasksCancel(runImportJob!)}>{t("qpcr.rawImportCancel")}</button>{/if}
+                </div>
+              {:else if runImportStatus !== "idle"}
+                <div role="status" class="flex flex-wrap items-center gap-2">{@render phaseBadge(runImportStatus)}</div>
+              {/if}
+              {#if runImportErrors.length}
+                <ul class="space-y-1 text-footnote text-danger" role="alert" aria-label={t("qpcr.experimentImportErrors")}>
+                  {#each runImportErrors as item, index (`${item.path}-${index}`)}
+                    <li><span class="font-medium">{fileLabelOf(item.path)}:</span> {item.message}</li>
+                  {/each}
+                </ul>
+              {/if}
+            </section>
             {#if runMapPath}
               {#key runMapPath}
-                <RunTableMapper path={runMapPath} onImport={useRun} onClose={() => (runMapPath = "")} />
+                <RunTableMapper path={runMapPath} onImport={handleMappedRun} onClose={closeRunMapper} />
               {/key}
             {/if}
-            {#if runEditor}
-              {#if runEditor.document.metadata.runNames?.length > 1}
-                <label class="flex min-w-0 flex-col gap-1">
-                  {t("qpcr.importRunChoice")}
-                  <select class="mynx-input" value={runEditor.document.metadata.runIndex} disabled={runImportStatus === "running"}
-                    onchange={(event) => void importRun(runEditor!.document.metadata.sourceFile, Number(event.currentTarget.value))}>
-                    {#each runEditor.document.metadata.runNames as name, index (index)}
-                      <option value={index}>{name || index + 1}</option>
-                    {/each}
-                  </select>
-                </label>
+            {#if plateSessions.length > 0}
+              <section class="mynx-card flex min-w-0 flex-col gap-3 p-3" aria-labelledby="qpcr-experiment-plates-title">
+                <div class="flex flex-wrap items-end gap-2">
+                  <div class="min-w-0 flex-1">
+                    <h3 id="qpcr-experiment-plates-title" class="text-callout font-semibold">{t("qpcr.experimentPlates", { count: String(plateSessions.length) })}</h3>
+                    <p class="text-footnote text-text-secondary">{t("qpcr.experimentOrderHint")}</p>
+                  </div>
+                  <label for="qpcr-experiment-name" class="flex min-w-48 flex-col gap-1 text-footnote">
+                    {t("qpcr.experimentName")}
+                    <input id="qpcr-experiment-name" class="mynx-input" bind:value={experimentName} maxlength="120" />
+                  </label>
+                </div>
+                <ol class="space-y-1" aria-label={t("qpcr.experimentPlates", { count: String(plateSessions.length) })}>
+                  {#each plateSessions as plate, index (plate.id)}
+                    {@const name = plateDisplayName(plate)}
+                    <li class="flex min-w-0 items-center gap-1 rounded-md border border-border p-1">
+                      <button type="button" class="flex min-w-0 flex-1 items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-surface-2 {activePlateId === plate.id ? 'bg-accent/10' : ''}"
+                        aria-pressed={activePlateId === plate.id} title={plate.editor.document.metadata.sourceFile} onclick={() => (activePlateId = plate.id)}>
+                        <span class="shrink-0 text-footnote text-text-secondary">{index + 1}.</span>
+                        <span class="mynx-truncate min-w-0 flex-1 text-callout font-medium">{name}</span>
+                        <span class="shrink-0 text-footnote text-text-secondary">{plate.source === "vendorRaw" ? t("qpcr.vendorImportShort") : t("qpcr.resultsImportShort")}</span>
+                        <span class="shrink-0 text-footnote">{plate.editor.document.plate === "wells96" ? "96" : "384"}</span>
+                      </button>
+                      <button type="button" class="mynx-btn" aria-label={t("qpcr.plateMoveUp", { name })} title={t("qpcr.plateMoveUp", { name })} disabled={index === 0} onclick={() => movePlate(index, -1)}><IconChevronUp size={14} stroke={1.75} aria-hidden="true" /></button>
+                      <button type="button" class="mynx-btn" aria-label={t("qpcr.plateMoveDown", { name })} title={t("qpcr.plateMoveDown", { name })} disabled={index === plateSessions.length - 1} onclick={() => movePlate(index, 1)}><IconChevronDown size={14} stroke={1.75} aria-hidden="true" /></button>
+                      <button type="button" class="mynx-btn mynx-btn-danger" aria-label={t("qpcr.plateRemove", { name })} title={t("qpcr.plateRemove", { name })} onclick={() => removePlate(plate.id)}><IconTrash size={14} stroke={1.75} aria-hidden="true" /></button>
+                    </li>
+                  {/each}
+                </ol>
+              </section>
+              {#if activePlate}
+                {#key activePlate.id}<RunDocumentEditor editor={activePlate.editor} showAnalysis={false} />{/key}
               {/if}
-              {#key runEditor}
-                <RunDocumentEditor editor={runEditor} />
-              {/key}
+              <RunAnalysis experiment={experimentDocument} />
             {/if}
             {#if qpcr.sheetNames.length > 0}
               <label class="flex min-w-0 flex-col gap-1">

@@ -113,32 +113,47 @@ export function qpcrAnalysisTemplate(language: "zh" | "en"): string {
 }
 export function qpcrRunAnalysisRecord(
   language: "zh" | "en",
-  run: { document: RunDocument; channel: string; referenceChannel: string; referenceGene: string; controlGroup: string },
+  run: {
+    document?: RunDocument;
+    documents?: RunDocument[];
+    experiment?: { name: string };
+    channel: string;
+    referenceChannel: string;
+    referenceGene: string;
+    controlGroup: string;
+  },
   calculatedAt: string,
   outputFile: string,
 ): string {
-  const { document, channel, referenceChannel, referenceGene, controlGroup } = run;
+  const { channel, referenceChannel, referenceGene, controlGroup } = run;
+  const documents = run.documents?.length ? run.documents : run.document ? [run.document] : [];
   const zh = language === "zh";
-  const excludedWells = Object.entries(document.assignments.wells)
-    .filter(([, assignment]) => assignment?.excluded)
-    .map(([position]) => position);
-  const report = document.qcReport;
-  const confirmed =
-    report?.findings.filter(
-      (finding) =>
-        finding.userConfirmed &&
-        finding.wells.some((well) => {
-          const position = `${String.fromCharCode(65 + well.row)}${String(well.column + 1).padStart(2, "0")}`;
-          return excludedWells.includes(position);
-        }),
-    ) ?? [];
+  const plateLabel = (document: RunDocument) =>
+    [document.metadata.sourceFile, document.metadata.runNames?.[document.metadata.runIndex ?? 0]]
+      .filter(Boolean).join(" / ");
+  const excludedWells = documents.flatMap((document) =>
+    Object.entries(document.assignments.wells)
+      .filter(([, assignment]) => assignment?.excluded)
+      .map(([position]) => `${plateLabel(document)} · ${position}`),
+  );
+  const qcReports = documents.flatMap((document) => document.qcReport ? [{ document, report: document.qcReport }] : []);
+  const confirmed = qcReports.flatMap(({ document, report }) => report.findings
+    .filter((finding) => finding.userConfirmed && finding.wells.some((well) => {
+      const position = `${String.fromCharCode(65 + well.row)}${String(well.column + 1).padStart(2, "0")}`;
+      return document.assignments.wells[position]?.excluded;
+    }))
+    .map((finding) => ({ ...finding, source: plateLabel(document) })));
+  const pending = qcReports.flatMap(({ document, report }) => report.findings
+    .filter((finding) => !finding.userConfirmed)
+    .map((finding) => ({ ...finding, source: plateLabel(document) })));
   const fields = [
     [
       zh ? "仪器型号与软件版本" : "Instrument model and software version",
-      [document.metadata.instrument, document.metadata.softwareVersion].filter(Boolean).join(" / "),
+      [...new Set(documents.map((document) => [document.metadata.instrument, document.metadata.softwareVersion]
+        .filter(Boolean).join(" / ")).filter(Boolean))].join("; "),
     ],
     [zh ? "原始数据文件/工作表" : "Raw data file / worksheet",
-      [document.metadata.sourceFile, document.metadata.runNames?.[document.metadata.runIndex ?? 0]].filter(Boolean).join(" / ")],
+      run.experiment?.name ? `${run.experiment.name}\n${documents.map(plateLabel).join("\n")}` : documents.map(plateLabel).join("\n")],
     [zh ? "参考基因" : "Reference gene", referenceGene],
     [zh ? "分析方法（2^-ΔCt / 2^-ΔΔCt）" : "Analysis method (2^-ΔCt / 2^-ΔΔCt)", "2^-ΔΔCt"],
     [zh ? "对照组" : "Control group", controlGroup],
@@ -152,9 +167,13 @@ export function qpcrRunAnalysisRecord(
     ],
     [
       zh ? "归一化与统计方法" : "Normalization and statistical methods",
-      zh
-        ? "按样本与靶标在板上出现的顺序配对。每个完整配对先计算 2^-ΔCt，再除以该靶标在对照组内的平均值。排除和未检出的孔保留原位置，缺失配对不参与均值和标准差。"
-        : "Target and reference wells are paired in plate order within each sample. Each complete pair's 2^-ΔCt is divided by the calibrator mean for that target. Excluded and undetermined wells retain their slots. Incomplete pairs do not contribute to the mean or standard deviation.",
+      run.experiment
+        ? zh
+          ? "按样本与靶标在实验板列表顺序、每板孔位顺序配对。每个完整配对先计算 2^-ΔCt，再除以该靶标在对照组内的平均值。排除和未检出的孔保留原位置，缺失配对不参与均值和标准差。"
+          : "Target and reference wells are paired by experiment plate order, then by well order within each plate. Each complete pair's 2^-ΔCt is divided by the calibrator mean for that target. Excluded and undetermined wells retain their slots. Incomplete pairs do not contribute to the mean or standard deviation."
+        : zh
+          ? "按样本与靶标在板上出现的顺序配对。每个完整配对先计算 2^-ΔCt，再除以该靶标在对照组内的平均值。排除和未检出的孔保留原位置，缺失配对不参与均值和标准差。"
+          : "Target and reference wells are paired in plate order within each sample. Each complete pair's 2^-ΔCt is divided by the calibrator mean for that target. Excluded and undetermined wells retain their slots. Incomplete pairs do not contribute to the mean or standard deviation.",
     ],
   ];
   let record = qpcrAnalysisTemplate(language);
@@ -169,11 +188,13 @@ export function qpcrRunAnalysisRecord(
   const channelLabel = zh ? "分析通道" : "Analysis channel";
   const referenceLabel = zh ? "内参通道" : "Reference channel";
   const formatFinding = (finding: (typeof confirmed)[number]) =>
-    `- ${zh ? finding.message : (finding.messageEn ?? finding.message)} (${JSON.stringify(finding.details)})`;
-  const pending = report?.findings.filter((finding) => !finding.userConfirmed) ?? [];
-  const settings = report?.config ? `- ${zh ? "最近一次诊断设置" : "Last QC settings"}${separator} ${JSON.stringify(report.config)} (${report.timestamp})\n` : "";
-  const recommendation = report?.summary.referenceGeneRecommendation;
-  const referenceNote = recommendation ? `- ${zh ? "内参稳定性建议" : "Reference stability recommendation"}${separator} ${recommendation}\n` : "";
+    `- ${finding.source} · ${zh ? finding.message : (finding.messageEn ?? finding.message)} (${JSON.stringify(finding.details)})`;
+  const settings = qcReports.map(({ document, report }) => report.config
+    ? `- ${plateLabel(document)}${separator} ${JSON.stringify(report.config)} (${report.timestamp})\n` : "").join("");
+  const recommendations = [...new Set(qcReports.map(({ report }) => report.summary.referenceGeneRecommendation).filter(Boolean))];
+  const referenceNote = recommendations.length
+    ? `- ${zh ? "内参稳定性建议" : "Reference stability recommendation"}${separator} ${recommendations.join("; ")}\n`
+    : "";
   return [
     `${record}\n## ${qcTitle}\n\n- ${channelLabel}${separator} ${channel}\n- ${referenceLabel}${separator} ${referenceChannel}\n${settings}${referenceNote}`,
     confirmed.length ? `\n### ${confirmedTitle}\n\n${confirmed.map(formatFinding).join("\n")}\n` : "",

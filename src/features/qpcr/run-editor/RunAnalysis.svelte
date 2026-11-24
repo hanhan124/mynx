@@ -5,12 +5,13 @@
   import CopyableText from "../../../components/CopyableText.svelte";
   import type { RunCalculation } from "../../../lib/contracts/generated/qpcr_run/RunCalculation.js";
   import type { RunDocument } from "../../../lib/contracts/generated/qpcr_run/RunDocument.js";
-  import { qpcrCalculateRun, qpcrInjectCharts, workerRenderWorkbook, writeFileBytes } from "../client.js";
+  import type { QpcrExperimentDocument } from "../../../lib/contracts/generated/qpcr_run/QpcrExperimentDocument.js";
+  import { qpcrCalculateExperiment, qpcrCalculateRun, qpcrInjectCharts, workerRenderWorkbook, writeFileBytes } from "../client.js";
   import { qpcrRunAnalysisRecord } from "../analysis-template.js";
   import { baseName, qpcr } from "../state.svelte";
   import { targetFor, wellLabel } from "./state.svelte.js";
 
-  let { document }: { document: RunDocument } = $props();
+  let { document, experiment }: { document?: RunDocument; experiment?: QpcrExperimentDocument } = $props();
   const id = $props.id();
   let channelChoice = $state("");
   let referenceChannelChoice = $state("");
@@ -23,11 +24,12 @@
   let exporting = $state(false);
   let exportError = $state("");
 
-  const channels = $derived([...new Set(document.wells.flatMap((well) => Object.keys(well.cqChannels)))]);
+  const documents = $derived(experiment?.plates.map((plate) => plate.document) ?? (document ? [document] : []));
+  const channels = $derived([...new Set(documents.flatMap((item) => item.wells.flatMap((well) => Object.keys(well.cqChannels))))]);
   const channel = $derived(channels.length === 1 ? channels[0] : channelChoice);
   const referenceChannel = $derived(referenceChannelChoice || channel);
-  const assignments = $derived(document.wells.flatMap((well) => {
-    const assignment = document.assignments.wells[wellLabel(well.position)];
+  const assignments = $derived(documents.flatMap((item) => item.wells.flatMap((well) => {
+    const assignment = item.assignments.wells[wellLabel(well.position)];
     return assignment?.taskType === "unknown"
       ? Object.keys(well.cqChannels).map((channel) => ({
           channel, sample: assignment.sampleName, target: targetFor(assignment, channel),
@@ -35,7 +37,7 @@
           calibrator: assignment.isCalibratorSample,
         }))
       : [];
-  }));
+  })));
   const references = $derived([...new Set(assignments.filter((item) => item.channel === referenceChannel)
     .map((item) => item.target).filter((name) => name.trim()))]);
   const controls = $derived([...new Set(assignments.filter((item) => item.channel === channel)
@@ -50,7 +52,7 @@
   const controlGroup = $derived(controlChoice || (markedControls.length === 1 ? markedControls[0] : ""));
   const input = $derived(
     channels.includes(channel) && references.includes(referenceGene) && controls.includes(controlGroup)
-      ? { document, channel, referenceChannel, referenceGene, controlGroup }
+      ? { document, experiment, documents, channel, referenceChannel, referenceGene, controlGroup }
       : null,
   );
   const current = $derived(completed?.input === input ? completed : null);
@@ -58,7 +60,22 @@
   const series = $derived(current?.value.result.chartSeries ?? []);
   const visibleSeries = $derived(series.find((item) => item.geneName === geneChoice) ?? series[0]);
   const scale = $derived(Math.max(1, ...(visibleSeries?.points.map((point) => point.avg) ?? [])));
-  const fileStem = $derived(baseName(document.metadata.sourceFile).replace(/\.[^.]+$/, ""));
+  const fileStem = $derived(Array.from((experiment?.name.trim() || baseName(documents[0]?.metadata.sourceFile ?? "qpcr-experiment").replace(/\.[^.]+$/, ""))
+    .replace(/[<>:"/\\|?*]/g, "-"), (character) => character.charCodeAt(0) <= 31 ? "-" : character)
+    .join("").slice(0, 80) || "qpcr-experiment");
+  const partialChannelCoverage = $derived(experiment !== undefined && documents.filter((item) =>
+    item.wells.some((well) => Object.hasOwn(well.cqChannels, channel))).length < documents.length);
+  const missingCalibratorPlates = $derived(experiment !== undefined && documents.filter((item) =>
+    item.wells.some((well) => Object.keys(well.cqChannels).includes(channel)) &&
+    !item.wells.some((well) => item.assignments.wells[wellLabel(well.position)]?.sampleName === controlGroup &&
+      item.assignments.wells[wellLabel(well.position)]?.taskType === "unknown" && Object.hasOwn(well.cqChannels, channel))).length);
+  const missingReferencePlates = $derived(experiment !== undefined && documents.filter((item) =>
+    item.wells.some((well) => Object.hasOwn(well.cqChannels, referenceChannel)) &&
+    !item.wells.some((well) => {
+      const assignment = item.assignments.wells[wellLabel(well.position)];
+      return assignment?.taskType === "unknown" && targetFor(assignment, referenceChannel) === referenceGene &&
+        Object.hasOwn(well.cqChannels, referenceChannel);
+    })).length);
   const workbookPath = $derived(saved && saved.calculation === current?.value ? saved.path : "");
 
   $effect(() => {
@@ -67,7 +84,12 @@
     let active = true;
     const timer = setTimeout(async () => {
       try {
-        const value = await qpcrCalculateRun(request.document, request.channel, request.referenceGene, request.controlGroup, request.referenceChannel);
+        const value = request.experiment
+          ? await qpcrCalculateExperiment(request.experiment, request.channel, request.referenceGene, request.controlGroup, request.referenceChannel)
+          : request.document
+            ? await qpcrCalculateRun(request.document, request.channel, request.referenceGene, request.controlGroup, request.referenceChannel)
+            : null;
+        if (!value) throw new Error("No qPCR run is available for analysis.");
         if (active) completed = { input: request, value, calculatedAt: new Date().toISOString() };
       } catch (error) {
         if (active) failed = { input: request, message: error instanceof Error ? error.message : String(error) };
@@ -138,6 +160,12 @@
 <section class="flex min-w-0 flex-col gap-3 border-t border-border pt-3" aria-labelledby={`${id}-title`}>
   <h3 id={`${id}-title`} class="text-callout font-semibold">ΔΔCt</h3>
   <p class="text-footnote text-text-secondary">{t("qpcr.runPairing")}</p>
+  {#if experiment}
+    <p class="text-footnote text-text-secondary">{t("qpcr.experimentPairingHint")}</p>
+    {#if partialChannelCoverage}<p class="text-footnote text-warning" role="status">{t("qpcr.experimentChannelCoverage")}</p>{/if}
+    {#if missingCalibratorPlates}<p class="text-footnote text-warning" role="status">{t("qpcr.experimentCalibratorCoverage", { sample: controlGroup })}</p>{/if}
+    {#if missingReferencePlates}<p class="text-footnote text-warning" role="status">{t("qpcr.experimentReferenceCoverage", { target: referenceGene })}</p>{/if}
+  {/if}
   <div class="grid gap-2 lg:grid-cols-3">
     <label for={`${id}-channel`} class="flex min-w-0 flex-col gap-1">
       <span>{t("qpcr.runChannel")}</span>

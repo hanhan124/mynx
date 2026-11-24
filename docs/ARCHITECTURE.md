@@ -86,5 +86,6 @@ Rust workspace。主应用直接位于仓库根目录。
 | Tauri JS API/插件按 Rust minor 版本精确锁定 | Tauri 启动器会拒绝跨 minor 的 API/插件组合；根目录 `package.json` 与 Cargo.lock 保持 2.11.5 运行栈兼容。 |
 | QpcrPlotRunConfig 的 JSON Schema 用存根 | schemars 1.0 对该类型无限递归（未定位根因）；TS 绑定为权威。 |
 | 原始 qPCR 读取与原生写回 | OpenReadout 读取 Thermo/ABI EDS、RDML、Roche `.ixo`、`.lc96p` 和可识别的 ABI/CFX 结果表；Mynx 另读 Bio-Rad `.pcrd`。Rotor-Gene `.rex` 使用转子管位，与当前 RunDocument 96/384 微孔板模型不兼容。Rust 只对 CFX `.pcrd`、已识别的 Thermo/ABI EDS XML/JSON 与 `.rdml/.rdm` 提供原生保存。编辑态 `WellAssignment` 与原始读数分离；写回只改板图/分析元数据，先保存到带原扩展名的同目录临时文件并重新解析、逐孔校验，再原子替换/另存。未知容器、受保护文件、会影响 RDML 其他运行的共享定义变更和目标格式无法表达的设置组合拒绝写回。CFX Maestro 重开/重算已实测；EDS 与 RDML 目前有 Rust 往返校验，官方应用重开仍需人工验证。`.pcrd` 本身不含已计算 Cq，ΔΔCt 兼容旧工作流仍可通过仪器 Cq 导出表输入。 |
+| 多板 qPCR 实验 | `QpcrExperimentDocument` 保存有序的 `QpcrExperimentPlate` 集合；每板的 `RunDocument` 与来源类型独立，原始观测与用户编辑分开。实验分析按板列表顺序、板内孔位顺序汇总相同 Sample/Target 的观测并复用既有 Rust ΔΔCt 计算；没有所选 Cq 通道的原始板保留给曲线/QC，但不生成空复孔参与计算。相同 Sample 名表示同一技术重复组，应用不推断生物学重复。实验项目 JSON 保存所有板与编辑状态；原生厂商文件仍按板独立写回。 |
 | hash 路由自研（10 行） | 仅 6 条路由 + menu 事件兼容；避免引入 Svelte 4 生态路由器。 |
 | 不再注册 tauri-plugin-store | 新持久化为 SQLite；Rust 直接读旧 config.json 迁移，权限面缩小。 |

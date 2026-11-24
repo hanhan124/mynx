@@ -43,6 +43,7 @@
 | Thermo/ABI `.eds` 与 RDML 原生写回 | 仅对检测到的 Thermo/ABI EDS XML (`apldbio/sds/plate_setup.xml`)、QuantStudio EDS JSON (`setup/plate_setup.json`) 和标准 RDML 开放原生保存；写回样本/靶标/任务/排除状态及格式支持的 ΔΔCt 设置，保留原始曲线条目；先写同目录临时副本并重新导入校验，再原子保存。未知 EDS 布局、加密/不支持的 ZIP 条目和无法由格式表达的多内参/多校准组合拒绝写回。RDML 修改共享样本/靶标定义前会检查其他运行引用，避免跨运行静默改动 | Rust 级往返导入校验已实现；尚未用 Thermo/ABI 官方软件或多种 RDML 消费端完成人工重开验证，因此现阶段作为有明确格式限制的实验性保存；未识别的原始格式只读，可导出 Mynx JSON 模板或标准结果表 |
 | Roche `.ixo` / `.lc96p` 与 RDML 裸 XML | `.ixo` 通过 OpenReadout 导入；`.lc96p` 按 RDML 读取；裸 `.xml` 仅在根元素为 RDML 时接受。它们当前可读和进行曲线/QC 检查，但不会显示原生写回入口；`.ixo` 运行仍须为 96/384 微孔板 | `.lc96p` 与裸 RDML XML 路由由集成测试覆盖；`.ixo` 格式由锁定的 OpenReadout reader 实现，需用真实 96/384 文件验证孔位/曲线 |
 | Qiagen Rotor-Gene `.rex` | 暂不进入 RunDocument 编辑器：Rotor-Gene 以转子管号和单列几何描述样本，当前板图契约只允许 96/384 微孔板。可先从仪器导出结果表并手动映射 | 扩展 RunDocument 到转子布局前，不做原始文件读写或伪造 A01 坐标 |
+| 多板实验项目 | `QpcrExperimentDocument` 保留有序板列表与每板独立来源；原始仪器文件和厂商导出表分框多选导入，文件内多个运行各自成为板。无所选 Cq 通道的原始板继续用于曲线/QC，不进入 ΔΔCt；其余跨板相同 Sample/Target 名会合并，观测按板列表顺序、再按板内孔位顺序配对；不同生物学样本必须用不同 Sample 名。JSON 项目可恢复全部 Mynx 编辑与读数；原生写回仍逐板、逐来源文件进行 | 单板算法黄金行为保持；新增跨板聚合、无 Cq 板跳过和空板列表验证。回归需覆盖 4–5 板、排序、同名汇总、项目往返及各板分别写回 |
 
 ## RNA-seq
 

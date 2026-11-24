@@ -264,53 +264,101 @@ pub fn calculate_run_with_reference_channel(
     reference_gene: &str,
     control_group: &str,
 ) -> Result<RunCalculation, MynxError> {
+    calculate_documents_with_reference_channel(
+        std::slice::from_ref(document),
+        channel,
+        reference_channel,
+        reference_gene,
+        control_group,
+    )
+}
+
+pub fn calculate_experiment_with_reference_channel(
+    documents: &[RunDocument],
+    channel: &str,
+    reference_channel: &str,
+    reference_gene: &str,
+    control_group: &str,
+) -> Result<RunCalculation, MynxError> {
+    calculate_documents_with_reference_channel(
+        documents,
+        channel,
+        reference_channel,
+        reference_gene,
+        control_group,
+    )
+}
+
+fn calculate_documents_with_reference_channel(
+    documents: &[RunDocument],
+    channel: &str,
+    reference_channel: &str,
+    reference_gene: &str,
+    control_group: &str,
+) -> Result<RunCalculation, MynxError> {
+    if documents.is_empty() {
+        return Err(MynxError::validation("Add at least one plate before calculating."));
+    }
     let mut samples = Vec::new();
     let mut targets = Vec::new();
     let mut observations: HashMap<(&str, &str), Vec<Option<f64>>> = HashMap::new();
-    let mut wells = document.wells.iter().collect::<Vec<_>>();
-    wells.sort_by_key(|well| (well.position.row, well.position.column));
-    for well in wells {
-        if well.position.row >= document.plate.rows()
-            || well.position.column >= document.plate.columns()
-        {
-            return Err(MynxError::validation(
-                "A well position is outside the imported plate.",
-            ));
-        }
-        let Some(assignment) = document.assignments.wells.get(&well.position.label()) else {
-            continue;
-        };
-        let sample = assignment.sample_name.as_str();
-        if assignment.task_type != TaskType::Unknown || sample.trim().is_empty() {
+    for document in documents {
+        // Some raw formats (notably CFX .pcrd) contain curves and assignments
+        // but no instrument-computed Cq. Keep those plates available for QC,
+        // but don't add empty replicate slots when a separate Cq export is used.
+        if !document.wells.iter().any(|well| {
+            well.cq_channels.contains_key(channel)
+                || well.cq_channels.contains_key(reference_channel)
+        }) {
             continue;
         }
-        for selected_channel in [channel, reference_channel]
-            .into_iter()
-            .take(if channel == reference_channel { 1 } else { 2 })
-        {
-            let target = assignment.target_for(selected_channel);
-            let expected_channel = if target == reference_gene {
-                reference_channel
-            } else {
-                channel
-            };
-            if target.trim().is_empty() || selected_channel != expected_channel {
-                continue;
+        let mut wells = document.wells.iter().collect::<Vec<_>>();
+        wells.sort_by_key(|well| (well.position.row, well.position.column));
+        for well in wells {
+            if well.position.row >= document.plate.rows()
+                || well.position.column >= document.plate.columns()
+            {
+                return Err(MynxError::validation(
+                    "A well position is outside the imported plate.",
+                ));
             }
-            let Some(cq) = well.cq_channels.get(selected_channel) else {
+            let Some(assignment) = document.assignments.wells.get(&well.position.label()) else {
                 continue;
             };
-            if !samples.contains(&sample) {
-                samples.push(sample);
+            let sample = assignment.sample_name.as_str();
+            if assignment.task_type != TaskType::Unknown || sample.trim().is_empty() {
+                continue;
             }
-            if !targets.contains(&target) {
-                targets.push(target);
+            for selected_channel in [channel, reference_channel]
+                .into_iter()
+                .take(if channel == reference_channel { 1 } else { 2 })
+            {
+                let target = assignment.target_for(selected_channel);
+                let expected_channel = if target == reference_gene {
+                    reference_channel
+                } else {
+                    channel
+                };
+                if target.trim().is_empty() || selected_channel != expected_channel {
+                    continue;
+                }
+                if !samples.contains(&sample) {
+                    samples.push(sample);
+                }
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+                let value = well
+                    .cq_channels
+                    .get(selected_channel)
+                    .copied()
+                    .flatten()
+                    .filter(|value| value.is_finite() && !assignment.excluded);
+                observations
+                    .entry((sample, target))
+                    .or_default()
+                    .push(value);
             }
-            let value = cq.filter(|value| value.is_finite() && !assignment.excluded);
-            observations
-                .entry((sample, target))
-                .or_default()
-                .push(value);
         }
     }
     if targets.len() < 2 || !targets.contains(&reference_gene) || !samples.contains(&control_group)
@@ -461,6 +509,101 @@ mod tests {
         let mut document = document_with_replicates();
         document.assignments.wells.get_mut("A02").unwrap().excluded = true;
         assert!(calculate_run(&document, "FAM", "Ref", "Control").is_err());
+    }
+
+    #[test]
+    fn experiment_calculation_combines_matching_samples_across_plates_in_plate_order() {
+        fn plate(treatment_target_cq: f64) -> RunDocument {
+            let mut document = blank_document(PlateFormat::Wells96, "plate.csv".into());
+            let reactions = [
+                ("Control", "Ref", 20.0),
+                ("Control", "Target", 24.0),
+                ("Treatment", "Ref", 20.0),
+                ("Treatment", "Target", treatment_target_cq),
+            ];
+            for (index, (sample, target, cq)) in reactions.into_iter().enumerate() {
+                let well = &mut document.wells[index];
+                well.cq_channels.insert("FAM".into(), Some(cq));
+                let assignment = document
+                    .assignments
+                    .wells
+                    .get_mut(&well.position.label())
+                    .unwrap();
+                assignment.sample_name = sample.into();
+                assignment.target_name = target.into();
+            }
+            document
+        }
+
+        let calculation = calculate_experiment_with_reference_channel(
+            &[
+                {
+                    let mut raw = plate(23.0);
+                    for well in &mut raw.wells {
+                        well.cq_channels.clear();
+                    }
+                    raw
+                },
+                plate(23.0),
+                plate(25.0),
+            ],
+            "FAM",
+            "FAM",
+            "Ref",
+            "Control",
+        )
+        .unwrap();
+
+        let points = &calculation.result.chart_series[0].points;
+        assert_eq!(points[0].name, "Control");
+        assert_eq!(points[0].avg, 1.0);
+        assert_eq!(points[1].name, "Treatment");
+        assert_eq!(points[1].avg, 1.25);
+        assert_eq!(calculation.repeat_count, 2);
+    }
+
+    #[test]
+    fn experiment_calculation_rejects_an_empty_plate_list() {
+        assert!(calculate_experiment_with_reference_channel(
+            &[], "FAM", "FAM", "Ref", "Control"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn missing_channel_keeps_its_replicate_slot() {
+        let mut document = blank_document(PlateFormat::Wells96, "plate.csv".into());
+        let reactions = [
+            ("Control", "Ref", None),
+            ("Control", "Ref", Some(20.0)),
+            ("Control", "Target", Some(24.0)),
+            ("Control", "Target", Some(24.0)),
+            ("Treatment", "Ref", None),
+            ("Treatment", "Ref", Some(20.0)),
+            ("Treatment", "Target", Some(23.0)),
+            ("Treatment", "Target", Some(23.0)),
+        ];
+        for (index, (sample, target, cq)) in reactions.into_iter().enumerate() {
+            let well = &mut document.wells[index];
+            if let Some(cq) = cq {
+                well.cq_channels.insert("FAM".into(), Some(cq));
+            }
+            let assignment = document
+                .assignments
+                .wells
+                .get_mut(&well.position.label())
+                .unwrap();
+            assignment.sample_name = sample.into();
+            assignment.target_name = target.into();
+        }
+
+        let calculation = calculate_run(&document, "FAM", "Ref", "Control").unwrap();
+        let points = &calculation.result.chart_series[0].points;
+        assert_eq!(points[0].name, "Control");
+        assert_eq!(points[0].avg, 1.0);
+        assert_eq!(points[1].name, "Treatment");
+        assert_eq!(points[1].avg, 2.0);
+        assert_eq!(calculation.repeat_count, 2);
     }
 
     #[test]

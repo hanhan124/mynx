@@ -2,7 +2,8 @@
 
 use mynx_contracts::qpcr::SheetSnapshot;
 use mynx_contracts::qpcr_run::{
-    PlateFormat, QcConfig, QcReport, RunCalculation, RunDocument, RunTableMapping, RunTablePreview,
+    PlateFormat, QpcrExperimentDocument, QcConfig, QcReport, RunCalculation, RunDocument,
+    RunTableMapping, RunTablePreview,
 };
 use mynx_contracts::task::{ErrorCode, MynxError, TaskKind};
 use std::path::Path;
@@ -167,6 +168,38 @@ pub async fn qpcr_calculate_run(
     tauri::async_runtime::spawn_blocking(move || {
         mynx_qpcr::run_document::calculate_run_with_reference_channel(
             &document,
+            &channel,
+            reference_channel.as_deref().unwrap_or(&channel),
+            &reference_gene,
+            &control_group,
+        )
+    })
+    .await
+    .map_err(|error| MynxError::internal(error.to_string()))?
+}
+
+#[tauri::command]
+pub async fn qpcr_calculate_experiment(
+    experiment: QpcrExperimentDocument,
+    channel: String,
+    reference_gene: String,
+    control_group: String,
+    reference_channel: Option<String>,
+) -> Result<RunCalculation, MynxError> {
+    if experiment.plates.is_empty() {
+        return Err(MynxError::validation("Add at least one plate before calculating."));
+    }
+    if experiment.plates.iter().any(|plate| plate.id.trim().is_empty()) {
+        return Err(MynxError::validation("Every experiment plate needs an identifier."));
+    }
+    let documents = experiment
+        .plates
+        .into_iter()
+        .map(|plate| plate.document)
+        .collect::<Vec<_>>();
+    tauri::async_runtime::spawn_blocking(move || {
+        mynx_qpcr::run_document::calculate_experiment_with_reference_channel(
+            &documents,
             &channel,
             reference_channel.as_deref().unwrap_or(&channel),
             &reference_gene,

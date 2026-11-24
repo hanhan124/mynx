@@ -19,7 +19,7 @@
   import RunAnalysis from "./RunAnalysis.svelte";
   import WellCurves from "./WellCurves.svelte";
 
-  let { editor }: { editor: RunEditorState } = $props();
+  let { editor, showAnalysis = true }: { editor: RunEditorState; showAnalysis?: boolean } = $props();
   let role = $state<TaskType | "">("");
   let sample = $state("");
   let target = $state("");
@@ -324,5 +324,5 @@
       </ul>
     {/if}
   </section>
-  <RunAnalysis document={editor.document} />
+  {#if showAnalysis}<RunAnalysis document={editor.document} />{/if}
 </section>
