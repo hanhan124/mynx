@@ -62,6 +62,50 @@ fn rdml_keeps_names_channels_curves_and_separate_runs() {
 }
 
 #[test]
+fn lightcycler_96_rdml_container_imports_as_read_only_native_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("lightcycler.lc96p");
+    let xml = r#"<rdml xmlns="http://www.rdml.org" version="1.3">
+        <dye id="FAM"/><sample id="Sample"><type>unkn</type></sample>
+        <target id="Target"><type>toi</type><dyeId id="FAM"/></target>
+        <experiment id="Experiment"><run id="Run">
+            <pcrFormat><rows>8</rows><columns>12</columns><rowLabel>ABC</rowLabel><columnLabel>123</columnLabel></pcrFormat>
+            <react id="1"><sample id="Sample"/><data><tar id="Target"/><cq>22.5</cq>
+                <adp><cyc>1</cyc><fluor>4</fluor></adp></data></react>
+        </run></experiment>
+    </rdml>"#;
+    write_zip(&path, &[("rdml_data.xml", xml)]);
+
+    let run = parse_run_file(path.to_str().unwrap()).unwrap();
+    assert_eq!(run.plate, PlateFormat::Wells96);
+    assert_eq!(run.assignments.wells["A01"].sample_name, "Sample");
+    assert!(run.metadata.native_format.is_none());
+}
+
+#[test]
+fn bare_rdml_xml_imports_as_read_only_native_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("run.xml");
+    std::fs::write(
+        &path,
+        r#"<rdml xmlns="http://www.rdml.org" version="1.3">
+            <dye id="FAM"/>
+            <sample id="Sample"><type>unkn</type></sample>
+            <target id="Target"><type>toi</type><dyeId id="FAM"/></target>
+            <experiment id="Experiment"><run id="Run">
+                <pcrFormat><rows>8</rows><columns>12</columns><rowLabel>ABC</rowLabel><columnLabel>123</columnLabel></pcrFormat>
+                <react id="1"><sample id="Sample"/><data><tar id="Target"/><cq>22.5</cq><adp><cyc>1</cyc><fluor>4</fluor></adp><adp><cyc>40</cyc><fluor>6</fluor></adp></data></react>
+            </run></experiment>
+        </rdml>"#,
+    )
+    .unwrap();
+
+    let run = parse_run_file(path.to_str().unwrap()).unwrap();
+    assert_eq!(run.wells[0].cq_channels["FAM"], Some(22.5));
+    assert!(run.metadata.native_format.is_none());
+}
+
+#[test]
 fn rdml_native_save_roundtrips_plate_edits_without_changing_curves() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source.rdml");

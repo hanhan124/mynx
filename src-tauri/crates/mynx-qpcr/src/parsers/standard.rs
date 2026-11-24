@@ -259,9 +259,14 @@ pub fn parse_eds(path: &str) -> Result<RunDocument, MynxError> {
 
 fn detect_native_format(path: &str, format: &str) -> Option<NativeRunFormat> {
     if format == RDML_FORMAT_ID {
-        return Some(NativeRunFormat::Rdml);
+        let extension = Path::new(path).extension()?.to_str()?;
+        return ["rdml", "rdm"]
+            .iter()
+            .any(|supported| extension.eq_ignore_ascii_case(supported))
+            .then_some(NativeRunFormat::Rdml);
     }
-    if format != EDS_FORMAT_ID {
+    let extension = Path::new(path).extension()?.to_str()?;
+    if format != EDS_FORMAT_ID || !extension.eq_ignore_ascii_case("eds") {
         return None;
     }
     let mut archive = ZipArchive::new(File::open(path).ok()?).ok()?;
@@ -292,7 +297,8 @@ fn eds_biological_groups(
         .file_names()
         .any(|name| name.eq_ignore_ascii_case("setup/plate_setup.json"))
     {
-        let bytes = read_zip_entry_limited(&mut archive, "setup/plate_setup.json", 256 * 1024 * 1024)?;
+        let bytes =
+            read_zip_entry_limited(&mut archive, "setup/plate_setup.json", 256 * 1024 * 1024)?;
         let value: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|error| MynxError::validation(format!("无法读取 EDS 板图 JSON：{error}")))?;
         let samples = value
@@ -335,7 +341,11 @@ fn eds_biological_groups(
     {
         return Ok(HashMap::new());
     }
-    let bytes = read_zip_entry_limited(&mut archive, "apldbio/sds/plate_setup.xml", 256 * 1024 * 1024)?;
+    let bytes = read_zip_entry_limited(
+        &mut archive,
+        "apldbio/sds/plate_setup.xml",
+        256 * 1024 * 1024,
+    )?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|error| MynxError::validation(format!("EDS 板图 XML 不是 UTF-8：{error}")))?;
     let xml = roxmltree::Document::parse_with_options(
@@ -345,7 +355,7 @@ fn eds_biological_groups(
             ..roxmltree::ParsingOptions::default()
         },
     )
-        .map_err(|error| MynxError::validation(format!("无法读取 EDS 板图 XML：{error}")))?;
+    .map_err(|error| MynxError::validation(format!("无法读取 EDS 板图 XML：{error}")))?;
     let mut groups = HashMap::new();
     for feature_map in xml
         .root_element()
@@ -406,7 +416,9 @@ fn rdml_sample_metadata(path: &str) -> Result<HashMap<String, (String, bool)>, M
     let bytes = if let Ok(file) = File::open(path) {
         if let Ok(mut archive) = ZipArchive::new(file) {
             if archive.len() > 4096 {
-                return Err(MynxError::validation("RDML ZIP 容器条目过多，已拒绝读取样本注释。"));
+                return Err(MynxError::validation(
+                    "RDML ZIP 容器条目过多，已拒绝读取样本注释。",
+                ));
             }
             let mut xml = None;
             for index in 0..archive.len() {

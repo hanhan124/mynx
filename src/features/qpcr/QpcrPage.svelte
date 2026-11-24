@@ -466,7 +466,7 @@
           const path = payload.paths.find((item) => /\.(xlsx|xls)$/i.test(item));
           if (path) void loadWorkbook(path);
           else {
-            const runPath = payload.paths.find((item) => /\.(pcrd|eds|rdml|rdm|csv|tsv|txt)$/i.test(item));
+            const runPath = payload.paths.find((item) => /\.(pcrd|eds|rdml|rdm|lc96p|ixo|xml|csv|tsv|txt)$/i.test(item));
             if (runPath && !runMapPath) void importRun(runPath);
           }
         } else {
@@ -498,7 +498,7 @@
     const selected = await openDialog({
       multiple: false,
       filters: [{ name: mapColumns ? t("qpcr.mapTable") : t("qpcr.rawImport"),
-        extensions: mapColumns ? ["xlsx", "xls", "csv", "tsv", "txt"] : ["pcrd", "eds", "rdml", "rdm", "xlsx", "xls", "csv", "tsv", "txt"] }],
+        extensions: mapColumns ? ["xlsx", "xls", "csv", "tsv", "txt"] : ["pcrd", "eds", "rdml", "rdm", "lc96p", "ixo", "xml", "xlsx", "xls", "csv", "tsv", "txt"] }],
     });
     if (typeof selected !== "string") return;
     if (mapColumns) {

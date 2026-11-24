@@ -1,8 +1,8 @@
 //! Instrument and table importers. Every importer produces the same
 //! RunDocument, with warnings retained in metadata for traceability.
 
-mod instrument;
 mod cfx_pcrd;
+mod instrument;
 mod standard;
 mod table;
 
@@ -22,10 +22,16 @@ pub fn parse_run_file(path: &str) -> Result<RunDocument, MynxError> {
     match ext.as_str() {
         "pcrd" => parse_pcrd(path),
         "eds" => parse_eds(path),
-        "rdml" | "rdm" => parse_rdml(path),
-        "xlsx" | "xls" | "csv" | "tsv" | "txt" => parse_table(path),
+        "rdml" | "rdm" | "lc96p" | "xml" => parse_rdml(path),
+        "ixo" => standard::parse_standard(path, 0, openreadout_qpcr::IXO_FORMAT_ID),
+        "xlsx" | "xls" | "csv" | "tsv" | "txt" => standard::parse_standard(
+            path,
+            0,
+            openreadout_qpcr::EXPORT_FORMAT_ID,
+        )
+        .or_else(|_| parse_table(path)),
         _ => Err(MynxError::validation(
-            "不支持的 qPCR 文件格式。请导出为 .pcrd、.eds、.rdml、.xlsx、.xls、.csv 或 .txt。",
+            "不支持的 qPCR 文件格式。支持 .pcrd、.eds、.rdml/.rdm、Roche .lc96p/.ixo，以及 .xlsx/.xls/.csv/.tsv/.txt 表格。",
         )),
     }
 }
@@ -39,7 +45,7 @@ pub fn parse_run_plate(path: &str, run_index: u32) -> Result<RunDocument, MynxEr
         .and_then(|value| value.to_str())
         .unwrap_or_default();
     let format = match extension.to_ascii_lowercase().as_str() {
-        "rdml" | "rdm" => openreadout_qpcr::RDML_FORMAT_ID,
+        "rdml" | "rdm" | "lc96p" | "xml" => openreadout_qpcr::RDML_FORMAT_ID,
         "eds" => openreadout_qpcr::EDS_FORMAT_ID,
         _ => return Err(MynxError::validation("此文件不包含多个运行。")),
     };

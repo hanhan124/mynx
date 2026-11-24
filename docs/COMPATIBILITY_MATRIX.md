@@ -41,6 +41,8 @@
 | Bio-Rad CFX `.pcrd` 原始数据与孔板修改 | 读取标准加密容器；写回样本名、生物学分组、靶标、角色、对照组/内参标记和排除状态；同步靶标分析集合，保留原复孔编号及原始 `runData`，回读校验后原子写回/另存 | CFX Maestro 重开并成功重算验证；受监管/用户密码保护文件拒绝写回 |
 | CFX `.pcrd` 计算 Cq | 原生文件只含原始读数与分析参数，未持久化软件计算的 Cq；Mynx 需导入 CFX Cq 导出表计算 ΔΔCt | 不以近似曲线阈值冒充仪器 Cq |
 | Thermo/ABI `.eds` 与 RDML 原生写回 | 仅对检测到的 Thermo/ABI EDS XML (`apldbio/sds/plate_setup.xml`)、QuantStudio EDS JSON (`setup/plate_setup.json`) 和标准 RDML 开放原生保存；写回样本/靶标/任务/排除状态及格式支持的 ΔΔCt 设置，保留原始曲线条目；先写同目录临时副本并重新导入校验，再原子保存。未知 EDS 布局、加密/不支持的 ZIP 条目和无法由格式表达的多内参/多校准组合拒绝写回。RDML 修改共享样本/靶标定义前会检查其他运行引用，避免跨运行静默改动 | Rust 级往返导入校验已实现；尚未用 Thermo/ABI 官方软件或多种 RDML 消费端完成人工重开验证，因此现阶段作为有明确格式限制的实验性保存；未识别的原始格式只读，可导出 Mynx JSON 模板或标准结果表 |
+| Roche `.ixo` / `.lc96p` 与 RDML 裸 XML | `.ixo` 通过 OpenReadout 导入；`.lc96p` 按 RDML 读取；裸 `.xml` 仅在根元素为 RDML 时接受。它们当前可读和进行曲线/QC 检查，但不会显示原生写回入口；`.ixo` 运行仍须为 96/384 微孔板 | `.lc96p` 与裸 RDML XML 路由由集成测试覆盖；`.ixo` 格式由锁定的 OpenReadout reader 实现，需用真实 96/384 文件验证孔位/曲线 |
+| Qiagen Rotor-Gene `.rex` | 暂不进入 RunDocument 编辑器：Rotor-Gene 以转子管号和单列几何描述样本，当前板图契约只允许 96/384 微孔板。可先从仪器导出结果表并手动映射 | 扩展 RunDocument 到转子布局前，不做原始文件读写或伪造 A01 坐标 |
 
 ## RNA-seq
 
