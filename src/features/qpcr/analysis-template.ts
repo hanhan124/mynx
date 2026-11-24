@@ -1,3 +1,5 @@
+import type { RunDocument } from "../../lib/contracts/generated/qpcr_run/RunDocument.js";
+
 export function qpcrAnalysisTemplate(language: "zh" | "en"): string {
   if (language === "zh") {
     return `# qPCR 实验与分析记录（MIQE 参考模板）
@@ -108,4 +110,61 @@ export function qpcrAnalysisTemplate(language: "zh" | "en"): string {
 - Interpretation and limitations:
 - Location of archived raw data, analysis file, and version:
 `;
+}
+export function qpcrRunAnalysisRecord(
+  language: "zh" | "en",
+  run: { document: RunDocument; channel: string; referenceGene: string; controlGroup: string },
+  calculatedAt: string,
+  outputFile: string,
+): string {
+  const { document, channel, referenceGene, controlGroup } = run;
+  const zh = language === "zh";
+  const excludedWells = Object.entries(document.assignments.wells)
+    .filter(([, assignment]) => assignment?.excluded)
+    .map(([position]) => position);
+  const confirmed =
+    document.qcReport?.findings.filter(
+      (finding) =>
+        finding.userConfirmed &&
+        finding.wells.some((well) => {
+          const position = `${String.fromCharCode(65 + well.row)}${String(well.column + 1).padStart(2, "0")}`;
+          return excludedWells.includes(position);
+        }),
+    ) ?? [];
+  const fields = [
+    [
+      zh ? "仪器型号与软件版本" : "Instrument model and software version",
+      [document.metadata.instrument, document.metadata.softwareVersion].filter(Boolean).join(" / "),
+    ],
+    [zh ? "原始数据文件/工作表" : "Raw data file / worksheet", document.metadata.sourceFile],
+    [zh ? "参考基因" : "Reference gene", referenceGene],
+    [zh ? "分析方法（2^-ΔCt / 2^-ΔΔCt）" : "Analysis method (2^-ΔCt / 2^-ΔΔCt)", "2^-ΔΔCt"],
+    [zh ? "对照组" : "Control group", controlGroup],
+    [
+      zh ? "排除标准及排除样本/孔" : "Exclusion criteria and excluded samples/wells",
+      excludedWells.join(", ") || (zh ? "无" : "None"),
+    ],
+    [
+      zh ? "运行日期与输出文件" : "Run date and output files",
+      [calculatedAt, outputFile].filter(Boolean).join(" · "),
+    ],
+    [
+      zh ? "归一化与统计方法" : "Normalization and statistical methods",
+      zh
+        ? "按样本与靶标在板上出现的顺序配对。每个完整配对先计算 2^-ΔCt，再除以该靶标在对照组内的平均值。排除和未检出的孔保留原位置，缺失配对不参与均值和标准差。"
+        : "Target and reference wells are paired in plate order within each sample. Each complete pair's 2^-ΔCt is divided by the calibrator mean for that target. Excluded and undetermined wells retain their slots. Incomplete pairs do not contribute to the mean or standard deviation.",
+    ],
+  ];
+  let record = qpcrAnalysisTemplate(language);
+  const separator = zh ? "：" : ":";
+  for (const [label, value] of fields) {
+    const line = `- ${label}${separator}`;
+    record = record.replace(line, () => `${line} ${value}`);
+  }
+  const qcTitle = zh ? "已确认的 QC 排除建议" : "Confirmed QC exclusions";
+  const channelLabel = zh ? "分析通道" : "Analysis channel";
+  const notes = confirmed.map(
+    (finding) => `- ${finding.message} (${JSON.stringify(finding.details)})`,
+  );
+  return `${record}\n## ${qcTitle}\n\n- ${channelLabel}${separator} ${channel}\n${notes.join("\n")}\n`;
 }

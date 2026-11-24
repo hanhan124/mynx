@@ -75,6 +75,7 @@ export type WorkerRequest =
   | { id: number; op: "renameGroups"; payload: GroupRenamePayload }
   | { id: number; op: "commit"; payload: CommitPayload }
   | { id: number; op: "close"; payload: HandlePayload }
+  | { id: number; op: "renderWorkbook"; payload: WorkbookPatch }
   | { id: number; op: "createTemplate" };
 
 export type WorkerResponse =
@@ -232,6 +233,11 @@ function applyPatch(workbook: ExcelJS.Workbook, patch: WorkbookPatch): void {
 }
 
 async function handle(request: WorkerRequest): Promise<WorkerResult> {
+  if (request.op === "renderWorkbook") {
+    const workbook = new ExcelJS.Workbook();
+    applyPatch(workbook, request.payload);
+    return { bytes: toArrayBuffer(await workbook.xlsx.writeBuffer()) };
+  }
   if (request.op === "createTemplate") {
     const workbook = new ExcelJS.Workbook();
     workbook.creator = "Mynx";

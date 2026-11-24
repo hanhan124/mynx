@@ -13,6 +13,7 @@ import type { WorkbookPatch } from "../../lib/contracts/generated/qpcr/WorkbookP
 import type { QcConfig } from "../../lib/contracts/generated/qpcr_run/QcConfig.js";
 import type { QcReport } from "../../lib/contracts/generated/qpcr_run/QcReport.js";
 import type { RunDocument } from "../../lib/contracts/generated/qpcr_run/RunDocument.js";
+import type { RunCalculation } from "../../lib/contracts/generated/qpcr_run/RunCalculation.js";
 import type { LogLine } from "../../lib/contracts/generated/task/LogLine.js";
 import type {
   ApplyPatchResult,
@@ -224,6 +225,10 @@ export function workerCreateImportTemplate(): Promise<TemplateResult> {
   return workerCall<TemplateResult>("createTemplate", undefined);
 }
 
+export function workerRenderWorkbook(patch: WorkbookPatch): Promise<TemplateResult> {
+  return workerCall("renderWorkbook", patch);
+}
+
 /* ---------------------------------------------------------------------------
  * File bytes (plugin-fs; dialog-picked paths are auto-granted)
  * ------------------------------------------------------------------------- */
@@ -237,8 +242,8 @@ export async function readFileBytes(path: string): Promise<ArrayBuffer> {
   return bytes.slice().buffer;
 }
 
-export function writeFileBytes(path: string, bytes: ArrayBuffer): Promise<void> {
-  return writeFile(path, new Uint8Array(bytes));
+export function writeFileBytes(path: string, bytes: ArrayBuffer, createNew = false): Promise<void> {
+  return writeFile(path, new Uint8Array(bytes), createNew ? { createNew: true } : undefined);
 }
 
 /**
@@ -291,6 +296,15 @@ export function qpcrInjectCharts(request: ChartInjectionRequest): Promise<boolea
 /** Imports an instrument archive or a qPCR result table into RunDocument. */
 export function qpcrParseRunFile(path: string): Promise<RunDocument> {
   return call("qpcr_parse_run_file", { path });
+}
+
+export function qpcrCalculateRun(
+  document: RunDocument,
+  channel: string,
+  referenceGene: string,
+  controlGroup: string,
+): Promise<RunCalculation> {
+  return call("qpcr_calculate_run", { document, channel, referenceGene, controlGroup });
 }
 
 /** Bridges edited wells into the legacy Target/Sample/Cq transform input. */

@@ -53,6 +53,9 @@ pub fn diagnostics(document: &RunDocument, config: QcConfig) -> QcReport {
         }
     }
     for well in &document.wells {
+        if document.assignments.wells.get(&well.position.label()).is_some_and(|assignment| assignment.excluded) {
+            continue;
+        }
         if well.melt_curve.len() < 3 { continue; }
         let (_, peaks) = analyze_melt_curve(&well.melt_curve.iter().map(|point| (point.temp_c, point.rfu)).collect::<Vec<_>>(), config.melt_min_peak_height);
         if peaks.len() > 1 {
@@ -65,7 +68,7 @@ pub fn diagnostics(document: &RunDocument, config: QcConfig) -> QcReport {
         for (position, temperature) in values {
             let deviation = (temperature - center).abs();
             if deviation > config.tm_deviation_c {
-                findings.push(QcFinding { id: finding_id(QcCategory::MeltCurveAnomaly, &[*position]), level: QcLevel::Warning, category: QcCategory::MeltCurveAnomaly, wells: vec![*position], message: format!("{} 的 {} Tm {:.1}°C 偏离同靶标中位数 {:.1}°C", position.label(), target, temperature, center), details: BTreeMap::from([(String::from("tm"), json!(temperature)), (String::from("medianTm"), json!(center)), (String::from("deviation"), json!(deviation))]).into_iter().collect(), suggested_action: "exclude".into(), user_confirmed: false });
+                findings.push(QcFinding { id: format!("{}:tm", finding_id(QcCategory::MeltCurveAnomaly, &[*position])), level: QcLevel::Warning, category: QcCategory::MeltCurveAnomaly, wells: vec![*position], message: format!("{} 的 {} Tm {:.1}°C 偏离同靶标中位数 {:.1}°C", position.label(), target, temperature, center), details: BTreeMap::from([(String::from("tm"), json!(temperature)), (String::from("medianTm"), json!(center)), (String::from("deviation"), json!(deviation))]).into_iter().collect(), suggested_action: "exclude".into(), user_confirmed: false });
             }
         }
     }
@@ -93,5 +96,7 @@ pub fn apply_findings(mut document: RunDocument, ids: &[String]) -> RunDocument 
         finding.user_confirmed = true;
         if finding.suggested_action == "exclude" { for position in &finding.wells { if let Some(assignment) = document.assignments.wells.get_mut(&position.label()) { assignment.excluded = true; } } }
     }
+    report.summary.excluded_wells = document.assignments.wells.values()
+        .filter(|assignment| assignment.excluded).count() as u32;
     document
 }

@@ -1,30 +1,25 @@
 <script lang="ts">
-  import type { RunDocument } from "../../../lib/contracts/generated/qpcr_run/RunDocument.js";
   import type { TaskType } from "../../../lib/contracts/generated/qpcr_run/TaskType.js";
-  import type { QcReport } from "../../../lib/contracts/generated/qpcr_run/QcReport.js";
   import { qpcrApplyQcSuggestions, qpcrRunQcDiagnostics } from "../client.js";
   import { t } from "../../../app/i18n.svelte.js";
-  import { createRunEditorState, selectWell, applyAssignment, undo, redo } from "./state.svelte.js";
+  import { type RunEditorState, selectWell, applyAssignment, commitChange, undo, redo, wellLabel } from "./state.svelte.js";
+  import RunAnalysis from "./RunAnalysis.svelte";
 
-  type Props = { runDocument: RunDocument; onChange?: (document: RunDocument) => void };
-  let { runDocument, onChange }: Props = $props();
-  function initialDocument(): RunDocument {
-    return structuredClone(runDocument);
-  }
-  const editor = createRunEditorState(initialDocument());
+  let { editor }: { editor: RunEditorState } = $props();
   let role = $state<TaskType>("unknown");
   let sample = $state("");
   let target = $state("");
   let colorMode = $state<"sample" | "target" | "qc">("qc");
-  let qcReport = $state<QcReport | null>(null);
-  let qcPhase = $state<"idle" | "running" | "error">("idle");
+  let qcPhase = $state<"idle" | "running" | "success" | "error">("idle");
+  const qcReport = $derived(editor.document.qcReport);
+  const pendingExclusions = $derived(qcReport?.findings.filter((finding) =>
+    finding.suggestedAction === "exclude" && !finding.userConfirmed) ?? []);
   const rows = $derived(editor.document.plate === "wells384" ? 16 : 8);
   const columns = $derived(editor.document.plate === "wells384" ? 24 : 12);
-  const selectedWell = $derived(editor.document.wells.find((well) => editor.selectedWells.includes(`${String.fromCharCode(65 + well.position.row)}${String(well.position.column + 1).padStart(2, "0")}`)) ?? null);
+  const selectedWell = $derived(editor.document.wells.find((well) => editor.selectedWells.includes(wellLabel(well.position))) ?? null);
 
   function assign(): void {
     applyAssignment(editor, { sampleName: sample, targetName: target, taskType: role });
-    onChange?.(structuredClone(editor.document));
   }
 
   function curvePolyline(values: Array<{ x: number; y: number }>): string {
@@ -39,22 +34,36 @@
   }
 
   async function runQc(): Promise<void> {
+    const analyzed = editor.document;
     qcPhase = "running";
     try {
-      qcReport = await qpcrRunQcDiagnostics(editor.document);
-      qcPhase = "idle";
+      const report = await qpcrRunQcDiagnostics(analyzed);
+      if (editor.document === analyzed) {
+        const confirmed = analyzed.qcReport?.findings.filter((finding) => finding.userConfirmed) ?? [];
+        editor.document = { ...analyzed, qcReport: {
+          ...report,
+          findings: [...confirmed, ...report.findings.filter((finding) =>
+            !confirmed.some((previous) => previous.id === finding.id))],
+        } };
+      }
+      qcPhase = "success";
     } catch {
       qcPhase = "error";
     }
   }
 
   async function applyQc(): Promise<void> {
-    if (!qcReport) return;
-    const ids = qcReport.findings.filter((finding) => finding.suggestedAction === "exclude").map((finding) => finding.id);
+    const analyzed = editor.document;
+    const ids = pendingExclusions.map((finding) => finding.id);
     if (ids.length === 0) return;
-    editor.document = await qpcrApplyQcSuggestions(editor.document, ids);
-    qcReport = null;
-    onChange?.(structuredClone(editor.document));
+    qcPhase = "running";
+    try {
+      const next = await qpcrApplyQcSuggestions(analyzed, ids);
+      if (editor.document === analyzed) commitChange(editor, next);
+      qcPhase = "success";
+    } catch {
+      qcPhase = "error";
+    }
   }
 
   function wellClass(position: string): string {
@@ -98,17 +107,22 @@
   {/if}
   {#if qcReport}
     <section class="rounded-md border border-warning/50 bg-warning/10 p-3" aria-label={t("qpcr.qcDiagnostics")}>
-      <div class="flex flex-wrap items-center gap-2"><strong class="text-callout">{t("qpcr.qcDiagnostics")}</strong><span class="text-footnote text-text-secondary">{qcReport.summary.warnings} {t("qpcr.warnings")} · {qcReport.summary.errors} {t("qpcr.errors")}</span><button type="button" class="mynx-btn ml-auto" onclick={() => void applyQc()}>{t("qpcr.confirmExclusions")}</button></div>
+      <div class="flex flex-wrap items-center gap-2"><strong class="text-callout">{t("qpcr.qcDiagnostics")}</strong><span class="text-footnote text-text-secondary">{qcReport.summary.warnings} {t("qpcr.warnings")} · {qcReport.summary.errors} {t("qpcr.errors")}</span>
+        {#if pendingExclusions.length}
+          <button type="button" class="mynx-btn ml-auto" disabled={qcPhase === "running"} onclick={() => void applyQc()}>{t("qpcr.confirmExclusions")} ({pendingExclusions.length})</button>
+        {/if}
+      </div>
       {#if qcReport.summary.referenceGeneRecommendation}<p class="mt-1 text-footnote text-text-secondary">{t("qpcr.referenceSuggestion")}: {qcReport.summary.referenceGeneRecommendation}</p>{/if}
       <ul class="mt-2 space-y-1 text-footnote">{#each qcReport.findings as finding (finding.id)}<li>{finding.message}</li>{/each}</ul>
     </section>
-  {:else if qcPhase === "error"}
+  {/if}
+  {#if qcPhase === "error"}
     <p class="text-footnote text-danger" role="alert">{t("qpcr.qcFailed")}</p>
   {/if}
   <div class="grid gap-1 overflow-auto" style={`grid-template-columns: repeat(${columns}, minmax(2.5rem, 1fr));`}>
     {#each Array(rows) as _, row (row)}
       {#each Array(columns) as _, column (column)}
-        {@const position = `${String.fromCharCode(65 + row)}${String(column + 1).padStart(2, "0")}`}
+        {@const position = wellLabel({ row, column })}
         <button type="button" class={`min-h-9 rounded-md border text-footnote ${wellClass(position)}`} onclick={(event) => selectWell(editor, position, event.ctrlKey || event.metaKey)} aria-label={t("qpcr.selectWell", { position })} aria-pressed={editor.selectedWells.includes(position)}>{position}</button>
       {/each}
     {/each}
@@ -121,4 +135,9 @@
     </select>
     <button type="button" class="mynx-btn" onclick={assign} disabled={editor.selectedWells.length === 0}>{t("qpcr.assign")} {editor.selectedWells.length || ""}</button>
   </div>
+  <div class="flex flex-wrap gap-2">
+    <button type="button" class="mynx-btn mynx-btn-danger" disabled={!editor.selectedWells.length} onclick={() => applyAssignment(editor, { excluded: true })}>{t("qpcr.excludeWells")}</button>
+    <button type="button" class="mynx-btn" disabled={!editor.selectedWells.length} onclick={() => applyAssignment(editor, { excluded: false })}>{t("qpcr.includeWells")}</button>
+  </div>
+  <RunAnalysis document={editor.document} />
 </section>

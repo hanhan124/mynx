@@ -27,10 +27,10 @@
   import CopyableText from "../../components/CopyableText.svelte";
   import QpcrWorksheetPreview from "./QpcrWorksheetPreview.svelte";
   import RunDocumentEditor from "./run-editor/RunDocumentEditor.svelte";
+  import { createRunEditorState, type RunEditorState } from "./run-editor/state.svelte";
   import type { SheetSnapshot } from "../../lib/contracts/generated/qpcr/SheetSnapshot.js";
   import { safeNumber } from "./plot-config.js";
   import { listDir, qpcrAudit, qpcrParseRunFile, workerExtractSheet, writeFileBytes } from "./client.js";
-  import type { RunDocument } from "../../lib/contracts/generated/qpcr_run/RunDocument.js";
   import type { QpcrAuditResult } from "../../lib/contracts/generated/qpcr/QpcrAuditResult.js";
   import { qpcrAnalysisTemplate } from "./analysis-template.js";
   import { groupRange, toggleGroup } from "./group-selection.js";
@@ -146,7 +146,7 @@
   let transformedPreviewStatus = $state<"idle" | "loading" | "ready" | "error">("idle");
   let plotPreviewFiles = $state<string[]>([]);
   let plotPreviewStatus = $state<"idle" | "loading" | "ready" | "error">("idle");
-  let runDocument = $state<RunDocument | null>(null);
+  let runEditor = $state.raw<RunEditorState | null>(null);
   let runImportStatus = $state<"idle" | "loading" | "error">("idle");
   let runImportError = $state("");
 
@@ -495,7 +495,7 @@
     runImportStatus = "loading";
     runImportError = "";
     try {
-      runDocument = await qpcrParseRunFile(selected);
+      runEditor = createRunEditorState(await qpcrParseRunFile(selected));
       runImportStatus = "idle";
     } catch (error) {
       runImportStatus = "error";
@@ -847,8 +847,10 @@
               {#if runImportStatus === "loading"}<p class="mt-1 text-footnote text-text-secondary" role="status">{t("qpcr.executing")}</p>{/if}
               {#if runImportStatus === "error"}<p class="mt-1 text-footnote text-danger" role="alert">{t("qpcr.rawImportFailed", { detail: runImportError })}</p>{/if}
             </div>
-            {#if runDocument}
-              <RunDocumentEditor runDocument={runDocument} onChange={(document) => (runDocument = document)} />
+            {#if runEditor}
+              {#key runEditor}
+                <RunDocumentEditor editor={runEditor} />
+              {/key}
             {/if}
             {#if qpcr.sheetNames.length > 0}
               <label class="flex min-w-0 flex-col gap-1">
