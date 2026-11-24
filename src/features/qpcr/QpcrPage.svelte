@@ -23,10 +23,12 @@
   import { panelWidths, savePanelWidths, setPanelWidth } from "../../app/panel-widths.svelte";
   import ColumnResizeHandle from "../../components/ColumnResizeHandle.svelte";
   import { app, pushToast } from "../../app/state.svelte";
-  import { openPath } from "../../app/tauri.js";
+  import { CommandError, openPath, tasksCancel } from "../../app/tauri.js";
   import CopyableText from "../../components/CopyableText.svelte";
   import QpcrWorksheetPreview from "./QpcrWorksheetPreview.svelte";
   import RunDocumentEditor from "./run-editor/RunDocumentEditor.svelte";
+  import RunTableMapper from "./run-editor/RunTableMapper.svelte";
+  import type { RunDocument } from "../../lib/contracts/generated/qpcr_run/RunDocument.js";
   import { createRunEditorState, type RunEditorState } from "./run-editor/state.svelte";
   import type { SheetSnapshot } from "../../lib/contracts/generated/qpcr/SheetSnapshot.js";
   import { safeNumber } from "./plot-config.js";
@@ -147,8 +149,10 @@
   let plotPreviewFiles = $state<string[]>([]);
   let plotPreviewStatus = $state<"idle" | "loading" | "ready" | "error">("idle");
   let runEditor = $state.raw<RunEditorState | null>(null);
-  let runImportStatus = $state<"idle" | "loading" | "error">("idle");
+  let runImportStatus = $state<"idle" | "running" | "success" | "error" | "cancelled">("idle");
   let runImportError = $state("");
+  let runImportJob = $state<number | null>(null);
+  let runMapPath = $state("");
 
   const hasFile = $derived(qpcr.workbookHandle !== null);
   const transformed = $derived(hasTransformedData());
@@ -461,6 +465,10 @@
           dragOver = false;
           const path = payload.paths.find((item) => /\.(xlsx|xls)$/i.test(item));
           if (path) void loadWorkbook(path);
+          else {
+            const runPath = payload.paths.find((item) => /\.(pcrd|eds|rdml|rdm|csv|tsv|txt)$/i.test(item));
+            if (runPath && !runMapPath) void importRun(runPath);
+          }
         } else {
           dragOver = false;
         }
@@ -486,20 +494,44 @@
     if (typeof selected === "string") await loadWorkbook(selected);
   }
 
-  async function pickRunFile(): Promise<void> {
+  async function pickRunFile(mapColumns = false): Promise<void> {
     const selected = await openDialog({
       multiple: false,
-      filters: [{ name: "qPCR raw or exported data", extensions: ["pcrd", "eds", "rdml", "xlsx", "xls", "csv", "tsv", "txt"] }],
+      filters: [{ name: mapColumns ? t("qpcr.mapTable") : t("qpcr.rawImport"),
+        extensions: mapColumns ? ["xlsx", "xls", "csv", "tsv", "txt"] : ["pcrd", "eds", "rdml", "rdm", "xlsx", "xls", "csv", "tsv", "txt"] }],
     });
     if (typeof selected !== "string") return;
-    runImportStatus = "loading";
+    if (mapColumns) {
+      runMapPath = selected;
+      runImportStatus = "idle";
+      return;
+    }
+    await importRun(selected);
+  }
+
+  function useRun(document: RunDocument): void {
+    runEditor = createRunEditorState(document);
+    runImportStatus = "success";
+    runMapPath = "";
+    runImportError = "";
+  }
+
+  async function importRun(path: string, runIndex = 0): Promise<void> {
+    if (runImportStatus === "running") return;
+    runImportStatus = "running";
     runImportError = "";
     try {
-      runEditor = createRunEditorState(await qpcrParseRunFile(selected));
-      runImportStatus = "idle";
+      useRun(await qpcrParseRunFile(path, (id) => (runImportJob = id), runIndex));
     } catch (error) {
-      runImportStatus = "error";
-      runImportError = error instanceof Error ? error.message : String(error);
+      if (error instanceof CommandError && error.code === "cancelled") {
+        runImportStatus = "cancelled";
+      } else {
+        runImportStatus = "error";
+        runImportError = error instanceof Error ? error.message : String(error);
+        if (/\.(xlsx|xls|csv|tsv|txt)$/i.test(path)) runMapPath = path;
+      }
+    } finally {
+      runImportJob = null;
     }
   }
 
@@ -841,13 +873,34 @@
             <div class="rounded-md border border-border bg-surface-2 p-2">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="text-callout font-medium">{t("qpcr.rawImport")}</span>
-                <button type="button" class="mynx-btn ml-auto" onclick={() => void pickRunFile()} disabled={runImportStatus === "loading"}>{t("qpcr.open")}</button>
+                <button type="button" class="mynx-btn ml-auto" onclick={() => void pickRunFile()} disabled={runImportStatus === "running" || !!runMapPath}>{t("qpcr.open")}</button>
+                <button type="button" class="mynx-btn" onclick={() => void pickRunFile(true)} disabled={runImportStatus === "running" || !!runMapPath}>{t("qpcr.mapTable")}</button>
+                {#if runImportStatus === "running" && runImportJob !== null}
+                  <button type="button" class="mynx-btn" onclick={() => void tasksCancel(runImportJob!)}>{t("qpcr.rawImportCancel")}</button>
+                {/if}
               </div>
               <p class="mt-1 text-footnote text-text-secondary">{t("qpcr.rawImportHint")}</p>
-              {#if runImportStatus === "loading"}<p class="mt-1 text-footnote text-text-secondary" role="status">{t("qpcr.executing")}</p>{/if}
+              {#if runImportStatus === "running"}<progress class="mt-1 w-full" aria-label={t("qpcr.executing")}></progress>{/if}
+              {#if runImportStatus !== "idle" && runImportStatus !== "running"}{@render phaseBadge(runImportStatus)}{/if}
               {#if runImportStatus === "error"}<p class="mt-1 text-footnote text-danger" role="alert">{t("qpcr.rawImportFailed", { detail: runImportError })}</p>{/if}
             </div>
+            {#if runMapPath}
+              {#key runMapPath}
+                <RunTableMapper path={runMapPath} onImport={useRun} onClose={() => (runMapPath = "")} />
+              {/key}
+            {/if}
             {#if runEditor}
+              {#if runEditor.document.metadata.runNames?.length > 1}
+                <label class="flex min-w-0 flex-col gap-1">
+                  {t("qpcr.importRunChoice")}
+                  <select class="mynx-input" value={runEditor.document.metadata.runIndex} disabled={runImportStatus === "running"}
+                    onchange={(event) => void importRun(runEditor!.document.metadata.sourceFile, Number(event.currentTarget.value))}>
+                    {#each runEditor.document.metadata.runNames as name, index (index)}
+                      <option value={index}>{name || index + 1}</option>
+                    {/each}
+                  </select>
+                </label>
+              {/if}
               {#key runEditor}
                 <RunDocumentEditor editor={runEditor} />
               {/key}

@@ -6,6 +6,11 @@ export function wellLabel({ row, column }: WellPosition): string {
   return `${String.fromCharCode(65 + row)}${String(column + 1).padStart(2, "0")}`;
 }
 
+export function targetFor(assignment: WellAssignment, channel: string): string {
+  const targets = assignment.channelTargets ?? {};
+  return (Object.hasOwn(targets, channel) ? targets[channel] : undefined) ?? assignment.targetName;
+}
+
 export class RunEditorState {
   document: RunDocument;
   selectedWells = $state<string[]>([]);
@@ -37,16 +42,25 @@ export function applyAssignment(editor: RunEditorState, patch: Partial<WellAssig
     if (!previous) continue;
     wells[position] = { ...previous, ...patch };
   }
+  const report = editor.document.qcReport;
+  const findings = report?.findings.filter(
+    (finding) =>
+      finding.userConfirmed &&
+      finding.wells.some((position) => wells[wellLabel(position)]?.excluded),
+  ) ?? [];
   commitChange(editor, {
     ...editor.document,
     assignments: { ...editor.document.assignments, wells },
-    qcReport: editor.document.qcReport && {
-      ...editor.document.qcReport,
-      findings: editor.document.qcReport.findings.filter(
-        (finding) =>
-          finding.userConfirmed &&
-          finding.wells.some((position) => wells[wellLabel(position)]?.excluded),
-      ),
+    qcReport: report && {
+      ...report,
+      findings,
+      summary: {
+        ...report.summary,
+        excludedWells: Object.values(wells).filter((assignment) => assignment?.excluded).length,
+        warnings: findings.filter((finding) => finding.level === "warning").length,
+        errors: findings.filter((finding) => finding.level === "error").length,
+        referenceGeneRecommendation: null,
+      },
     },
   });
 }

@@ -1,43 +1,64 @@
 <script lang="ts">
+  import { open, save } from "@tauri-apps/plugin-dialog";
+  import { t, localizeErrorMessage } from "../../../app/i18n.svelte";
+  import { app, pushToast } from "../../../app/state.svelte";
+  import type { PlateFormat } from "../../../lib/contracts/generated/qpcr_run/PlateFormat.js";
+  import type { RunPlateTemplate } from "../../../lib/contracts/generated/qpcr_run/RunPlateTemplate.js";
   import type { TaskType } from "../../../lib/contracts/generated/qpcr_run/TaskType.js";
-  import { qpcrApplyQcSuggestions, qpcrRunQcDiagnostics } from "../client.js";
-  import { t } from "../../../app/i18n.svelte.js";
-  import { type RunEditorState, selectWell, applyAssignment, commitChange, undo, redo, wellLabel } from "./state.svelte.js";
+  import type { WellAssignment } from "../../../lib/contracts/generated/qpcr_run/WellAssignment.js";
+  import {
+    qpcrApplyPlateTemplate, qpcrApplyQcSuggestions, qpcrResizePlate, qpcrRunQcDiagnostics,
+    readFileBytes, writeFileBytes, QPCR_WIRE_VERSION,
+  } from "../client.js";
+  import { baseName } from "../state.svelte.js";
+  import { type RunEditorState, applyAssignment, commitChange, undo, redo, wellLabel } from "./state.svelte.js";
+  import PlateGrid from "./PlateGrid.svelte";
   import RunAnalysis from "./RunAnalysis.svelte";
+  import WellCurves from "./WellCurves.svelte";
 
   let { editor }: { editor: RunEditorState } = $props();
-  let role = $state<TaskType>("unknown");
+  let role = $state<TaskType | "">("");
   let sample = $state("");
   let target = $state("");
   let colorMode = $state<"sample" | "target" | "qc">("qc");
+  let reference = $state<boolean | null>(null);
+  let calibrator = $state<boolean | null>(null);
+  let tmWindow = $state<number | undefined>(1.0);
+  let lateCq = $state<number | undefined>(38);
   let qcPhase = $state<"idle" | "running" | "success" | "error">("idle");
+  let plateAction = $state(false);
+  let plateError = $state("");
   const qcReport = $derived(editor.document.qcReport);
   const pendingExclusions = $derived(qcReport?.findings.filter((finding) =>
     finding.suggestedAction === "exclude" && !finding.userConfirmed) ?? []);
-  const rows = $derived(editor.document.plate === "wells384" ? 16 : 8);
-  const columns = $derived(editor.document.plate === "wells384" ? 24 : 12);
-  const selectedWell = $derived(editor.document.wells.find((well) => editor.selectedWells.includes(wellLabel(well.position))) ?? null);
+  const selectedWell = $derived(editor.document.wells.find((well) => editor.selectedWells.at(-1) === wellLabel(well.position)) ?? null);
+  const canAssign = $derived(editor.selectedWells.length > 0 &&
+    (sample.trim() || target.trim() || role || reference !== null || calibrator !== null));
 
   function assign(): void {
-    applyAssignment(editor, { sampleName: sample, targetName: target, taskType: role });
-  }
-
-  function curvePolyline(values: Array<{ x: number; y: number }>): string {
-    if (values.length === 0) return "";
-    const xs = values.map((value) => value.x);
-    const ys = values.map((value) => value.y);
-    const minX = Math.min(...xs);
-    const maxX = Math.max(...xs, minX + 1);
-    const minY = Math.min(...ys);
-    const maxY = Math.max(...ys, minY + 1);
-    return values.map((value) => `${((value.x - minX) / (maxX - minX)) * 100},${100 - ((value.y - minY) / (maxY - minY)) * 100}`).join(" ");
+    const patch: Partial<WellAssignment> = {};
+    if (sample.trim()) patch.sampleName = sample;
+    if (target.trim()) {
+      patch.targetName = target;
+      patch.channelTargets = {};
+    }
+    if (role) patch.taskType = role;
+    if (reference !== null) {
+      patch.isReferenceGene = reference;
+      patch.referenceChannels = null;
+    }
+    if (calibrator !== null) patch.isCalibratorSample = calibrator;
+    applyAssignment(editor, patch);
   }
 
   async function runQc(): Promise<void> {
     const analyzed = editor.document;
+    if (tmWindow === undefined || tmWindow <= 0 || lateCq === undefined || lateCq <= 0) return;
     qcPhase = "running";
     try {
-      const report = await qpcrRunQcDiagnostics(analyzed);
+      const report = await qpcrRunQcDiagnostics(analyzed, {
+        tmDeviationC: tmWindow, lowAbundanceCq: lateCq, cqMadMultiple: 2.5, meltMinPeakHeight: 0,
+      });
       if (editor.document === analyzed) {
         const confirmed = analyzed.qcReport?.findings.filter((finding) => finding.userConfirmed) ?? [];
         editor.document = { ...analyzed, qcReport: {
@@ -52,9 +73,8 @@
     }
   }
 
-  async function applyQc(): Promise<void> {
+  async function applyQc(ids: string[]): Promise<void> {
     const analyzed = editor.document;
-    const ids = pendingExclusions.map((finding) => finding.id);
     if (ids.length === 0) return;
     qcPhase = "running";
     try {
@@ -66,78 +86,168 @@
     }
   }
 
-  function wellClass(position: string): string {
-    const assignment = editor.document.assignments.wells[position];
-    if (editor.selectedWells.includes(position)) return "border-accent bg-accent/20";
-    if (colorMode === "qc" && assignment?.excluded) return "border-danger bg-danger/15";
-    if (colorMode === "sample" && assignment?.sampleName) return "border-accent/60 bg-accent/10";
-    if (colorMode === "target" && assignment?.targetName) return "border-info/60 bg-info/10";
-    return "border-border bg-surface";
+  function showPlateError(error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    plateError = localizeErrorMessage(message, app.language) || message;
+  }
+
+  async function changePlate(event: Event & { currentTarget: HTMLSelectElement }): Promise<void> {
+    const select = event.currentTarget;
+    const plate = select.value as PlateFormat;
+    const analyzed = editor.document;
+    plateAction = true;
+    plateError = "";
+    try {
+      const resized = await qpcrResizePlate(analyzed, plate);
+      if (editor.document === analyzed && resized.plate !== analyzed.plate) commitChange(editor, resized);
+    } catch (error) {
+      showPlateError(error);
+    } finally {
+      select.value = editor.document.plate;
+      plateAction = false;
+    }
+  }
+
+  async function useTemplate(): Promise<void> {
+    plateAction = true;
+    plateError = "";
+    try {
+      const path = await open({ multiple: false, filters: [{ name: "JSON", extensions: ["json"] }] });
+      if (typeof path !== "string") return;
+      const source = await readFileBytes(path);
+      if (source.byteLength > 1024 * 1024) throw new Error(t("qpcr.templateTooLarge"));
+      const analyzed = editor.document;
+      const next = await qpcrApplyPlateTemplate(analyzed, new TextDecoder("utf-8", { fatal: true }).decode(source));
+      if (editor.document === analyzed) commitChange(editor, next);
+    } catch (error) {
+      showPlateError(error);
+    } finally {
+      plateAction = false;
+    }
+  }
+
+  async function saveTemplate(): Promise<void> {
+    const { plate, assignments, metadata } = editor.document;
+    const name = baseName(metadata.sourceFile).replace(/\.[^.]+$/, "");
+    plateAction = true;
+    plateError = "";
+    try {
+      const path = await save({ defaultPath: `${name}-plate.json`, filters: [{ name: "JSON", extensions: ["json"] }] });
+      if (!path) return;
+      const wells: typeof assignments.wells = {};
+      for (const [label, assignment] of Object.entries(assignments.wells)) {
+        if (assignment && (assignment.sampleName || assignment.targetName || assignment.taskType !== "unknown" ||
+          assignment.isReferenceGene || assignment.isCalibratorSample || Object.keys(assignment.channelTargets ?? {}).length)) {
+          wells[label] = { ...assignment, excluded: false };
+        }
+      }
+      const template: RunPlateTemplate = {
+        v: QPCR_WIRE_VERSION, plate, assignments: { wells, templateName: baseName(path) },
+      };
+      const bytes = new TextEncoder().encode(JSON.stringify(template, null, 2));
+      await writeFileBytes(path, bytes.buffer, true);
+      pushToast("success", t("qpcr.templateSaved"));
+    } catch (error) {
+      showPlateError(error);
+    } finally {
+      plateAction = false;
+    }
   }
 </script>
 
-<section class="mynx-card flex flex-col gap-3 p-3" aria-label={t("qpcr.runEditor")}>
+<section class="mynx-card flex min-w-0 flex-col gap-3 p-3" aria-label={t("qpcr.runEditor")}>
   <div class="flex flex-wrap items-center gap-2">
     <strong class="text-callout">{t("qpcr.runEditor")}</strong>
-    <span class="text-footnote text-text-secondary">{editor.document.plate === "wells384" ? t("qpcr.wells384") : t("qpcr.wells96")}</span>
-    <button type="button" class="mynx-btn ml-auto" onclick={() => undo(editor)} disabled={editor.history.length === 0} aria-label={t("qpcr.undo")}>{t("qpcr.undo")}</button>
-    <button type="button" class="mynx-btn" onclick={() => redo(editor)} disabled={editor.future.length === 0} aria-label={t("qpcr.redo")}>{t("qpcr.redo")}</button>
+    <select class="mynx-input" value={editor.document.plate} onchange={changePlate} disabled={plateAction} aria-label={t("qpcr.runFormat")}>
+      <option value="wells96">{t("qpcr.wells96")}</option>
+      <option value="wells384">{t("qpcr.wells384")}</option>
+    </select>
     <select class="mynx-input" bind:value={colorMode} aria-label={t("qpcr.colorMode")}>
       <option value="qc">{t("qpcr.qc")}</option><option value="sample">{t("qpcr.sample")}</option><option value="target">{t("qpcr.target")}</option>
     </select>
-    <button type="button" class="mynx-btn" onclick={() => void runQc()} disabled={qcPhase === "running"}>{t("qpcr.runQc")}</button>
+    <button type="button" class="mynx-btn ml-auto" onclick={() => undo(editor)} disabled={!editor.history.length || plateAction}>{t("qpcr.undo")}</button>
+    <button type="button" class="mynx-btn" onclick={() => redo(editor)} disabled={!editor.future.length || plateAction}>{t("qpcr.redo")}</button>
   </div>
-  {#if selectedWell}
-    <aside class="grid gap-3 rounded-md border border-border bg-surface-2 p-3 lg:grid-cols-2" aria-label={t("qpcr.selectedWell")}>
-      <div>
-        <strong class="text-callout">{t("qpcr.selectedWell")}</strong>
-        <p class="text-footnote text-text-secondary">{selectedWell.position.row + 1}:{selectedWell.position.column + 1} · Cq {selectedWell.cqChannels[Object.keys(selectedWell.cqChannels)[0] ?? ""] ?? t("qpcr.undetermined")}</p>
-      </div>
-      <div class="grid gap-2 sm:grid-cols-2">
-        <div>
-          <span class="text-footnote text-text-secondary">{t("qpcr.amplification")}</span>
-          <svg viewBox="0 0 100 100" class="h-20 w-full rounded border border-border bg-surface" role="img" aria-label={t("qpcr.amplification")}><polyline points={curvePolyline(selectedWell.amplification.map((point) => ({ x: point.cycle, y: point.rfu })))} fill="none" stroke="currentColor" class="text-accent" stroke-width="2" vector-effect="non-scaling-stroke" /></svg>
-        </div>
-        <div>
-          <span class="text-footnote text-text-secondary">{t("qpcr.melt")}</span>
-          <svg viewBox="0 0 100 100" class="h-20 w-full rounded border border-border bg-surface" role="img" aria-label={t("qpcr.melt")}><polyline points={curvePolyline(selectedWell.meltCurve.map((point) => ({ x: point.tempC, y: point.derivative ?? point.rfu })))} fill="none" stroke="currentColor" class="text-info" stroke-width="2" vector-effect="non-scaling-stroke" /></svg>
-        </div>
-      </div>
-    </aside>
-  {/if}
-  {#if qcReport}
-    <section class="rounded-md border border-warning/50 bg-warning/10 p-3" aria-label={t("qpcr.qcDiagnostics")}>
-      <div class="flex flex-wrap items-center gap-2"><strong class="text-callout">{t("qpcr.qcDiagnostics")}</strong><span class="text-footnote text-text-secondary">{qcReport.summary.warnings} {t("qpcr.warnings")} · {qcReport.summary.errors} {t("qpcr.errors")}</span>
-        {#if pendingExclusions.length}
-          <button type="button" class="mynx-btn ml-auto" disabled={qcPhase === "running"} onclick={() => void applyQc()}>{t("qpcr.confirmExclusions")} ({pendingExclusions.length})</button>
-        {/if}
-      </div>
-      {#if qcReport.summary.referenceGeneRecommendation}<p class="mt-1 text-footnote text-text-secondary">{t("qpcr.referenceSuggestion")}: {qcReport.summary.referenceGeneRecommendation}</p>{/if}
-      <ul class="mt-2 space-y-1 text-footnote">{#each qcReport.findings as finding (finding.id)}<li>{finding.message}</li>{/each}</ul>
-    </section>
-  {/if}
-  {#if qcPhase === "error"}
-    <p class="text-footnote text-danger" role="alert">{t("qpcr.qcFailed")}</p>
-  {/if}
-  <div class="grid gap-1 overflow-auto" style={`grid-template-columns: repeat(${columns}, minmax(2.5rem, 1fr));`}>
-    {#each Array(rows) as _, row (row)}
-      {#each Array(columns) as _, column (column)}
-        {@const position = wellLabel({ row, column })}
-        <button type="button" class={`min-h-9 rounded-md border text-footnote ${wellClass(position)}`} onclick={(event) => selectWell(editor, position, event.ctrlKey || event.metaKey)} aria-label={t("qpcr.selectWell", { position })} aria-pressed={editor.selectedWells.includes(position)}>{position}</button>
-      {/each}
-    {/each}
+  <div class="flex flex-wrap gap-2">
+    <button type="button" class="mynx-btn" disabled={plateAction} onclick={() => void useTemplate()}>{t("qpcr.importTemplate")}</button>
+    <button type="button" class="mynx-btn" disabled={plateAction} onclick={() => void saveTemplate()}>{t("qpcr.exportTemplate")}</button>
   </div>
-  <div class="grid gap-2 sm:grid-cols-4" role="group" aria-label={t("qpcr.batchAssignment")}>
+  {#if plateError}<p class="text-footnote text-danger" role="alert">{t("qpcr.plateActionError", { detail: plateError })}</p>{/if}
+  {#if editor.document.metadata.warnings.length}
+    <details class="text-footnote text-text-secondary">
+      <summary>{t("qpcr.runWarnings")} ({editor.document.metadata.warnings.length})</summary>
+      <ul>{#each editor.document.metadata.warnings as warning, index (index)}<li>{warning}</li>{/each}</ul>
+    </details>
+  {/if}
+
+  <PlateGrid {editor} {colorMode} />
+
+  <fieldset class="grid gap-2 sm:grid-cols-3" disabled={plateAction || !editor.selectedWells.length}>
+    <legend class="text-callout">{t("qpcr.batchAssignment")}</legend>
     <input class="mynx-input" bind:value={sample} placeholder={t("qpcr.sample")} aria-label={t("qpcr.sample")} />
     <input class="mynx-input" bind:value={target} placeholder={t("qpcr.target")} aria-label={t("qpcr.target")} />
     <select class="mynx-input" bind:value={role} aria-label={t("qpcr.role")}>
+      <option value="">{t("qpcr.role")} · {t("qpcr.batchNoChange")}</option>
       <option value="unknown">{t("qpcr.roleUnknown")}</option><option value="standard">{t("qpcr.roleStandard")}</option><option value="ntc">NTC</option><option value="positive">{t("qpcr.rolePositive")}</option>
     </select>
-    <button type="button" class="mynx-btn" onclick={assign} disabled={editor.selectedWells.length === 0}>{t("qpcr.assign")} {editor.selectedWells.length || ""}</button>
-  </div>
-  <div class="flex flex-wrap gap-2">
-    <button type="button" class="mynx-btn mynx-btn-danger" disabled={!editor.selectedWells.length} onclick={() => applyAssignment(editor, { excluded: true })}>{t("qpcr.excludeWells")}</button>
-    <button type="button" class="mynx-btn" disabled={!editor.selectedWells.length} onclick={() => applyAssignment(editor, { excluded: false })}>{t("qpcr.includeWells")}</button>
-  </div>
+    <select class="mynx-input" bind:value={reference} aria-label={t("qpcr.referenceGene")}>
+      <option value={null}>{t("qpcr.referenceGene")} · {t("qpcr.batchNoChange")}</option>
+      <option value={true}>{t("qpcr.qcRefCandidate")}</option>
+      <option value={false}>{t("qpcr.qcNotRefCandidate")}</option>
+    </select>
+    <select class="mynx-input" bind:value={calibrator} aria-label={t("qpcr.controlGroup")}>
+      <option value={null}>{t("qpcr.controlGroup")} · {t("qpcr.batchNoChange")}</option>
+      <option value={true}>{t("qpcr.qcCalibrator")}</option>
+      <option value={false}>{t("qpcr.qcNotCalibrator")}</option>
+    </select>
+    <button type="button" class="mynx-btn" onclick={assign} disabled={!canAssign}>{t("qpcr.assign")}</button>
+    <button type="button" class="mynx-btn mynx-btn-danger" onclick={() => applyAssignment(editor, { excluded: true })}>{t("qpcr.excludeWells")}</button>
+    <button type="button" class="mynx-btn" onclick={() => applyAssignment(editor, { excluded: false })}>{t("qpcr.includeWells")}</button>
+  </fieldset>
+
+  {#if selectedWell}
+    <WellCurves well={selectedWell} assignment={editor.document.assignments.wells[wellLabel(selectedWell.position)]} />
+  {/if}
+
+  <section class="flex flex-col gap-2 border-t border-border pt-3" aria-label={t("qpcr.qcDiagnostics")}>
+    <div class="flex flex-wrap items-end gap-2">
+      <label class="flex flex-col gap-1 text-footnote">
+        {t("qpcr.qcTmWindow")}
+        <input type="number" class="mynx-input" min="0.1" step="0.1" bind:value={tmWindow} />
+      </label>
+      <label class="flex flex-col gap-1 text-footnote">
+        {t("qpcr.qcNearLimit")}
+        <input type="number" class="mynx-input" min="1" step="0.1" bind:value={lateCq} />
+      </label>
+      <button type="button" class="mynx-btn" onclick={() => void runQc()} disabled={qcPhase === "running" || !tmWindow || tmWindow <= 0 || !lateCq || lateCq <= 0}>{t("qpcr.runQc")}</button>
+    </div>
+    <p class="text-footnote text-text-secondary">{t("qpcr.qcThresholdHint")}</p>
+    {#if qcPhase === "running"}
+      <progress class="w-full" aria-label={t("qpcr.runQc")}></progress>
+    {:else if qcPhase === "error"}
+      <p class="text-footnote text-danger" role="alert">{t("qpcr.qcFailed")}</p>
+    {/if}
+    {#if qcReport}
+      <div class="flex flex-wrap items-center gap-2">
+        <strong class="text-callout">{t("qpcr.qcDiagnostics")}</strong>
+        <span class="text-footnote text-text-secondary">{qcReport.findings.filter((item) => item.level === "warning").length} {t("qpcr.warnings")} · {qcReport.findings.filter((item) => item.level === "error").length} {t("qpcr.errors")}</span>
+        {#if pendingExclusions.length}
+          <button type="button" class="mynx-btn mynx-btn-danger ml-auto" disabled={qcPhase === "running"} onclick={() => void applyQc(pendingExclusions.map((item) => item.id))}>{t("qpcr.confirmExclusions")} ({pendingExclusions.length})</button>
+        {/if}
+      </div>
+      {#if qcReport.summary.referenceGeneRecommendation}<p class="text-footnote text-text-secondary">{t("qpcr.referenceSuggestion")} · {qcReport.summary.referenceGeneRecommendation}</p>{/if}
+      <ul class="space-y-1 text-footnote">
+        {#each qcReport.findings as finding (finding.id)}
+          <li class="flex flex-wrap items-center gap-2">
+            <button type="button" class="mynx-link text-left" disabled={!finding.wells.length}
+              onclick={() => (editor.selectedWells = finding.wells.map(wellLabel))}>{app.language === "en" ? finding.messageEn ?? finding.message : finding.message}</button>
+            {#if finding.suggestedAction === "exclude" && !finding.userConfirmed}
+              <button type="button" class="mynx-btn mynx-btn-danger" disabled={qcPhase === "running"} onclick={() => void applyQc([finding.id])}>{t("qpcr.confirmExclusions")}</button>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </section>
   <RunAnalysis document={editor.document} />
 </section>

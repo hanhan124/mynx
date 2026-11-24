@@ -113,17 +113,18 @@ export function qpcrAnalysisTemplate(language: "zh" | "en"): string {
 }
 export function qpcrRunAnalysisRecord(
   language: "zh" | "en",
-  run: { document: RunDocument; channel: string; referenceGene: string; controlGroup: string },
+  run: { document: RunDocument; channel: string; referenceChannel: string; referenceGene: string; controlGroup: string },
   calculatedAt: string,
   outputFile: string,
 ): string {
-  const { document, channel, referenceGene, controlGroup } = run;
+  const { document, channel, referenceChannel, referenceGene, controlGroup } = run;
   const zh = language === "zh";
   const excludedWells = Object.entries(document.assignments.wells)
     .filter(([, assignment]) => assignment?.excluded)
     .map(([position]) => position);
+  const report = document.qcReport;
   const confirmed =
-    document.qcReport?.findings.filter(
+    report?.findings.filter(
       (finding) =>
         finding.userConfirmed &&
         finding.wells.some((well) => {
@@ -136,7 +137,8 @@ export function qpcrRunAnalysisRecord(
       zh ? "仪器型号与软件版本" : "Instrument model and software version",
       [document.metadata.instrument, document.metadata.softwareVersion].filter(Boolean).join(" / "),
     ],
-    [zh ? "原始数据文件/工作表" : "Raw data file / worksheet", document.metadata.sourceFile],
+    [zh ? "原始数据文件/工作表" : "Raw data file / worksheet",
+      [document.metadata.sourceFile, document.metadata.runNames?.[document.metadata.runIndex ?? 0]].filter(Boolean).join(" / ")],
     [zh ? "参考基因" : "Reference gene", referenceGene],
     [zh ? "分析方法（2^-ΔCt / 2^-ΔΔCt）" : "Analysis method (2^-ΔCt / 2^-ΔΔCt)", "2^-ΔΔCt"],
     [zh ? "对照组" : "Control group", controlGroup],
@@ -161,10 +163,20 @@ export function qpcrRunAnalysisRecord(
     const line = `- ${label}${separator}`;
     record = record.replace(line, () => `${line} ${value}`);
   }
-  const qcTitle = zh ? "已确认的 QC 排除建议" : "Confirmed QC exclusions";
+  const qcTitle = zh ? "质控诊断" : "QC diagnostics";
+  const confirmedTitle = zh ? "已确认的排除建议" : "Confirmed QC exclusions";
+  const openTitle = zh ? "其他诊断" : "Other QC findings";
   const channelLabel = zh ? "分析通道" : "Analysis channel";
-  const notes = confirmed.map(
-    (finding) => `- ${finding.message} (${JSON.stringify(finding.details)})`,
-  );
-  return `${record}\n## ${qcTitle}\n\n- ${channelLabel}${separator} ${channel}\n${notes.join("\n")}\n`;
+  const referenceLabel = zh ? "内参通道" : "Reference channel";
+  const formatFinding = (finding: (typeof confirmed)[number]) =>
+    `- ${zh ? finding.message : (finding.messageEn ?? finding.message)} (${JSON.stringify(finding.details)})`;
+  const pending = report?.findings.filter((finding) => !finding.userConfirmed) ?? [];
+  const settings = report?.config ? `- ${zh ? "最近一次诊断设置" : "Last QC settings"}${separator} ${JSON.stringify(report.config)} (${report.timestamp})\n` : "";
+  const recommendation = report?.summary.referenceGeneRecommendation;
+  const referenceNote = recommendation ? `- ${zh ? "内参稳定性建议" : "Reference stability recommendation"}${separator} ${recommendation}\n` : "";
+  return [
+    `${record}\n## ${qcTitle}\n\n- ${channelLabel}${separator} ${channel}\n- ${referenceLabel}${separator} ${referenceChannel}\n${settings}${referenceNote}`,
+    confirmed.length ? `\n### ${confirmedTitle}\n\n${confirmed.map(formatFinding).join("\n")}\n` : "",
+    pending.length ? `\n### ${openTitle}\n\n${pending.map(formatFinding).join("\n")}\n` : "",
+  ].join("");
 }

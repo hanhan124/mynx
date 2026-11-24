@@ -8,13 +8,14 @@
   import { qpcrCalculateRun, qpcrInjectCharts, workerRenderWorkbook, writeFileBytes } from "../client.js";
   import { qpcrRunAnalysisRecord } from "../analysis-template.js";
   import { baseName, qpcr } from "../state.svelte";
-  import { wellLabel } from "./state.svelte.js";
+  import { targetFor, wellLabel } from "./state.svelte.js";
 
   let { document }: { document: RunDocument } = $props();
   const id = $props.id();
   let channelChoice = $state("");
-  let referenceGene = $state("");
-  let controlGroup = $state("");
+  let referenceChannelChoice = $state("");
+  let referenceChoice = $state("");
+  let controlChoice = $state("");
   let geneChoice = $state("");
   let completed = $state.raw<{ input: typeof input; value: RunCalculation; calculatedAt: string } | null>(null);
   let failed = $state.raw<{ input: typeof input; message: string } | null>(null);
@@ -24,17 +25,32 @@
 
   const channels = $derived([...new Set(document.wells.flatMap((well) => Object.keys(well.cqChannels)))]);
   const channel = $derived(channels.length === 1 ? channels[0] : channelChoice);
-  const assignments = $derived.by(() => document.wells.flatMap((well) => {
+  const referenceChannel = $derived(referenceChannelChoice || channel);
+  const assignments = $derived(document.wells.flatMap((well) => {
     const assignment = document.assignments.wells[wellLabel(well.position)];
-    return assignment?.taskType === "unknown" && Object.hasOwn(well.cqChannels, channel)
-      ? [assignment]
+    return assignment?.taskType === "unknown"
+      ? Object.keys(well.cqChannels).map((channel) => ({
+          channel, sample: assignment.sampleName, target: targetFor(assignment, channel),
+          reference: assignment.isReferenceGene && (assignment.referenceChannels?.includes(channel) ?? true),
+          calibrator: assignment.isCalibratorSample,
+        }))
       : [];
   }));
-  const references = $derived([...new Set(assignments.map((item) => item.targetName).filter((name) => name.trim()))]);
-  const controls = $derived([...new Set(assignments.map((item) => item.sampleName).filter((name) => name.trim()))]);
+  const references = $derived([...new Set(assignments.filter((item) => item.channel === referenceChannel)
+    .map((item) => item.target).filter((name) => name.trim()))]);
+  const controls = $derived([...new Set(assignments.filter((item) => item.channel === channel)
+    .map((item) => item.sample).filter((name) => name.trim()))]);
+  const markedReferences = $derived([...new Set(assignments
+    .filter((item) => item.channel === referenceChannel && item.reference && item.target.trim())
+    .map((item) => item.target))]);
+  const markedControls = $derived([...new Set(assignments
+    .filter((item) => item.channel === channel && item.calibrator && item.sample.trim())
+    .map((item) => item.sample))]);
+  const referenceGene = $derived(referenceChoice || (markedReferences.length === 1 ? markedReferences[0] : ""));
+  const controlGroup = $derived(controlChoice || (markedControls.length === 1 ? markedControls[0] : ""));
   const input = $derived(
     channels.includes(channel) && references.includes(referenceGene) && controls.includes(controlGroup)
-      ? { document, channel, referenceGene, controlGroup }
+      ? { document, channel, referenceChannel, referenceGene, controlGroup }
       : null,
   );
   const current = $derived(completed?.input === input ? completed : null);
@@ -51,7 +67,7 @@
     let active = true;
     const timer = setTimeout(async () => {
       try {
-        const value = await qpcrCalculateRun(request.document, request.channel, request.referenceGene, request.controlGroup);
+        const value = await qpcrCalculateRun(request.document, request.channel, request.referenceGene, request.controlGroup, request.referenceChannel);
         if (active) completed = { input: request, value, calculatedAt: new Date().toISOString() };
       } catch (error) {
         if (active) failed = { input: request, message: error instanceof Error ? error.message : String(error) };
@@ -112,6 +128,11 @@
   function formatNumber(value: number): string {
     return Number(value.toPrecision(4)).toString();
   }
+
+  function displayTarget(sheet: string): string {
+    const result = current?.value;
+    return result?.targetNames?.[result.result.geneSheetNames.indexOf(sheet)] ?? sheet;
+  }
 </script>
 
 <section class="flex min-w-0 flex-col gap-3 border-t border-border pt-3" aria-labelledby={`${id}-title`}>
@@ -127,18 +148,28 @@
     </label>
     <label for={`${id}-reference`} class="flex min-w-0 flex-col gap-1">
       <span>{t("qpcr.referenceGene")}</span>
-      <select id={`${id}-reference`} class="mynx-input" bind:value={referenceGene} disabled={references.length === 0}>
+      <select id={`${id}-reference`} class="mynx-input" value={referenceGene} onchange={(event) => (referenceChoice = event.currentTarget.value)} disabled={references.length === 0}>
         <option value="">—</option>
         {#each references as name (name)}<option value={name}>{name}</option>{/each}
       </select>
     </label>
     <label for={`${id}-control`} class="flex min-w-0 flex-col gap-1">
       <span>{t("qpcr.controlGroup")}</span>
-      <select id={`${id}-control`} class="mynx-input" bind:value={controlGroup} disabled={controls.length === 0}>
+      <select id={`${id}-control`} class="mynx-input" value={controlGroup} onchange={(event) => (controlChoice = event.currentTarget.value)} disabled={controls.length === 0}>
         <option value="">—</option>
         {#each controls as name (name)}<option value={name}>{name}</option>{/each}
       </select>
     </label>
+    {#if channels.length > 1}
+      <label for={`${id}-reference-channel`} class="flex min-w-0 flex-col gap-1">
+        <span>{t("qpcr.referenceChannel")}</span>
+        <select id={`${id}-reference-channel`} class="mynx-input" value={referenceChannelChoice}
+          onchange={(event) => { referenceChannelChoice = event.currentTarget.value; referenceChoice = ""; }}>
+          <option value="">{channel || "—"}</option>
+          {#each channels as name (name)}<option value={name}>{name}</option>{/each}
+        </select>
+      </label>
+    {/if}
   </div>
   {#if currentError}
     <p class="text-footnote text-danger" role="alert">{t("qpcr.runAnalysisFailed", { detail: currentError })}</p>
@@ -147,7 +178,7 @@
       <label for={`${id}-gene`} class="flex min-w-0 flex-col gap-1 self-start">
         <span>{t("qpcr.target")}</span>
         <select id={`${id}-gene`} class="mynx-input" value={visibleSeries.geneName} onchange={(event) => (geneChoice = event.currentTarget.value)}>
-          {#each series as item (item.geneName)}<option value={item.geneName}>{item.geneName}</option>{/each}
+          {#each series as item (item.geneName)}<option value={item.geneName}>{displayTarget(item.geneName)}</option>{/each}
         </select>
       </label>
       <ul class="space-y-2" aria-label={t("qpcr.runRelativeExpression")}>
