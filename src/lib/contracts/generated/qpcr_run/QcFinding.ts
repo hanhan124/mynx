@@ -3,4 +3,4 @@ import type { QcCategory } from "./QcCategory.js";
 import type { QcLevel } from "./QcLevel.js";
 import type { WellPosition } from "./WellPosition.js";
 
-export type QcFinding = { id: string, level: QcLevel, category: QcCategory, wells: Array<WellPosition>, message: string, details: Record<string, unknown>, suggestedAction: string, userConfirmed: boolean, };
+export type QcFinding = { id: string, level: QcLevel, category: QcCategory, wells: Array<WellPosition>, message: string, messageEn: string | null, details: Record<string, unknown>, suggestedAction: string, userConfirmed: boolean, };

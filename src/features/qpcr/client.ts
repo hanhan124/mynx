@@ -14,6 +14,9 @@ import type { QcConfig } from "../../lib/contracts/generated/qpcr_run/QcConfig.j
 import type { QcReport } from "../../lib/contracts/generated/qpcr_run/QcReport.js";
 import type { RunDocument } from "../../lib/contracts/generated/qpcr_run/RunDocument.js";
 import type { RunCalculation } from "../../lib/contracts/generated/qpcr_run/RunCalculation.js";
+import type { RunTableMapping } from "../../lib/contracts/generated/qpcr_run/RunTableMapping.js";
+import type { RunTablePreview } from "../../lib/contracts/generated/qpcr_run/RunTablePreview.js";
+import type { PlateFormat } from "../../lib/contracts/generated/qpcr_run/PlateFormat.js";
 import type { LogLine } from "../../lib/contracts/generated/task/LogLine.js";
 import type {
   ApplyPatchResult,
@@ -294,8 +297,34 @@ export function qpcrInjectCharts(request: ChartInjectionRequest): Promise<boolea
 }
 
 /** Imports an instrument archive or a qPCR result table into RunDocument. */
-export function qpcrParseRunFile(path: string): Promise<RunDocument> {
-  return call("qpcr_parse_run_file", { path });
+function importChannel(onStarted: (id: number) => void): Channel<number> {
+  const channel = new Channel<number>();
+  channel.onmessage = onStarted;
+  return channel;
+}
+
+export function qpcrParseRunFile(
+  path: string,
+  onStarted: (id: number) => void = () => undefined,
+  runIndex = 0,
+): Promise<RunDocument> {
+  return call("qpcr_parse_run_file", { path, runIndex, onStarted: importChannel(onStarted) });
+}
+
+export function qpcrPreviewRunTable(path: string, sheet: string | null, onStarted: (id: number) => void): Promise<RunTablePreview> {
+  return call("qpcr_preview_run_table", { path, sheet, onStarted: importChannel(onStarted) });
+}
+
+export function qpcrImportMappedTable(path: string, mapping: RunTableMapping, onStarted: (id: number) => void): Promise<RunDocument> {
+  return call("qpcr_import_mapped_table", { path, mapping, onStarted: importChannel(onStarted) });
+}
+
+export function qpcrResizePlate(document: RunDocument, plate: PlateFormat): Promise<RunDocument> {
+  return call("qpcr_resize_plate", { document, plate });
+}
+
+export function qpcrApplyPlateTemplate(document: RunDocument, template: string): Promise<RunDocument> {
+  return call("qpcr_apply_plate_template", { document, template });
 }
 
 export function qpcrCalculateRun(
@@ -303,8 +332,9 @@ export function qpcrCalculateRun(
   channel: string,
   referenceGene: string,
   controlGroup: string,
+  referenceChannel?: string,
 ): Promise<RunCalculation> {
-  return call("qpcr_calculate_run", { document, channel, referenceGene, controlGroup });
+  return call("qpcr_calculate_run", { document, channel, referenceGene, controlGroup, referenceChannel });
 }
 
 /** Bridges edited wells into the legacy Target/Sample/Cq transform input. */

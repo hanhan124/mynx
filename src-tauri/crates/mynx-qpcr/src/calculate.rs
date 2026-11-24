@@ -146,10 +146,15 @@ pub(crate) fn calculate_with_missing_pairs(
     for target_gene in &gene_names {
         let target_col = find_column(&source, target_gene, !allow_missing_pairs)?;
 
-        let mut sheet_name = js_cap_31(target_gene);
-        if PROTECTED_SHEETS.contains(&sheet_name.as_str()) {
-            sheet_name.push_str("_gene");
-        }
+        let sheet_name = if allow_missing_pairs {
+            raw_gene_sheet_name(target_gene, &gene_sheet_names)
+        } else {
+            let mut name = js_cap_31(target_gene);
+            if PROTECTED_SHEETS.contains(&name.as_str()) {
+                name.push_str("_gene");
+            }
+            name
+        };
 
         let mut gene_sheet = PatchSheetBuf::new(sheet_name.clone());
         let headers = [
@@ -579,9 +584,42 @@ fn js_cap_31(name: &str) -> String {
     name.chars().take(31).collect()
 }
 
+fn raw_gene_sheet_name(target: &str, existing: &[String]) -> String {
+    let stem = target.replace(['[', ']', ':', '*', '?', '/', '\\'], "_");
+    let stem = stem.trim_matches(|character: char| character == '\'' || character.is_whitespace());
+    let stem = if stem.is_empty() { "Gene" } else { stem };
+    for copy in 1.. {
+        let suffix = if copy == 1 {
+            String::new()
+        } else {
+            format!("_{copy}")
+        };
+        let mut width = suffix.len();
+        let mut name = stem
+            .chars()
+            .take_while(|character| {
+                width += character.len_utf16();
+                width <= 31
+            })
+            .collect::<String>();
+        name.truncate(name.trim_end_matches('\'').len());
+        name.push_str(&suffix);
+        let folded = name.to_lowercase();
+        if !PROTECTED_SHEETS
+            .iter()
+            .any(|used| used.to_lowercase() == folded)
+            && !existing.iter().any(|used| used.to_lowercase() == folded)
+            && !name.eq_ignore_ascii_case("History")
+        {
+            return name;
+        }
+    }
+    unreachable!()
+}
+
 /// Legacy `sampleStdev`: sample standard deviation over n−1; 0 for fewer
 /// than two values.
-fn sample_stdev(values: &[f64]) -> f64 {
+pub(crate) fn sample_stdev(values: &[f64]) -> f64 {
     if values.len() <= 1 {
         return 0.0;
     }

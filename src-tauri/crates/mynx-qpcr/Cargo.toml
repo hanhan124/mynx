@@ -12,4 +12,10 @@ thiserror = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 calamine = "0.30"
 csv = "1.3"
-quick-xml = "0.42"
+roxmltree = "0.21"
+openreadout-core = "=0.4.0"
+openreadout-qpcr = "=0.4.0"
+time = { version = "0.3", features = ["formatting"] }
+
+[dev-dependencies]
+tempfile = "3"

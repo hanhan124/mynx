@@ -115,6 +115,19 @@
             "items": {
               "type": "string"
             }
+          },
+          "runIndex": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0,
+            "default": 0
+          },
+          "runNames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": []
           }
         },
         "required": [
@@ -162,6 +175,13 @@
             "items": {
               "$ref": "#/$defs/MeltPeak"
             }
+          },
+          "traces": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/$defs/WellTrace"
+            },
+            "default": {}
           }
         },
         "required": [
@@ -255,6 +275,72 @@
           "isPrimary"
         ]
       },
+      "WellTrace": {
+        "type": "object",
+        "properties": {
+          "amplification": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/AmplificationPoint"
+            }
+          },
+          "meltCurve": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/MeltPoint"
+            }
+          },
+          "meltDerivative": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/DerivativePoint"
+            }
+          },
+          "meltPeaks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/MeltPeak"
+            }
+          },
+          "reportedTm": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "vendorExclusion": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "amplification",
+          "meltCurve",
+          "meltDerivative",
+          "meltPeaks",
+          "reportedTm"
+        ]
+      },
+      "DerivativePoint": {
+        "type": "object",
+        "properties": {
+          "tempC": {
+            "type": "number",
+            "format": "double"
+          },
+          "derivative": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "required": [
+          "tempC",
+          "derivative"
+        ]
+      },
       "WellAssignments": {
         "type": "object",
         "properties": {
@@ -295,6 +381,23 @@
           },
           "excluded": {
             "type": "boolean"
+          },
+          "channelTargets": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {}
+          },
+          "referenceChannels": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "default": null
           }
         },
         "required": [
@@ -334,6 +437,17 @@
           },
           "summary": {
             "$ref": "#/$defs/QcSummary"
+          },
+          "config": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/QcConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [
@@ -363,6 +477,13 @@
           },
           "message": {
             "type": "string"
+          },
+          "messageEn": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
           },
           "details": {
             "type": [
@@ -407,7 +528,8 @@
           "meltCurveAnomaly",
           "ntcAmplification",
           "lowAbundance",
-          "referenceGeneStability"
+          "referenceGeneStability",
+          "vendorExclusion"
         ]
       },
       "QcSummary": {
@@ -446,6 +568,31 @@
           "warnings",
           "errors"
         ]
+      },
+      "QcConfig": {
+        "type": "object",
+        "properties": {
+          "tmDeviationC": {
+            "type": "number",
+            "format": "double",
+            "default": 1.0
+          },
+          "cqMadMultiple": {
+            "type": "number",
+            "format": "double",
+            "default": 2.5
+          },
+          "lowAbundanceCq": {
+            "type": "number",
+            "format": "double",
+            "default": 38.0
+          },
+          "meltMinPeakHeight": {
+            "type": "number",
+            "format": "double",
+            "default": 0.0
+          }
+        }
       }
     }
   },
@@ -470,6 +617,17 @@
       },
       "summary": {
         "$ref": "#/$defs/QcSummary"
+      },
+      "config": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/QcConfig"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
       }
     },
     "required": [
@@ -499,6 +657,13 @@
           },
           "message": {
             "type": "string"
+          },
+          "messageEn": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
           },
           "details": {
             "type": [
@@ -543,7 +708,8 @@
           "meltCurveAnomaly",
           "ntcAmplification",
           "lowAbundance",
-          "referenceGeneStability"
+          "referenceGeneStability",
+          "vendorExclusion"
         ]
       },
       "WellPosition": {
@@ -602,6 +768,349 @@
           "excludedWells",
           "warnings",
           "errors"
+        ]
+      },
+      "QcConfig": {
+        "type": "object",
+        "properties": {
+          "tmDeviationC": {
+            "type": "number",
+            "format": "double",
+            "default": 1.0
+          },
+          "cqMadMultiple": {
+            "type": "number",
+            "format": "double",
+            "default": 2.5
+          },
+          "lowAbundanceCq": {
+            "type": "number",
+            "format": "double",
+            "default": 38.0
+          },
+          "meltMinPeakHeight": {
+            "type": "number",
+            "format": "double",
+            "default": 0.0
+          }
+        }
+      }
+    }
+  },
+  "runCalculation": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "RunCalculation",
+    "type": "object",
+    "properties": {
+      "v": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0
+      },
+      "repeatCount": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0
+      },
+      "result": {
+        "$ref": "#/$defs/CalcResult"
+      },
+      "targetNames": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": []
+      }
+    },
+    "required": [
+      "v",
+      "repeatCount",
+      "result"
+    ],
+    "$defs": {
+      "CalcResult": {
+        "type": "object",
+        "properties": {
+          "v": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "patch": {
+            "$ref": "#/$defs/WorkbookPatch"
+          },
+          "geneSheetNames": {
+            "description": "Gene sheets in generation order (names as written to the workbook).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "methodNote": {
+            "type": "string"
+          },
+          "chartSeries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/QpcrChartSeries"
+            }
+          }
+        },
+        "required": [
+          "v",
+          "patch",
+          "geneSheetNames",
+          "methodNote",
+          "chartSeries"
+        ]
+      },
+      "WorkbookPatch": {
+        "description": "What the renderer must do to a workbook.",
+        "type": "object",
+        "properties": {
+          "v": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "removeSheets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "upsertSheets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/SheetPatch"
+            }
+          }
+        },
+        "required": [
+          "v",
+          "removeSheets",
+          "upsertSheets"
+        ]
+      },
+      "SheetPatch": {
+        "description": "A fully-specified sheet: the renderer deletes any existing sheet with the\nsame name, then writes rows sequentially and applies the style envelope.",
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/PatchRow"
+            }
+          },
+          "fontName": {
+            "description": "Font applied to every cell (legacy: \"Times New Roman\").",
+            "type": "string",
+            "default": ""
+          },
+          "leftAlign": {
+            "type": "boolean",
+            "default": false
+          },
+          "identityFillCols": {
+            "description": "Columns (1-based) whose data rows (row ≥ 2) get the light-blue\nidentity fill — legacy `IDENTITY_COLUMN_FILL` EAF3FA.",
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "default": []
+          },
+          "freezeX": {
+            "description": "Frozen panes (xSplit, ySplit); 0 = not frozen.",
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0,
+            "default": 0
+          },
+          "freezeY": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0,
+            "default": 0
+          },
+          "colWidths": {
+            "description": "Precomputed display widths, 1-based order.",
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            },
+            "default": []
+          },
+          "a1Note": {
+            "description": "Cell comment attached to A1 (QC notes on derived summary sheets).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "rows"
+        ]
+      },
+      "PatchRow": {
+        "type": "object",
+        "properties": {
+          "cells": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/PatchCell"
+            }
+          }
+        },
+        "required": [
+          "cells"
+        ]
+      },
+      "PatchCell": {
+        "type": "object",
+        "properties": {
+          "value": {
+            "$ref": "#/$defs/PatchValue"
+          },
+          "bold": {
+            "type": "boolean",
+            "default": false
+          },
+          "fill": {
+            "description": "Solid ARGB fill (e.g. \"FFFFFF00\" yellow imputation marker).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "bottomBorder": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "required": [
+          "value"
+        ]
+      },
+      "PatchValue": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "t": {
+                "type": "string",
+                "const": "empty"
+              }
+            },
+            "required": [
+              "t"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "t": {
+                "type": "string",
+                "const": "num"
+              },
+              "v": {
+                "type": "number",
+                "format": "double"
+              }
+            },
+            "required": [
+              "t",
+              "v"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "t": {
+                "type": "string",
+                "const": "text"
+              },
+              "v": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "t",
+              "v"
+            ]
+          }
+        ]
+      },
+      "QpcrChartSeries": {
+        "description": "One per-gene chart payload (drives native Excel chart XML injection).",
+        "type": "object",
+        "properties": {
+          "geneName": {
+            "type": "string"
+          },
+          "refGene": {
+            "type": "string"
+          },
+          "points": {
+            "description": "Group_Name / Average / Stdev rows in sheet order.",
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/QpcrChartPoint"
+            }
+          },
+          "groupCol": {
+            "description": "1-based column of the Group_Name header inside the gene sheet.",
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "dataStartRow": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "dataRowCount": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "geneName",
+          "refGene",
+          "points",
+          "groupCol",
+          "dataStartRow",
+          "dataRowCount"
+        ]
+      },
+      "QpcrChartPoint": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "avg": {
+            "type": "number",
+            "format": "double"
+          },
+          "stdev": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "required": [
+          "name",
+          "avg",
+          "stdev"
         ]
       }
     }

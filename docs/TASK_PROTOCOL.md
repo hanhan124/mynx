@@ -60,6 +60,9 @@ ok, failed, totalInput, totalOutput, watermarkApplied }`。
 | qpcr_transform | SheetSnapshot → TransformResult（WorkbookPatch + 基因/组名） |
 | qpcr_calculate | CalcRequest → CalcResult（Summary/基因表 patch + chart_series） |
 | qpcr_calculate_run | RunDocument + 通道、内参、对照组 → RunCalculation（新工作簿用 patch + chart_series） |
+| qpcr_parse_run_file | 用户选取的本地路径和运行索引 → RunDocument |
+| qpcr_preview_run_table / qpcr_import_mapped_table | 表格与工作表 → RunTablePreview；表格和手动列映射 → RunDocument |
+| qpcr_resize_plate / qpcr_apply_plate_template | 切换 96/384 孔板、应用带版本号的 JSON 板图模板 |
 | qpcr_plot_run | QpcrPlotRunConfig → QpcrPlotRunResult；日志 Channel<LogLine>；任务化可取消；错误哨兵 QPCR_PLOT_CANCELLED |
 
 qPCR Excel 流程：前端 ExcelJS 兼容 worker 提取 SheetSnapshot（值 + 黄色填补
@@ -69,6 +72,24 @@ qPCR Excel 流程：前端 ExcelJS 兼容 worker 提取 SheetSnapshot（值 + �
 工作表记录原始组名与当前自定义组名，不改变计算读取的 `Transformed Data` 列结构。
 
 原始孔板分析按板序保留样本内各靶标的重复位置，只计算靶标和内参 Cq 齐全的配对。排除和未检出保留为空位，报告记录选定通道、内参、对照组及确认的 QC 排除。ExcelJS worker 将 Rust 的 patch 渲染到新建工作簿。
+原始文件和结果表导入注册到 JobManager，启动时通过 Channel 返回任务 ID。外部格式解析器返回后会检查取消令牌，再决定是否发布结果。板图模板仅保存样本、靶标、角色和参考标记，当前实验的测量值与排除决定独立保留。
+
+#### 仪器格式回归样本
+
+将公开文件保存到同一目录，使用下表中的本地文件名。测试读取仪器记录并验证板型、曲线、运行切换和加密格式回退。
+
+| 本地文件名 | 样本 |
+| --- | --- |
+| `BioRad_qPCR_melt.rdml` | [Bio-Rad 扩增与熔解 RDML](https://github.com/kablag/RDML/blob/a898512fd9429d8ff9ab09a105b102ee45e1c554/inst/extdata/BioRad_qPCR_melt.rdml) |
+| `7500-real.eds` | [ABI 7500 EDS](https://github.com/kablag/RDML/blob/a898512fd9429d8ff9ab09a105b102ee45e1c554/inst/extdata/from_abi7500/sce.eds) |
+| `qs5-real.eds` | [QuantStudio 5 EDS](https://github.com/cgevans/qslib/blob/962bd2295b29ab7ba3a869f8261509bf1c8be3c1/tests/test.eds) |
+| `qs-v2-fixture.eds` | [QuantStudio v2 EDS](https://github.com/cgevans/qslib/blob/962bd2295b29ab7ba3a869f8261509bf1c8be3c1/tests/v2_test.eds) |
+| `cfx-encrypted-real.pcrd` | [Bio-Rad 加密 PCRD](https://github.com/RByers/zpcrweb/blob/main/samples/20260720_Luna_noRT.pcrd) |
+
+```powershell
+$env:MYNX_QPCR_FIXTURES = 'C:\path\to\qpcr-fixtures'
+cargo test --locked --manifest-path src-tauri/Cargo.toml -p mynx-qpcr --test run_import -- --include-ignored
+```
 
 ### RNA-seq
 | 命令 | 说明 |

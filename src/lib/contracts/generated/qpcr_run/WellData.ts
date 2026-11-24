@@ -3,5 +3,6 @@ import type { AmplificationPoint } from "./AmplificationPoint.js";
 import type { MeltPeak } from "./MeltPeak.js";
 import type { MeltPoint } from "./MeltPoint.js";
 import type { WellPosition } from "./WellPosition.js";
+import type { WellTrace } from "./WellTrace.js";
 
-export type WellData = { position: WellPosition, cqChannels: { [key in string]?: number | null }, amplification: Array<AmplificationPoint>, meltCurve: Array<MeltPoint>, meltPeaks: Array<MeltPeak>, };
+export type WellData = { position: WellPosition, cqChannels: { [key in string]?: number | null }, amplification: Array<AmplificationPoint>, meltCurve: Array<MeltPoint>, meltPeaks: Array<MeltPeak>, traces: { [key in string]?: WellTrace }, };

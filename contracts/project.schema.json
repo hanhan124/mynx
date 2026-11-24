@@ -1441,5 +1441,242 @@
         ]
       }
     }
+  },
+  "runPlateTemplate": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "RunPlateTemplate",
+    "type": "object",
+    "properties": {
+      "v": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0
+      },
+      "plate": {
+        "$ref": "#/$defs/PlateFormat"
+      },
+      "assignments": {
+        "$ref": "#/$defs/WellAssignments"
+      }
+    },
+    "required": [
+      "v",
+      "plate",
+      "assignments"
+    ],
+    "$defs": {
+      "PlateFormat": {
+        "type": "string",
+        "enum": [
+          "wells96",
+          "wells384"
+        ]
+      },
+      "WellAssignments": {
+        "type": "object",
+        "properties": {
+          "wells": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/$defs/WellAssignment"
+            }
+          },
+          "templateName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "wells"
+        ]
+      },
+      "WellAssignment": {
+        "type": "object",
+        "properties": {
+          "sampleName": {
+            "type": "string"
+          },
+          "targetName": {
+            "type": "string"
+          },
+          "taskType": {
+            "$ref": "#/$defs/TaskType"
+          },
+          "isReferenceGene": {
+            "type": "boolean"
+          },
+          "isCalibratorSample": {
+            "type": "boolean"
+          },
+          "excluded": {
+            "type": "boolean"
+          },
+          "channelTargets": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {}
+          },
+          "referenceChannels": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "default": null
+          }
+        },
+        "required": [
+          "sampleName",
+          "targetName",
+          "taskType",
+          "isReferenceGene",
+          "isCalibratorSample",
+          "excluded"
+        ]
+      },
+      "TaskType": {
+        "type": "string",
+        "enum": [
+          "unknown",
+          "standard",
+          "ntc",
+          "positive"
+        ]
+      }
+    }
+  },
+  "runTableMapping": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "RunTableMapping",
+    "type": "object",
+    "properties": {
+      "sheet": {
+        "type": "string"
+      },
+      "headerRow": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0
+      },
+      "columns": {
+        "$ref": "#/$defs/RunTableColumns"
+      },
+      "plate": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/PlateFormat"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "required": [
+      "sheet",
+      "headerRow",
+      "columns"
+    ],
+    "$defs": {
+      "RunTableColumns": {
+        "type": "object",
+        "properties": {
+          "well": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "default": null
+          },
+          "sample": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "default": null
+          },
+          "target": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "default": null
+          },
+          "cq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "default": null
+          },
+          "channel": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "default": null
+          },
+          "role": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "default": null
+          },
+          "cycle": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "default": null
+          },
+          "temperature": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "default": null
+          },
+          "rfu": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "default": null
+          }
+        }
+      },
+      "PlateFormat": {
+        "type": "string",
+        "enum": [
+          "wells96",
+          "wells384"
+        ]
+      }
+    }
   }
 }

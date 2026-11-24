@@ -5,7 +5,8 @@ use mynx_contracts::qpcr::{
     SheetSnapshot,
 };
 use mynx_contracts::qpcr_run::{
-    PlateFormat, RunCalculation, RunDocument, TaskType, WellAssignment, WellData, WellPosition,
+    PlateFormat, QcLevel, RunCalculation, RunDocument, RunPlateTemplate, TaskType, WellAssignment,
+    WellData, WellPosition,
 };
 use mynx_contracts::{task::MynxError, WIRE_VERSION};
 use std::collections::HashMap;
@@ -20,6 +21,7 @@ pub fn empty_well(position: WellPosition) -> WellData {
         amplification: Vec::new(),
         melt_curve: Vec::new(),
         melt_peaks: Vec::new(),
+        traces: Default::default(),
     }
 }
 
@@ -40,6 +42,8 @@ pub fn blank_document(plate: PlateFormat, source_file: String) -> RunDocument {
                     is_reference_gene: false,
                     is_calibrator_sample: false,
                     excluded: false,
+                    channel_targets: Default::default(),
+                    reference_channels: None,
                 },
             );
         }
@@ -52,6 +56,8 @@ pub fn blank_document(plate: PlateFormat, source_file: String) -> RunDocument {
             run_date: None,
             software_version: None,
             warnings: Vec::new(),
+            run_index: 0,
+            run_names: Vec::new(),
         },
         plate,
         wells,
@@ -63,16 +69,100 @@ pub fn blank_document(plate: PlateFormat, source_file: String) -> RunDocument {
     }
 }
 
-pub fn replace_well(document: &mut RunDocument, well: WellData) {
-    if let Some(existing) = document
-        .wells
-        .iter_mut()
-        .find(|item| item.position == well.position)
-    {
-        *existing = well;
-    } else {
-        document.wells.push(well);
+pub fn well_index(plate: PlateFormat, position: WellPosition) -> Option<usize> {
+    (position.row < plate.rows() && position.column < plate.columns()).then(|| {
+        usize::from(position.row) * usize::from(plate.columns()) + usize::from(position.column)
+    })
+}
+
+pub fn resize_plate(document: RunDocument, plate: PlateFormat) -> Result<RunDocument, MynxError> {
+    if document.plate == plate {
+        return Ok(document);
     }
+    let mut resized = blank_document(plate, String::new());
+    resized.metadata = document.metadata;
+    for well in document.wells {
+        let label = well.position.label();
+        let assignment = document.assignments.wells.get(&label);
+        if let Some(index) = well_index(plate, well.position) {
+            resized.wells[index] = well;
+            if let Some(assignment) = assignment {
+                resized.assignments.wells.insert(label, assignment.clone());
+            }
+        } else if !well.cq_channels.is_empty()
+            || !well.traces.is_empty()
+            || !well.amplification.is_empty()
+            || !well.melt_curve.is_empty()
+            || assignment.is_some_and(|value| !empty_assignment(value))
+        {
+            return Err(MynxError::validation(format!(
+                "{label} is outside the selected plate and contains data or an assignment."
+            )));
+        }
+    }
+    resized.qc_report = document.qc_report;
+    if let Some(report) = &mut resized.qc_report {
+        report.summary.total_wells = plate.well_count() as u32;
+    }
+    Ok(resized)
+}
+
+fn empty_assignment(value: &WellAssignment) -> bool {
+    value.sample_name.is_empty()
+        && value.target_name.is_empty()
+        && value.channel_targets.is_empty()
+        && value.task_type == TaskType::Unknown
+        && !value.excluded
+        && !value.is_reference_gene
+        && !value.is_calibrator_sample
+}
+
+pub fn apply_plate_template(
+    mut document: RunDocument,
+    json: &str,
+) -> Result<RunDocument, MynxError> {
+    let template: RunPlateTemplate = serde_json::from_str(json)
+        .map_err(|error| MynxError::validation(format!("Invalid plate template: {error}")))?;
+    if template.v != WIRE_VERSION || template.plate != document.plate {
+        return Err(MynxError::validation(
+            "The template version or plate format does not match this run.",
+        ));
+    }
+    for (label, mut assignment) in template.assignments.wells {
+        if !WellPosition::parse(&label)
+            .is_some_and(|pos| pos.label() == label && well_index(document.plate, pos).is_some())
+        {
+            return Err(MynxError::validation(format!(
+                "Invalid template well: {label}"
+            )));
+        }
+        if empty_assignment(&assignment) {
+            continue;
+        }
+        // Exclusions are experiment decisions, even for templates exported by older versions.
+        assignment.excluded = document
+            .assignments
+            .wells
+            .get(&label)
+            .is_some_and(|previous| previous.excluded);
+        document.assignments.wells.insert(label, assignment);
+    }
+    document.assignments.template_name = template.assignments.template_name;
+    if let Some(report) = &mut document.qc_report {
+        report.findings.retain(|finding| finding.user_confirmed);
+        report.summary.warnings = report
+            .findings
+            .iter()
+            .filter(|finding| finding.level == QcLevel::Warning)
+            .count() as u32;
+        report.summary.errors = report
+            .findings
+            .iter()
+            .filter(|finding| finding.level == QcLevel::Error)
+            .count() as u32;
+        report.summary.reference_gene_recommendation = None;
+    }
+    Ok(document)
 }
 
 /// Convert the editable run into the same three-column shape accepted by the
@@ -108,9 +198,12 @@ pub fn export_to_sheet(document: &RunDocument, channel: Option<&str>) -> SheetSn
         let Some(assignment) = document.assignments.wells.get(&well.position.label()) else {
             continue;
         };
+        let target = channel.map_or(assignment.target_name.as_str(), |channel| {
+            assignment.target_for(channel)
+        });
         if assignment.excluded
             || assignment.sample_name.trim().is_empty()
-            || assignment.target_name.trim().is_empty()
+            || target.trim().is_empty()
         {
             continue;
         }
@@ -128,7 +221,7 @@ pub fn export_to_sheet(document: &RunDocument, channel: Option<&str>) -> SheetSn
                 },
                 CellSnapshot {
                     col: 2,
-                    value: CellValue::Text(assignment.target_name.clone()),
+                    value: CellValue::Text(target.into()),
                     yellow_fill: false,
                 },
                 CellSnapshot {
@@ -158,6 +251,16 @@ pub fn calculate_run(
     reference_gene: &str,
     control_group: &str,
 ) -> Result<RunCalculation, MynxError> {
+    calculate_run_with_reference_channel(document, channel, channel, reference_gene, control_group)
+}
+
+pub fn calculate_run_with_reference_channel(
+    document: &RunDocument,
+    channel: &str,
+    reference_channel: &str,
+    reference_gene: &str,
+    control_group: &str,
+) -> Result<RunCalculation, MynxError> {
     let mut samples = Vec::new();
     let mut targets = Vec::new();
     let mut observations: HashMap<(&str, &str), Vec<Option<f64>>> = HashMap::new();
@@ -167,38 +270,50 @@ pub fn calculate_run(
         if well.position.row >= document.plate.rows()
             || well.position.column >= document.plate.columns()
         {
-            return Err(MynxError::validation("A well position is outside the imported plate."));
+            return Err(MynxError::validation(
+                "A well position is outside the imported plate.",
+            ));
         }
         let Some(assignment) = document.assignments.wells.get(&well.position.label()) else {
             continue;
         };
         let sample = assignment.sample_name.as_str();
-        let target = assignment.target_name.as_str();
-        if assignment.task_type != TaskType::Unknown
-            || sample.trim().is_empty()
-            || target.trim().is_empty()
+        if assignment.task_type != TaskType::Unknown || sample.trim().is_empty() {
+            continue;
+        }
+        for selected_channel in [channel, reference_channel]
+            .into_iter()
+            .take(if channel == reference_channel { 1 } else { 2 })
         {
-            continue;
+            let target = assignment.target_for(selected_channel);
+            let expected_channel = if target == reference_gene {
+                reference_channel
+            } else {
+                channel
+            };
+            if target.trim().is_empty() || selected_channel != expected_channel {
+                continue;
+            }
+            let Some(cq) = well.cq_channels.get(selected_channel) else {
+                continue;
+            };
+            if !samples.contains(&sample) {
+                samples.push(sample);
+            }
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+            let value = cq.filter(|value| value.is_finite() && !assignment.excluded);
+            observations
+                .entry((sample, target))
+                .or_default()
+                .push(value);
         }
-        let Some(cq) = well.cq_channels.get(channel) else {
-            continue;
-        };
-        if !samples.contains(&sample) {
-            samples.push(sample);
-        }
-        if !targets.contains(&target) {
-            targets.push(target);
-        }
-        let value = cq.filter(|value| value.is_finite() && !assignment.excluded);
-        observations
-            .entry((sample, target))
-            .or_default()
-            .push(value);
     }
     if targets.len() < 2 || !targets.contains(&reference_gene) || !samples.contains(&control_group)
     {
         return Err(MynxError::validation(
-            "The selected channel needs a reference gene, a target gene, and a calibrator sample.",
+            "The selected channels need a reference gene, a target gene, and a calibrator sample.",
         ));
     }
     let repeat_count = observations.values().map(Vec::len).max().unwrap_or(0);
@@ -271,6 +386,11 @@ pub fn calculate_run(
         v: WIRE_VERSION,
         repeat_count: repeat_count as u32,
         result,
+        target_names: targets
+            .into_iter()
+            .filter(|target| *target != reference_gene)
+            .map(str::to_string)
+            .collect(),
     })
 }
 

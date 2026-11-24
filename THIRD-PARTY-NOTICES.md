@@ -46,6 +46,7 @@ Mynx 使用以下第三方开源组件。各组件版权归其各自作者所有
 | ComplexHeatmap | Artistic-2.0 | 热图 |
 | ggplot2 / ggrepel / ragg 等 | MIT / GPL 系 | 绘图与图形设备 |
 | ddCt / tidyqpcr 等可选参考 | Apache-2.0 系 | qPCR 方法参考 |
+| [OpenReadout](https://github.com/openreadout/openreadout) (`openreadout-qpcr` / `openreadout-core`) | MIT OR Apache-2.0 | RDML 与 Applied Biosystems EDS 读取 |
 
 以上 R 包由用户通过 CRAN / Bioconductor 自行安装,Mynx 以独立进程(Rscript)
 方式调用,不进行再分发;各包遵循其原始许可证。
