@@ -89,6 +89,16 @@ pub fn transform(request: TransformRequest) -> Result<TransformResult, MynxError
             continue;
         }
         let (ct_value, _) = source.cell(r, ct_col_index);
+        if is_repeated_header(
+            gene,
+            sample,
+            ct_value,
+            &headers[target_col],
+            &headers[sample_col],
+            &headers[ct_col],
+        ) {
+            continue;
+        }
         let ct: CtObservation = match ct_value {
             // Only finite Ct values are observations; Infinity is as invalid as NaN.
             CellValue::Num(n) => n.is_finite().then_some(*n),
@@ -198,6 +208,24 @@ pub fn transform(request: TransformRequest) -> Result<TransformResult, MynxError
         gene_names,
         groups,
     })
+}
+
+/// Skips embedded repeated header rows (e.g. when multiple plates are pasted into one sheet).
+fn is_repeated_header(
+    gene: &str,
+    sample: &str,
+    ct_value: &CellValue,
+    target_header: &str,
+    sample_header: &str,
+    ct_header: &str,
+) -> bool {
+    let ct_text = match ct_value {
+        CellValue::Text(text) => text.trim(),
+        _ => return false,
+    };
+    gene.eq_ignore_ascii_case(target_header.trim())
+        && sample.eq_ignore_ascii_case(sample_header.trim())
+        && ct_text.eq_ignore_ascii_case(ct_header.trim())
 }
 
 /// Legacy `detectColumn`: first 0-based column whose trimmed, lowercased
@@ -400,5 +428,38 @@ mod tests {
         assert_eq!(data[2].fill.as_deref(), Some("FFFFFF00"));
         assert_eq!(show(&data[3].value), format!("num({})", 20.0));
         assert_eq!(data[3].fill, None);
+    }
+
+    #[test]
+    fn skips_repeated_header_rows_from_concatenated_plates() {
+        let rows = vec![
+            vec![
+                Some(CellValue::Text("Target".into())),
+                Some(CellValue::Text("Sample".into())),
+                Some(CellValue::Text("Cq".into())),
+            ],
+            vec![
+                Some(CellValue::Text("GAPDH".into())),
+                Some(CellValue::Text("Ctrl".into())),
+                Some(CellValue::Num(20.0)),
+            ],
+            vec![
+                Some(CellValue::Text("Target".into())),
+                Some(CellValue::Text("Sample".into())),
+                Some(CellValue::Text("Cq".into())),
+            ],
+            vec![
+                Some(CellValue::Text("GAPDH".into())),
+                Some(CellValue::Text("Treat".into())),
+                Some(CellValue::Num(21.0)),
+            ],
+        ];
+        let result = transform(TransformRequest {
+            v: WIRE_VERSION,
+            source: snapshot("Sheet1", rows),
+        })
+        .expect("transform succeeds");
+        assert_eq!(result.gene_names, vec!["GAPDH"]);
+        assert_eq!(result.groups, vec!["Ctrl", "Treat"]);
     }
 }

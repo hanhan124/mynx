@@ -13,6 +13,8 @@ tokio = { version = "1", features = ["fs", "process", "io-util", "rt-multi-threa
 tokio-util = { version = "0.7", features = ["rt"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 dirs = "5"
+base64 = "0.22"
+tempfile = "3"
 reqwest = { version = "0.13", features = ["json"] }
 
 # OS keychain for chat API keys. keyring 3 falls back to an in-memory mock

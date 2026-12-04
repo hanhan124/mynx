@@ -1,5 +1,6 @@
 import type { CellValue } from "../../lib/contracts/generated/qpcr/CellValue.js";
 import type { SheetSnapshot } from "../../lib/contracts/generated/qpcr/SheetSnapshot.js";
+import type { WorkbookPatch } from "../../lib/contracts/generated/qpcr/WorkbookPatch.js";
 
 /**
  * Pure readers over worker-produced sheet snapshots. Ports of the legacy
@@ -83,4 +84,77 @@ export function renameSnapshotGroups(
       }),
     })),
   };
+}
+
+export interface GroupReplicateSummary {
+  group: string;
+  count: number;
+}
+
+function collectContiguousGroups(names: Iterable<string>): GroupReplicateSummary[] {
+  const result: GroupReplicateSummary[] = [];
+  for (const raw of names) {
+    const group = raw.trim();
+    if (!group) continue;
+    const prev = result[result.length - 1];
+    if (prev && prev.group === group) prev.count += 1;
+    else result.push({ group, count: 1 });
+  }
+  return result;
+}
+
+/** Detects contiguous group replicate counts from a Transformed Data snapshot. */
+export function detectTransformedReplicates(snapshot: SheetSnapshot): GroupReplicateSummary[] {
+  const rows = [...snapshot.rows]
+    .filter((row) => row.row >= 2)
+    .sort((a, b) => a.row - b.row);
+  return collectContiguousGroups(
+    rows.map((row) => {
+      const cell = row.cells.find((entry) => entry.col === 2);
+      return cell ? cellText(cell.value) : "";
+    }),
+  );
+}
+
+/** Detects contiguous group replicate counts from a Transform WorkbookPatch. */
+export function detectPatchReplicates(patch: WorkbookPatch): GroupReplicateSummary[] {
+  const sheet = patch.upsertSheets.find((item) => item.name === TRANSFORMED_SHEET);
+  if (!sheet) return [];
+  return collectContiguousGroups(
+    sheet.rows.slice(1).map((row) => {
+      const cell = row.cells[1];
+      if (!cell) return "";
+      if (cell.value.t === "text") return cell.value.v;
+      if (cell.value.t === "num") return String(cell.value.v);
+      return "";
+    }),
+  );
+}
+
+/** Returns min/max replicate counts and whether all blocks share the same count. */
+export function replicateBounds(
+  replicates: readonly GroupReplicateSummary[],
+): { min: number; max: number; uniform: boolean } {
+  if (replicates.length === 0) return { min: 0, max: 0, uniform: true };
+  let min = replicates[0].count;
+  let max = replicates[0].count;
+  for (const item of replicates) {
+    if (item.count < min) min = item.count;
+    if (item.count > max) max = item.count;
+  }
+  return { min, max, uniform: min === max };
+}
+
+/** Reads the Repeat column count from Summary_All_Genes in a calculation patch. */
+export function summaryRepeatCount(patch: WorkbookPatch): number | null {
+  const summary = patch.upsertSheets.find((item) => item.name === "Summary_All_Genes");
+  const header = summary?.rows[0];
+  if (!header) return null;
+  let count = 0;
+  for (const cell of header.cells) {
+    if (cell.value.t === "text" && /^Repeat\d+$/i.test(cell.value.v.trim())) {
+      count += 1;
+    }
+  }
+  return count > 0 ? count : null;
 }

@@ -9,6 +9,7 @@
   import IconChevronDown from "@tabler/icons-svelte/icons/chevron-down";
   import IconChevronUp from "@tabler/icons-svelte/icons/chevron-up";
   import IconDna from "@tabler/icons-svelte/icons/dna";
+  import IconDownload from "@tabler/icons-svelte/icons/download";
   import IconFileSpreadsheet from "@tabler/icons-svelte/icons/file-spreadsheet";
   import IconFlask from "@tabler/icons-svelte/icons/flask";
   import IconFolderOpen from "@tabler/icons-svelte/icons/folder-open";
@@ -17,6 +18,7 @@
   import IconPlayerPlay from "@tabler/icons-svelte/icons/player-play";
   import IconPlayerStop from "@tabler/icons-svelte/icons/player-stop";
   import IconRefresh from "@tabler/icons-svelte/icons/refresh";
+  import IconTable from "@tabler/icons-svelte/icons/table";
   import IconTerminal from "@tabler/icons-svelte/icons/terminal-2";
   import IconTrash from "@tabler/icons-svelte/icons/trash";
   import { localizeErrorMessage, t } from "../../app/i18n.svelte";
@@ -34,8 +36,11 @@
   import type { QpcrPlateSource } from "../../lib/contracts/generated/qpcr_run/QpcrPlateSource.js";
   import { createRunEditorState, type RunEditorState } from "./run-editor/state.svelte";
   import type { SheetSnapshot } from "../../lib/contracts/generated/qpcr/SheetSnapshot.js";
-  import { safeNumber } from "./plot-config.js";
-  import { listDir, qpcrAudit, qpcrParseRunFile, readFileBytes, workerExtractSheet, writeFileBytes, QPCR_WIRE_VERSION } from "./client.js";
+  import { parentFolder, safeNumber } from "./plot-config.js";
+  import PlotBarSettings from "./PlotBarSettings.svelte";
+  import PlotLivePreview from "./PlotLivePreview.svelte";
+  import { activePlotSource, loadPlotFile, plotData, plotTemplate, plotTemplatePreviewRows } from "./plot-data.svelte.js";
+  import { listDir, qpcrAudit, qpcrParseRunFile, readFileBytes, workerCreateImportTemplate, workerExtractSheet, writeFileBytes, QPCR_WIRE_VERSION } from "./client.js";
   import type { QpcrAuditResult } from "../../lib/contracts/generated/qpcr/QpcrAuditResult.js";
   import { qpcrAnalysisTemplate } from "./analysis-template.js";
   import { groupRange, toggleGroup } from "./group-selection.js";
@@ -44,15 +49,14 @@
     calcValidationFailure,
     cancelPlot,
     clearWorkbook,
-    ensurePlotSheet,
+    detectedReplicateBounds,
     effectiveGroupNames,
     hasPendingGroupRenames,
     hasTransformedData,
     loadChartColor,
     loadWorkbook,
     methodLabelKey,
-    plotGeneOptions,
-    plotGroupOptions,
+    plotConfigForSource,
     qpcr,
     resetPlotDrafts,
     runCalculate,
@@ -71,21 +75,13 @@
 
   /* Display-only option catalogs (legacy parity). */
   const CALC_METHODS = ["ref-normalized", "control-relative"] as const;
+  const REPEAT_MODES = ["fixed", "mixed"] as const;
   const PLOT_KINDS = ["bar", "heatmap"] as const;
   const FORMATS = ["png", "svg", "pdf"];
   const DPIS = [300, 600, 150];
-  const BAR_ANGLES = [0, 30, 45, 90];
-  const SIG_MODES = ["vs_first", "vs_last", "vs_control", "custom", "all_pairwise", "adjacent"];
-  const STAT_TESTS = ["auto", "t.test", "wilcox.test", "anova", "kruskal.test"];
-  const P_ADJUST = ["holm", "bonferroni", "BH", "none"];
   const ZLIMS = [1, 2, 3, 4];
   const PREVIEW_ROW_LIMIT = 6;
   const PLOT_PREVIEW_LIMIT = 4;
-  const LABEL_STYLES = [
-    { value: "p.signif", key: "qpcr.labelStyleSignif" },
-    { value: "p", key: "qpcr.labelStyleP" },
-    { value: "both", key: "qpcr.labelStyleBoth" },
-  ] as const;
   const HEAT_SCALES = [
     { value: "row", key: "qpcr.scaleRow" },
     { value: "column", key: "qpcr.scaleColumn" },
@@ -172,10 +168,35 @@
 
   const hasFile = $derived(qpcr.workbookHandle !== null);
   const transformed = $derived(hasTransformedData());
+  const replicateBounds = $derived(detectedReplicateBounds());
+  const mixedReplicateLabel = $derived(
+    replicateBounds.max <= 0
+      ? t("qpcr.mixedDetectedPending")
+      : replicateBounds.min === replicateBounds.max
+        ? t("qpcr.mixedDetectedSingle", { count: replicateBounds.max })
+        : t("qpcr.mixedDetectedRange", { min: replicateBounds.min, max: replicateBounds.max }),
+  );
+  const mixedReplicateSummary = $derived.by(() => {
+    if (qpcr.groupReplicates.length === 0) return "";
+    const limit = 8;
+    const shown = qpcr.groupReplicates
+      .slice(0, limit)
+      .map((item) => `${item.group} (${item.count})`)
+      .join(app.language === "zh" ? "、" : ", ");
+    return qpcr.groupReplicates.length > limit ? `${shown}…` : shown;
+  });
   const calcFailure = $derived(calcValidationFailure());
   const plotDraft = $derived(activePlotDraft());
-  const plotGenes = $derived(plotGeneOptions());
-  const plotGroups = $derived(plotGroupOptions());
+  const plotSource = $derived(activePlotSource());
+  const plotGenes = $derived([...new Set(plotSource?.data.rows.map((row) => row.gene))]);
+  let selectedPlotGene = $state("");
+  let plotTemplatePreviewOpen = $state(false);
+  const previewGene = $derived(plotGenes.includes(selectedPlotGene) ? selectedPlotGene : (plotGenes[0] ?? ""));
+  let previewBusy = $state(false);
+  let templateBusy = $state(false);
+  const plotPreviewConfig = $derived(step === 4 && plotSource
+    ? { ...plotConfigForSource(plotDraft, plotSource), outputDir: "", previewGene }
+    : null);
   const effectiveGroups = $derived(effectiveGroupNames());
   const groupRenameBusy = $derived(
     qpcr.groupRenamePhase === "running" ||
@@ -202,7 +223,7 @@
     showAllPlotPreviews ? plotPreviewFiles : plotPreviewFiles.slice(0, PLOT_PREVIEW_LIMIT),
   );
   const canPlot = $derived(
-    hasFile && !!qpcr.plotOutputDir && !!qpcr.plotSheetName && !plotRunning,
+    !previewBusy && !plotRunning && !plotData.loading && (!!plotSource || (hasFile && !!qpcr.plotSheetName)),
   );
   const canTransform = $derived(
     hasFile && !!qpcr.selectedSheet && qpcr.transformPhase !== "running" && qpcr.groupRenamePhase !== "running",
@@ -399,6 +420,11 @@
   /* Match files logged by this run against its output folder to avoid stale previews. */
   $effect(() => {
     const result = qpcr.plotPhase === "success" ? qpcr.plotResult : null;
+    if (result?.files.length) {
+      plotPreviewFiles = result.files.filter(isPreviewablePlotFile);
+      plotPreviewStatus = "ready";
+      return;
+    }
     const outputDir = result?.outputDir;
     if (!outputDir) {
       plotPreviewFiles = [];
@@ -479,6 +505,12 @@
           dragOver = true;
         } else if (payload.type === "drop") {
           dragOver = false;
+          if (step === 4) {
+            const plotPath = payload.paths.find((item) => /\.(xlsx|xls|csv)$/i.test(item));
+            if (plotPath && !plotRunning) void importPlotFile(plotPath);
+            else if (!plotPath) plotData.error = t("qpcr.studioChoose");
+            return;
+          }
           const path = payload.paths.find((item) => /\.(xlsx|xls)$/i.test(item));
           if (path) void loadWorkbook(path);
           else {
@@ -508,6 +540,22 @@
       filters: [{ name: "Excel", extensions: ["xlsx", "xls"] }],
     });
     if (typeof selected === "string") await loadWorkbook(selected);
+  }
+
+  async function downloadImportTemplate(): Promise<void> {
+    try {
+      const path = await saveDialog({
+        defaultPath: "mynx-qpcr-import-template.xlsx",
+        filters: [{ name: "Excel", extensions: ["xlsx"] }],
+      });
+      if (!path) return;
+      const { bytes } = await workerCreateImportTemplate();
+      await writeFileBytes(path, bytes);
+      pushToast("success", t("qpcr.importTemplateDownloaded"));
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : String(reason);
+      pushToast("error", localizeErrorMessage(message, app.language) || message);
+    }
   }
 
   function normalizeSelection(selection: string | string[] | null): string[] {
@@ -712,6 +760,53 @@
     }
   }
 
+  async function importPlotFile(path: string, sheet?: string): Promise<void> {
+    if (await loadPlotFile(path, sheet)) {
+      if (!sheet) qpcr.plotOutputDir = parentFolder(path);
+      selectedPlotGene = "";
+    }
+  }
+
+  async function pickPlotFile(): Promise<void> {
+    const path = await openDialog({
+      multiple: false, filters: [{ name: "Excel / CSV", extensions: ["xlsx", "xls", "csv"] }],
+    });
+    if (typeof path === "string") await importPlotFile(path);
+  }
+
+  async function savePlotTemplate(): Promise<void> {
+    if (templateBusy) return;
+    templateBusy = true;
+    try {
+      const path = await saveDialog({
+        defaultPath: "qpcr-plot-template.xlsx", filters: [{ name: "Excel", extensions: ["xlsx"] }],
+      });
+      if (path) await writeFileBytes(path, await plotTemplate());
+    } catch (error) {
+      pushToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      templateBusy = false;
+    }
+  }
+
+  async function exportPlot(gene?: string): Promise<void> {
+    if (!canPlot) return;
+    if (!qpcr.plotOutputDir) await chooseOutputDir();
+    if (qpcr.plotOutputDir && canPlot) await runPlot(gene);
+  }
+
+  $effect(() => {
+    if (step !== 4 || activePlotSource() || qpcr.calcPhase === "running" || plotData.loading || plotData.calculationLoading) return;
+    const path = qpcr.filePath;
+    if (!path || !qpcr.sheetNames.includes("Summary_All_Genes")) return;
+    // Leave the previous source intact if reading a reopened workbook fails.
+    if (lastAutoPlotPath === path) return;
+    lastAutoPlotPath = path;
+    void importPlotFile(path, "Summary_All_Genes");
+  });
+
+  let lastAutoPlotPath = "";
+
   async function chooseOutputDir(): Promise<void> {
     const selected = await openDialog({
       directory: true,
@@ -758,7 +853,11 @@
       [zh ? "对照组" : "Control group", selectedControlGroup()],
       [
         zh ? "重复数/最佳重复设置" : "Replicate / best-replicate setting",
-        `${qpcr.repeatCount} / ${qpcr.selectNum || (zh ? "关闭" : "off")}`,
+        `${
+          qpcr.repeatMode === "mixed"
+            ? `${t("qpcr.repeatModeMixed")} · ${mixedReplicateLabel}`
+            : qpcr.repeatCount
+        } / ${qpcr.selectNum || (zh ? "关闭" : "off")}`,
       ],
       [zh ? "离群值设置" : "Outlier setting", qpcr.outlierSd ? String(qpcr.outlierSd) : (zh ? "关闭" : "off")],
       [zh ? "转换表中的黄色填补单元格数" : "Yellow imputed cells in transformed data", String(audit?.imputedCells ?? "")],
@@ -1047,6 +1146,17 @@
                 </button>
               {/if}
             </div>
+            <section class="flex min-w-0 flex-col gap-2 rounded-md border border-border bg-surface-2 p-3 sm:flex-row sm:items-start sm:justify-between" aria-labelledby="qpcr-import-template-title">
+              <div class="min-w-0">
+                <h3 id="qpcr-import-template-title" class="text-callout font-semibold">{t("qpcr.importTemplateTitle")}</h3>
+                <p class="mt-1 text-footnote text-text-secondary">{t("qpcr.importTemplateHint")}</p>
+                <p class="mt-1 text-footnote text-text-secondary">{t("qpcr.importTemplateBoundary")}</p>
+              </div>
+              <button type="button" class="mynx-btn shrink-0 self-start" onclick={() => void downloadImportTemplate()}>
+                <IconDownload size={14} stroke={1.75} aria-hidden="true" />
+                {t("qpcr.downloadImportTemplate")}
+              </button>
+            </section>
             <section class="flex min-w-0 flex-col gap-3" aria-labelledby="qpcr-experiment-import-title">
               <div class="flex flex-wrap items-end gap-2">
                 <div class="min-w-0 flex-1">
@@ -1356,21 +1466,71 @@
               </label>
             {/if}
 
+            <div class="grid grid-cols-2 gap-2" role="radiogroup" aria-label={t("qpcr.repeatMode")}>
+              {#each REPEAT_MODES as mode (mode)}
+                <label
+                  class="mynx-card flex cursor-pointer items-center justify-between gap-2 p-2 {qpcr.repeatMode ===
+                  mode
+                    ? 'border-accent bg-accent/10'
+                    : 'border-border bg-surface hover:border-text-secondary'}"
+                >
+                  <span class="mynx-truncate text-callout font-medium">
+                    {mode === "fixed" ? t("qpcr.repeatModeFixed") : t("qpcr.repeatModeMixed")}
+                    {mode === "fixed" ? `（${t("qpcr.default")}）` : ""}
+                  </span>
+                  <input
+                    type="radio"
+                    name="qpcr-repeat-mode"
+                    class="sr-only"
+                    checked={qpcr.repeatMode === mode}
+                    onchange={() => (qpcr.repeatMode = mode)}
+                  />
+                </label>
+              {/each}
+            </div>
+
+            {#if qpcr.repeatMode === "fixed" && !replicateBounds.uniform && replicateBounds.max > 0}
+              <div class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2">
+                <p class="text-footnote text-text-secondary">
+                  {t("qpcr.mixedUnequalHint", { min: replicateBounds.min, max: replicateBounds.max })}
+                </p>
+                <button
+                  type="button"
+                  class="mynx-link text-footnote"
+                  onclick={() => (qpcr.repeatMode = "mixed")}
+                >
+                  {t("qpcr.switchToMixed")}
+                </button>
+              </div>
+            {/if}
+
             <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
-              <label class="flex min-w-0 flex-col gap-1">
-                <span class="text-callout font-medium">{t("qpcr.repeats")}</span>
-                <input
-                  type="number"
-                  class="mynx-input"
-                  min="1"
-                  max="12"
-                  step="1"
-                  value={qpcr.repeatCount}
-                  oninput={(event) =>
-                    (qpcr.repeatCount = num(event.currentTarget.value, qpcr.repeatCount))}
-                  aria-label={t("qpcr.repeats")}
-                />
-              </label>
+              {#if qpcr.repeatMode === "fixed"}
+                <label class="flex min-w-0 flex-col gap-1">
+                  <span class="text-callout font-medium">{t("qpcr.repeats")}</span>
+                  <input
+                    type="number"
+                    class="mynx-input"
+                    min="1"
+                    max="12"
+                    step="1"
+                    value={qpcr.repeatCount}
+                    oninput={(event) =>
+                      (qpcr.repeatCount = num(event.currentTarget.value, qpcr.repeatCount))}
+                    aria-label={t("qpcr.repeats")}
+                  />
+                </label>
+              {:else}
+                <div class="flex min-w-0 flex-col gap-1">
+                  <span class="text-callout font-medium">{t("qpcr.repeats")}</span>
+                  <span
+                    class="mynx-input flex items-center text-text-secondary"
+                    aria-label={t("qpcr.repeats")}
+                  >
+                    <span class="mynx-truncate">{mixedReplicateLabel}</span>
+                  </span>
+                </div>
+              {/if}
               <label class="flex min-w-0 flex-col gap-1">
                 <span class="text-callout font-medium">{t("qpcr.referenceGene")}</span>
                 <select
@@ -1415,6 +1575,12 @@
                 />
               </label>
             </div>
+
+            {#if qpcr.repeatMode === "mixed" && mixedReplicateSummary}
+              <p class="text-footnote text-text-secondary">
+                {t("qpcr.mixedDetectedSummary", { summary: mixedReplicateSummary })}
+              </p>
+            {/if}
 
             <div class="flex items-center gap-2">
               <span class="text-callout font-medium">{t("qpcr.chartColor")}</span>
@@ -1593,8 +1759,87 @@
             {/if}
           </div>
           <div class="flex flex-col gap-3 p-3">
+            <div class="flex min-w-0 flex-col gap-2 border-b border-border pb-3">
+              <div class="flex flex-wrap items-center gap-2">
+                <button type="button" class="mynx-btn" disabled={plotRunning} onclick={() => void pickPlotFile()}>
+                  <IconFileSpreadsheet size={16} aria-hidden="true" />{t("qpcr.studioChoose")}
+                </button>
+                <button type="button" class="mynx-btn" disabled={templateBusy} onclick={() => void savePlotTemplate()}>
+                  <IconDownload size={16} aria-hidden="true" />{t("qpcr.studioTemplate")}
+                </button>
+                <button type="button" class="mynx-btn" aria-expanded={plotTemplatePreviewOpen}
+                  aria-controls={plotTemplatePreviewOpen ? "qpcr-plot-template-preview" : undefined}
+                  onclick={() => (plotTemplatePreviewOpen = !plotTemplatePreviewOpen)}>
+                  <IconTable size={16} aria-hidden="true" />{t("qpcr.studioPreviewTemplate")}
+                </button>
+              </div>
+              {#if plotTemplatePreviewOpen}
+                <section id="qpcr-plot-template-preview" class="flex min-w-0 flex-col gap-2 rounded-md border border-border bg-surface-2 p-3"
+                  aria-label={t("qpcr.studioTemplatePreviewAria")}>
+                  <div>
+                    <h3 class="text-callout font-semibold">{t("qpcr.studioTemplatePreviewTitle")}</h3>
+                    <p class="mt-1 text-footnote text-text-secondary">{t("qpcr.studioTemplatePreviewHint")}</p>
+                  </div>
+                  <div class="max-w-full overflow-x-auto rounded-md border border-border">
+                    <table class="min-w-max text-footnote">
+                      <thead class="bg-surface-3">
+                        <tr>{#each plotTemplatePreviewRows[0] ?? [] as header, i (`${header}-${i}`)}
+                          <th scope="col" class="border-b border-r border-border px-2 py-1.5 text-left font-semibold">{header}</th>
+                        {/each}</tr>
+                      </thead>
+                      <tbody>
+                        {#each plotTemplatePreviewRows.slice(1) as row, rowIndex (`template-row-${rowIndex}`)}
+                          <tr>{#each row as cell, cellIndex (`${rowIndex}-${cellIndex}`)}
+                            <td class="border-b border-r border-border px-2 py-1.5">{cell ?? ""}</td>
+                          {/each}</tr>
+                        {/each}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+              {/if}
+              <div class="flex min-w-0 flex-wrap items-center gap-2 text-footnote text-text-secondary" aria-live="polite">
+                {#if plotData.loading || plotData.calculationLoading}
+                  <span>{t("qpcr.previewLoading")}</span>
+                {:else if plotSource}
+                  <span class="mynx-truncate min-w-0 font-medium" title={plotSource.path}>
+                    {plotSource.kind === "calculation" ? t("qpcr.studioCurrent") : fileLabelOf(plotSource.path)}
+                  </span>
+                  <span>{t("qpcr.studioGeneCount", { count: plotGenes.length })}</span>
+                {:else}
+                  <span>{t("qpcr.studioDrop")}</span>
+                {/if}
+              </div>
+              {#if plotData.calculation && plotData.alternate}
+                <label class="flex min-w-0 flex-col gap-1 text-callout">
+                  {t("qpcr.studioSource")}
+                  <select class="mynx-input" bind:value={plotData.active} disabled={plotRunning || plotData.loading}>
+                    <option value="calculation">{t("qpcr.studioCurrent")}</option>
+                    <option value="alternate">{fileLabelOf(plotData.alternate.path)}</option>
+                  </select>
+                </label>
+              {/if}
+              {#if plotSource?.kind === "file" && plotSource.data.sheets.length > 1}
+                <label class="flex min-w-0 flex-col gap-1 text-callout">
+                  {t("qpcr.plotSheet")}
+                  <select class="mynx-input" value={plotSource.data.sheet} disabled={plotRunning || plotData.loading}
+                    onchange={(event) => { if (plotSource) void importPlotFile(plotSource.path, event.currentTarget.value); }}>
+                    {#each plotSource.data.sheets as sheet (sheet)}<option value={sheet}>{sheet}</option>{/each}
+                  </select>
+                </label>
+              {/if}
+              {#if plotGenes.length && qpcr.plotKind === "bar"}
+                <label class="flex min-w-0 flex-col gap-1 text-callout">
+                  {t("qpcr.plotGene")}
+                  <select class="mynx-input" value={previewGene} onchange={(event) => (selectedPlotGene = event.currentTarget.value)}>
+                    {#each plotGenes as gene (gene)}<option value={gene}>{gene}</option>{/each}
+                  </select>
+                </label>
+              {/if}
+              {#if plotData.error}<p class="text-callout text-danger" role="alert">{plotData.error}</p>{/if}
+            </div>
             <!-- plot type tabs -->
-            <div class="grid grid-cols-2 gap-2" role="radiogroup" aria-label={t("qpcr.plotTitle")}>
+            <div class="grid grid-cols-2 gap-2" role="group" aria-label={t("qpcr.plotTitle")}>
               {#each PLOT_KINDS as kind (kind)}
                 <button
                   type="button"
@@ -1616,410 +1861,63 @@
               {/each}
             </div>
 
-            <!-- common -->
-            <fieldset class="flex flex-col gap-3 rounded-md border border-border p-3">
-              <legend class="px-1 text-callout font-medium">{t("qpcr.commonSection")}</legend>
-              <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
-                <label class="flex min-w-0 flex-col gap-1">
-                  <span class="text-callout font-medium">{t("qpcr.plotSheet")}</span>
-                  <select
-                    class="mynx-input"
-                    bind:value={qpcr.plotSheetName}
-                    onchange={() => ensurePlotSheet()}
-                    disabled={!hasFile || qpcr.sheetNames.length === 0}
-                    aria-label={t("qpcr.plotSheet")}
-                  >
-                    {#each qpcr.sheetNames as name (name)}
-                      <option value={name}>{name}</option>
-                    {/each}
-                  </select>
-                </label>
-                <label class="flex min-w-0 flex-col gap-1">
-                  <span class="text-callout font-medium">{t("qpcr.outputPrefix")}</span>
-                  <input
-                    type="text"
-                    class="mynx-input"
-                    value={plotDraft.outputPrefix}
-                    oninput={(event) => updatePlotDraft({ outputPrefix: event.currentTarget.value })}
-                    aria-label={t("qpcr.outputPrefix")}
-                  />
-                </label>
-                <label class="flex min-w-0 flex-col gap-1">
-                  <span class="text-callout font-medium">{t("qpcr.plotFormat")}</span>
-                  <select
-                    class="mynx-input"
-                    bind:value={() => plotDraft.format, (v) => updatePlotDraft({ format: v })}
-                    aria-label={t("qpcr.plotFormat")}
-                  >
-                    {#each FORMATS as format (format)}
-                      <option value={format}>{format}</option>
-                    {/each}
-                  </select>
-                </label>
-                <label class="flex min-w-0 flex-col gap-1">
-                  <span class="text-callout font-medium">DPI</span>
-                  <select
-                    class="mynx-input"
-                    value={String(plotDraft.dpi)}
-                    onchange={(event) => updatePlotDraft({ dpi: num(event.currentTarget.value, plotDraft.dpi) })}
-                    aria-label="DPI"
-                  >
-                    {#each DPIS as dpi (dpi)}
-                      <option value={String(dpi)}>{dpi}</option>
-                    {/each}
-                  </select>
-                </label>
-                <label class="flex min-w-0 flex-col gap-1">
-                  <span class="text-callout font-medium">{t("qpcr.plotWidth")}</span>
-                  <input
-                    type="number"
-                    class="mynx-input"
-                    min="2"
-                    max="12"
-                    step="0.5"
-                    value={plotDraft.width}
-                    oninput={(event) =>
-                      updatePlotDraft({ width: num(event.currentTarget.value, plotDraft.width) })}
-                    aria-label={t("qpcr.plotWidth")}
-                  />
-                </label>
-                <label class="flex min-w-0 flex-col gap-1">
-                  <span class="text-callout font-medium">{t("qpcr.plotHeight")}</span>
-                  <input
-                    type="number"
-                    class="mynx-input"
-                    min="2"
-                    max="12"
-                    step="0.5"
-                    value={plotDraft.height}
-                    oninput={(event) =>
-                      updatePlotDraft({ height: num(event.currentTarget.value, plotDraft.height) })}
-                    aria-label={t("qpcr.plotHeight")}
-                  />
-                </label>
-                {#if qpcr.plotKind === "bar"}
-                  <label class="flex min-w-0 flex-col gap-1">
-                    <span class="text-callout font-medium">{t("qpcr.plotGene")}</span>
-                    <select
-                      class="mynx-input"
-                      bind:value={() => plotDraft.gene, (v) => updatePlotDraft({ gene: v })}
-                      aria-label={t("qpcr.plotGene")}
-                    >
-                      <option value="ALL">{t("qpcr.geneAll")}</option>
-                      {#each plotGenes as gene (gene)}
-                        <option value={gene}>{gene}</option>
-                      {/each}
-                    </select>
-                  </label>
-                {/if}
-                <div class="flex flex-col justify-center gap-2">
-                  <div class="flex items-center justify-between gap-2">
-                    <span class="mynx-truncate text-callout">{t("qpcr.installMissing")}</span>
-                    {@render toggleSwitch(
-                      qpcr.installMissing,
-                      (next) => (qpcr.installMissing = next),
-                      t("qpcr.installMissing"),
-                    )}
-                  </div>
-                  {#if qpcr.plotKind === "bar"}
-                    <div class="flex items-center justify-between gap-2">
-                      <span class="mynx-truncate text-callout">{t("qpcr.batchMode")}</span>
-                      {@render toggleSwitch(
-                        plotDraft.batchMode,
-                        (next) => updatePlotDraft({ batchMode: next }),
-                        t("qpcr.batchMode"),
-                      )}
-                    </div>
-                  {/if}
-                </div>
-              </div>
-              <div class="flex items-center gap-2">
-                <button type="button" class="mynx-btn shrink-0" onclick={() => void chooseOutputDir()}>
-                  <IconFolderOpen size={14} stroke={1.75} aria-hidden="true" />
-                  {qpcr.plotOutputDir ? t("qpcr.changeOutputDir") : t("qpcr.chooseOutputDir")}
-                </button>
-                <span
-                  class="mynx-truncate flex-1 text-footnote text-text-secondary"
-                  title={qpcr.plotOutputDir}
-                >
-                  {qpcr.plotOutputDir || t("qpcr.noOutputDir")}
-                </span>
-              </div>
-            </fieldset>
+            {#if plotPreviewConfig}
+              <PlotLivePreview config={plotPreviewConfig} blocked={plotRunning || plotData.loading} bind:busy={previewBusy} />
+            {/if}
 
             {#if qpcr.plotKind === "bar"}
-              <!-- bar params -->
-              <fieldset class="flex flex-col gap-3 rounded-md border border-border p-3">
-                <legend class="px-1 text-callout font-medium">{t("qpcr.barSection")}</legend>
-                <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
-                  <label class="flex min-w-0 flex-col gap-1">
-                    <span class="text-callout font-medium">{t("qpcr.barFill")}</span>
-                    <input
-                      type="color"
-                      class="mynx-input h-[30px] p-0.5"
-                      value={plotDraft.barFill}
-                      oninput={(event) => updatePlotDraft({ barFill: event.currentTarget.value })}
-                      aria-label={t("qpcr.barFill")}
-                    />
-                  </label>
-                  <label class="flex min-w-0 flex-col gap-1">
-                    <span class="text-callout font-medium">{t("qpcr.errorColor")}</span>
-                    <input
-                      type="color"
-                      class="mynx-input h-[30px] p-0.5"
-                      value={plotDraft.errorColor}
-                      oninput={(event) => updatePlotDraft({ errorColor: event.currentTarget.value })}
-                      aria-label={t("qpcr.errorColor")}
-                    />
-                  </label>
-                  <label class="flex min-w-0 flex-col gap-1">
-                    <span class="text-callout font-medium">{t("qpcr.barBorder")}</span>
-                    <input
-                      type="color"
-                      class="mynx-input h-[30px] p-0.5"
-                      value={plotDraft.barBorder}
-                      oninput={(event) => updatePlotDraft({ barBorder: event.currentTarget.value })}
-                      aria-label={t("qpcr.barBorder")}
-                    />
-                  </label>
-                  <label class="flex min-w-0 flex-col gap-1">
-                    <span class="text-callout font-medium">{t("qpcr.barBorderWidth")}</span>
-                    <input
-                      type="number"
-                      class="mynx-input"
-                      min="0"
-                      max="3"
-                      step="0.1"
-                      value={plotDraft.barBorderWidth}
-                      oninput={(event) =>
-                        updatePlotDraft({
-                          barBorderWidth: num(event.currentTarget.value, plotDraft.barBorderWidth),
-                        })}
-                      aria-label={t("qpcr.barBorderWidth")}
-                    />
-                  </label>
-                  <label class="flex min-w-0 flex-col gap-1">
-                    <span class="text-callout font-medium">{t("qpcr.barWidth")}</span>
-                    <input
-                      type="number"
-                      class="mynx-input"
-                      min="0"
-                      max="1"
-                      step="0.05"
-                      value={plotDraft.barWidth}
-                      oninput={(event) =>
-                        updatePlotDraft({ barWidth: num(event.currentTarget.value, plotDraft.barWidth) })}
-                      aria-label={t("qpcr.barWidth")}
-                    />
-                  </label>
-                  <label class="flex min-w-0 flex-col gap-1">
-                    <span class="text-callout font-medium">{t("qpcr.errorWidth")}</span>
-                    <input
-                      type="number"
-                      class="mynx-input"
-                      min="0.1"
-                      max="3"
-                      step="0.1"
-                      value={plotDraft.errorWidth}
-                      oninput={(event) =>
-                        updatePlotDraft({
-                          errorWidth: num(event.currentTarget.value, plotDraft.errorWidth),
-                        })}
-                      aria-label={t("qpcr.errorWidth")}
-                    />
-                  </label>
-                  <label class="flex min-w-0 flex-col gap-1">
-                    <span class="text-callout font-medium">{t("qpcr.errorCap")}</span>
-                    <input
-                      type="number"
-                      class="mynx-input"
-                      min="0"
-                      max="0.5"
-                      step="0.05"
-                      value={plotDraft.errorCap}
-                      oninput={(event) =>
-                        updatePlotDraft({ errorCap: num(event.currentTarget.value, plotDraft.errorCap) })}
-                      aria-label={t("qpcr.errorCap")}
-                    />
-                  </label>
-                  <label class="flex min-w-0 flex-col gap-1">
-                    <span class="text-callout font-medium">{t("qpcr.xAngle")}</span>
-                    <select
-                      class="mynx-input"
-                      value={String(plotDraft.xAngle)}
-                      onchange={(event) =>
-                        updatePlotDraft({ xAngle: num(event.currentTarget.value, plotDraft.xAngle) })}
-                      aria-label={t("qpcr.xAngle")}
-                    >
-                      {#each BAR_ANGLES as angle (angle)}
-                        <option value={String(angle)}>{angle}</option>
-                      {/each}
-                    </select>
-                  </label>
-                  <label class="flex min-w-0 flex-col gap-1">
-                    <span class="text-callout font-medium">{t("qpcr.xLabel")}</span>
-                    <input
-                      type="text"
-                      class="mynx-input"
-                      value={plotDraft.xLabel}
-                      oninput={(event) => updatePlotDraft({ xLabel: event.currentTarget.value })}
-                      aria-label={t("qpcr.xLabel")}
-                    />
-                  </label>
-                  <label class="flex min-w-0 flex-col gap-1">
-                    <span class="text-callout font-medium">{t("qpcr.yLabel")}</span>
-                    <input
-                      type="text"
-                      class="mynx-input"
-                      value={plotDraft.yLabel}
-                      oninput={(event) => updatePlotDraft({ yLabel: event.currentTarget.value })}
-                      aria-label={t("qpcr.yLabel")}
-                    />
-                  </label>
-                  <div class="flex flex-col justify-center gap-2">
-                    <div class="flex items-center justify-between gap-2">
-                      <span class="mynx-truncate text-callout">{t("qpcr.showRawPoints")}</span>
-                      {@render toggleSwitch(
-                        plotDraft.showRawPoints,
-                        (next) => updatePlotDraft({ showRawPoints: next }),
-                        t("qpcr.showRawPoints"),
-                      )}
-                    </div>
-                    <div class="flex items-center justify-between gap-2">
-                      <span class="mynx-truncate text-callout">{t("qpcr.showXTick")}</span>
-                      {@render toggleSwitch(
-                        plotDraft.showXTick,
-                        (next) => updatePlotDraft({ showXTick: next }),
-                        t("qpcr.showXTick"),
-                      )}
-                    </div>
-                  </div>
-                  <div class="flex flex-col justify-center gap-2">
-                    <div class="flex items-center justify-between gap-2">
-                      <span class="mynx-truncate text-callout">{t("qpcr.scientificNotation")}</span>
-                      {@render toggleSwitch(
-                        plotDraft.scientificNotation,
-                        (next) => updatePlotDraft({ scientificNotation: next }),
-                        t("qpcr.scientificNotation"),
-                      )}
-                    </div>
-                    <div class="flex items-center justify-between gap-2">
-                      <span class="mynx-truncate text-callout">{t("qpcr.autoSize")}</span>
-                      {@render toggleSwitch(
-                        plotDraft.autoSize,
-                        (next) => updatePlotDraft({ autoSize: next }),
-                        t("qpcr.autoSize"),
-                      )}
-                    </div>
-                  </div>
-                </div>
-              </fieldset>
+              <PlotBarSettings gene={previewGene} source={plotSource} />
+            {/if}
 
-              <!-- stats -->
-              <fieldset class="flex flex-col gap-3 rounded-md border border-border p-3">
-                <legend class="px-1 text-callout font-medium">{t("qpcr.statsSection")}</legend>
-                <div class="flex flex-wrap gap-x-4 gap-y-2">
-                  <div class="flex min-w-[150px] flex-1 items-center justify-between gap-2">
-                    <span class="mynx-truncate text-callout">{t("qpcr.enableStats")}</span>
-                    {@render toggleSwitch(
-                      plotDraft.enableStats,
-                      (next) => updatePlotDraft({ enableStats: next }),
-                      t("qpcr.enableStats"),
-                    )}
-                  </div>
-                  <div class="flex min-w-[150px] flex-1 items-center justify-between gap-2">
-                    <span class="mynx-truncate text-callout">{t("qpcr.showStats")}</span>
-                    {@render toggleSwitch(
-                      plotDraft.showStats,
-                      (next) => updatePlotDraft({ showStats: next }),
-                      t("qpcr.showStats"),
-                    )}
-                  </div>
-                  <div class="flex min-w-[150px] flex-1 items-center justify-between gap-2">
-                    <span class="mynx-truncate text-callout">{t("qpcr.showNs")}</span>
-                    {@render toggleSwitch(
-                      plotDraft.showNs,
-                      (next) => updatePlotDraft({ showNs: next }),
-                      t("qpcr.showNs"),
-                    )}
-                  </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" class="mynx-btn" disabled={plotRunning} onclick={() => void chooseOutputDir()}>
+                <IconFolderOpen size={15} aria-hidden="true" />
+                {qpcr.plotOutputDir ? t("qpcr.changeOutputDir") : t("qpcr.chooseOutputDir")}
+              </button>
+              <span class="mynx-truncate min-w-0 flex-1 text-footnote text-text-secondary" title={qpcr.plotOutputDir}>
+                {qpcr.plotOutputDir || t("qpcr.noOutputDir")}
+              </span>
+            </div>
+            <div class="flex flex-wrap items-center gap-3">
+              <div class="flex items-center gap-2 text-callout">
+                {@render toggleSwitch(qpcr.installMissing, (next) => (qpcr.installMissing = next), t("qpcr.installMissing"))}
+                {t("qpcr.installMissing")}
+              </div>
+              {#if qpcr.plotKind === "bar" && hasFile && (!plotSource || plotSource.kind === "calculation")}
+                <div class="flex items-center gap-2 text-callout">
+                  {@render toggleSwitch(plotDraft.batchMode, (next) => updatePlotDraft({ batchMode: next }), t("qpcr.batchMode"))}
+                  {t("qpcr.batchMode")}
                 </div>
-                <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
-                  <label class="flex min-w-0 flex-col gap-1">
-                    <span class="text-callout font-medium">{t("qpcr.sigMode")}</span>
-                    <select
-                      class="mynx-input"
-                      bind:value={() => plotDraft.sigMode, (v) => updatePlotDraft({ sigMode: v })}
-                      aria-label={t("qpcr.sigMode")}
-                    >
-                      {#each SIG_MODES as mode (mode)}
-                        <option value={mode}>{mode}</option>
-                      {/each}
-                    </select>
-                  </label>
-                  <label class="flex min-w-0 flex-col gap-1">
-                    <span class="text-callout font-medium">{t("qpcr.controlGroup")}</span>
-                    <select
-                      class="mynx-input"
-                      bind:value={() => plotDraft.controlGroup, (v) => updatePlotDraft({ controlGroup: v })}
-                      aria-label={t("qpcr.controlGroup")}
-                    >
-                      <option value="">{t("qpcr.default")}</option>
-                      {#each plotGroups as group (group)}
-                        <option value={group}>{group}</option>
-                      {/each}
-                    </select>
-                  </label>
-                  <label class="flex min-w-0 flex-col gap-1">
-                    <span class="text-callout font-medium">{t("qpcr.statTest")}</span>
-                    <select
-                      class="mynx-input"
-                      bind:value={() => plotDraft.statTest, (v) => updatePlotDraft({ statTest: v })}
-                      aria-label={t("qpcr.statTest")}
-                    >
-                      {#each STAT_TESTS as test (test)}
-                        <option value={test}>{test}</option>
-                      {/each}
-                    </select>
-                  </label>
-                  <label class="flex min-w-0 flex-col gap-1">
-                    <span class="text-callout font-medium">{t("qpcr.pAdjustMethod")}</span>
-                    <select
-                      class="mynx-input"
-                      bind:value={() => plotDraft.pAdjustMethod, (v) => updatePlotDraft({ pAdjustMethod: v })}
-                      aria-label={t("qpcr.pAdjustMethod")}
-                    >
-                      {#each P_ADJUST as method (method)}
-                        <option value={method}>{method}</option>
-                      {/each}
-                    </select>
-                  </label>
-                  <label class="flex min-w-0 flex-col gap-1">
-                    <span class="text-callout font-medium">{t("qpcr.labelStyle")}</span>
-                    <select
-                      class="mynx-input"
-                      bind:value={() => plotDraft.labelStyle, (v) => updatePlotDraft({ labelStyle: v })}
-                      aria-label={t("qpcr.labelStyle")}
-                    >
-                      {#each LABEL_STYLES as style (style.value)}
-                        <option value={style.value}>{t(style.key)}</option>
-                      {/each}
-                    </select>
-                  </label>
-                  <label class="flex min-w-0 flex-col gap-1">
-                    <span class="text-callout font-medium">{t("qpcr.sigFile")}</span>
-                    <input
-                      type="text"
-                      class="mynx-input"
-                      value={plotDraft.sigFile}
-                      oninput={(event) => updatePlotDraft({ sigFile: event.currentTarget.value })}
-                      aria-label={t("qpcr.sigFile")}
-                    />
-                  </label>
-                </div>
-              </fieldset>
-            {:else}
+              {/if}
+            </div>
+            {#if !plotSource && hasFile}
+              <label class="flex min-w-0 flex-col gap-1 text-callout">
+                {t("qpcr.plotSheet")}
+                <select class="mynx-input" bind:value={qpcr.plotSheetName} disabled={plotRunning || plotData.loading}
+                  onchange={() => void importPlotFile(qpcr.filePath, qpcr.plotSheetName)}>
+                  {#each qpcr.sheetNames as name (name)}<option value={name}>{name}</option>{/each}
+                </select>
+              </label>
+            {/if}
+
+            {#if qpcr.plotKind === "heatmap"}
               <!-- heatmap params -->
+              <div class="grid grid-cols-2 gap-3">
+                <label class="flex min-w-0 flex-col gap-1 text-callout">
+                  {t("qpcr.outputPrefix")}
+                  <input class="mynx-input" value={plotDraft.outputPrefix} oninput={(event) => updatePlotDraft({ outputPrefix: event.currentTarget.value })} />
+                </label>
+                <label class="flex min-w-0 flex-col gap-1 text-callout">
+                  {t("qpcr.plotFormat")}
+                  <select class="mynx-input" value={plotDraft.format}
+                    onchange={(event) => {
+                      const format = event.currentTarget.value;
+                      updatePlotDraft({ format, exportPng: format === "png", exportPdf: format === "pdf" });
+                    }}>
+                    {#each FORMATS as format (format)}<option value={format}>{format.toUpperCase()}</option>{/each}
+                  </select>
+                </label>
+              </div>
               <fieldset class="flex flex-col gap-3 rounded-md border border-border p-3">
                 <legend class="px-1 text-callout font-medium">{t("qpcr.heatSection")}</legend>
                 <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -2290,12 +2188,17 @@
               <button
                 type="button"
                 class="mynx-btn mynx-btn-primary min-w-[120px]"
-                onclick={() => void runPlot()}
+                onclick={() => void exportPlot(plotSource && qpcr.plotKind === "bar" && !plotDraft.batchMode ? previewGene : undefined)}
                 disabled={!canPlot}
               >
                 <IconPlayerPlay size={13} stroke={1.75} aria-hidden="true" />
-                {plotRunning ? t("qpcr.plotRunning") : t("qpcr.plotRun")}
+                {plotRunning ? t("qpcr.plotRunning") : plotSource && qpcr.plotKind === "bar" && !plotDraft.batchMode ? t("qpcr.studioExportGene") : t("qpcr.plotRun")}
               </button>
+              {#if plotSource && qpcr.plotKind === "bar" && plotGenes.length > 1 && !plotDraft.batchMode}
+                <button type="button" class="mynx-btn" disabled={!canPlot} onclick={() => void exportPlot()}>
+                  <IconDownload size={15} aria-hidden="true" />{t("qpcr.studioExportAll")}
+                </button>
+              {/if}
               {#if plotRunning}
                 <button
                   type="button"

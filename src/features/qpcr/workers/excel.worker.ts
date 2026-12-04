@@ -259,6 +259,29 @@ async function handle(request: WorkerRequest): Promise<WorkerResult> {
     sheet.columns = [{ width: 24 }, { width: 20 }, { width: 14 }];
     sheet.getRow(1).font = { bold: true };
     sheet.autoFilter = { from: "A1", to: "C9" };
+
+    const instructions = workbook.addWorksheet("Instructions", {
+      views: [{ state: "frozen", ySplit: 1 }],
+    });
+    instructions.addRows([
+      ["字段 / Field", "填写说明 / Guidance"],
+      ["Target", "填写基因或靶标名，同一靶标使用一致名称。 / Enter a gene or target name and use it consistently."],
+      ["Sample", "填写实验组名（如 Control、Treatment），不是单个生物学样本编号。 / Enter the group name (for example, Control or Treatment), not an individual biological sample ID."],
+      ["Cq", "填写数值型 Cq/Ct；未检出可留空，但转换会按现有规则填补并标黄。 / Enter numeric Cq/Ct values. Undetermined values may be blank; the current transform imputes and marks them yellow."],
+      ["每行 / Each row", "每行代表一个靶标的一次测量；重复测量使用多行。 / One target measurement per row; use additional rows for replicates."],
+      ["重复配对 / Pairing", "同组内各靶标按出现顺序配对；请让参考基因和目标基因的重复顺序一致。 / Targets are paired by row order within each group; keep reference and target replicate order aligned."],
+      ["表头 / Headers", "推荐第一行使用 Target、Sample、Cq；也识别 Gene/基因、Group/样本/分组、Ct。 / Use Target, Sample, Cq in row 1; Gene/基因, Group/样本/分组, and Ct are also recognized."],
+      ["导入范围 / Scope", "此工作簿流程不会按 Well、Channel 或生物学样本编号配对。不同厂商列名请先映射或整理成上述格式。 / This workbook flow does not pair by Well, Channel, or biological sample ID. Map or normalize vendor-specific columns to the fields above first."],
+      ["示例数据 / Example data", "Raw Data 页中的数值仅供演示，导入前请替换。 / Values on the Raw Data sheet are examples; replace them before importing."],
+    ]);
+    instructions.columns = [{ width: 28 }, { width: 100 }];
+    instructions.getRow(1).font = { bold: true };
+    instructions.getColumn(2).alignment = { vertical: "top", wrapText: true };
+    for (let row = 2; row <= instructions.rowCount; row += 1) {
+      instructions.getRow(row).height = 54;
+      instructions.getCell(row, 2).alignment = { vertical: "top", wrapText: true };
+    }
+
     const written = await workbook.xlsx.writeBuffer();
     return { bytes: toArrayBuffer(written) };
   }

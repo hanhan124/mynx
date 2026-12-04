@@ -4,8 +4,10 @@ import type { CalcResult } from "../../lib/contracts/generated/qpcr/CalcResult.j
 import type { QpcrChartSeries } from "../../lib/contracts/generated/qpcr/QpcrChartSeries.js";
 import type { QpcrPlotRunConfig } from "../../lib/contracts/generated/qpcr/QpcrPlotRunConfig.js";
 import type { QpcrPlotRunResult } from "../../lib/contracts/generated/qpcr/QpcrPlotRunResult.js";
+import type { RepeatMode } from "../../lib/contracts/generated/qpcr/RepeatMode.js";
 import type { LogLine } from "../../lib/contracts/generated/task/LogLine.js";
 import type { TaskRecord } from "../../lib/contracts/generated/task/TaskRecord.js";
+import { activePlotSource, resetCalculatedPlot, setCalculatedPlot } from "./plot-data.svelte.js";
 import { SvelteSet } from "svelte/reactivity";
 import { app, pushToast } from "../../app/state.svelte";
 import { localizeErrorMessage, t } from "../../app/i18n.svelte";
@@ -33,9 +35,14 @@ import {
 } from "./plot-config.js";
 import {
   TRANSFORMED_SHEET,
+  detectPatchReplicates,
   detectTransformedGenes,
   detectTransformedGroups,
+  detectTransformedReplicates,
   renamedGroupNames,
+  replicateBounds,
+  summaryRepeatCount,
+  type GroupReplicateSummary,
 } from "./snapshot.js";
 
 /**
@@ -79,7 +86,9 @@ function localizedError(err: unknown): string {
  * ------------------------------------------------------------------------- */
 
 export interface CalcFormInput {
+  repeatMode?: RepeatMode;
   repeatCount: number;
+  maxRepeatCount?: number;
   refGene: string;
   method: CalcMethod;
   controlGroup: string;
@@ -96,7 +105,8 @@ export interface ValidationFailure {
 
 /** First validation failure, or null when the form is runnable. */
 export function validateCalcForm(form: CalcFormInput): ValidationFailure | null {
-  if (!Number.isInteger(form.repeatCount) || form.repeatCount < 1) {
+  const repeatMode = form.repeatMode ?? "fixed";
+  if (repeatMode === "fixed" && (!Number.isInteger(form.repeatCount) || form.repeatCount < 1)) {
     return { key: "qpcr.errRepeatCount" };
   }
   if (!form.refGene.trim()) return { key: "qpcr.errRefGene" };
@@ -109,10 +119,16 @@ export function validateCalcForm(form: CalcFormInput): ValidationFailure | null 
   ) {
     return { key: "qpcr.errSelectNumRange" };
   }
-  if (form.selectNum >= 2 && form.selectNum > form.repeatCount) {
+  const maxRepeats = repeatMode === "mixed" ? form.maxRepeatCount : form.repeatCount;
+  if (
+    form.selectNum >= 2 &&
+    maxRepeats !== undefined &&
+    maxRepeats > 0 &&
+    form.selectNum > maxRepeats
+  ) {
     return {
       key: "qpcr.errSelectNumTooLarge",
-      values: { selectNum: form.selectNum, repeatCount: form.repeatCount },
+      values: { selectNum: form.selectNum, repeatCount: maxRepeats },
     };
   }
   if (form.outlierSd !== 0 && (!Number.isFinite(form.outlierSd) || form.outlierSd <= 0)) {
@@ -145,10 +161,12 @@ export interface QpcrState {
   transformMessage: string;
   geneNames: string[];
   groups: string[];
+  groupReplicates: GroupReplicateSummary[];
   groupRenames: Record<string, string>;
   groupRenamePhase: PhaseState;
   groupRenameMessage: string;
   // Step 3: calculate
+  repeatMode: RepeatMode;
   repeatCount: number;
   refGene: string;
   calcMethod: CalcMethod;
@@ -189,9 +207,11 @@ export const qpcr = $state<QpcrState>({
   transformMessage: "",
   geneNames: [],
   groups: [],
+  groupReplicates: [],
   groupRenames: {},
   groupRenamePhase: "idle",
   groupRenameMessage: "",
+  repeatMode: "fixed",
   repeatCount: 2,
   refGene: "",
   calcMethod: "ref-normalized",
@@ -225,6 +245,10 @@ export const qpcr = $state<QpcrState>({
 /** True when the loaded workbook already contains a Transformed Data sheet. */
 export function hasTransformedData(): boolean {
   return qpcr.sheetNames.includes(TRANSFORMED_SHEET_NAME);
+}
+
+export function detectedReplicateBounds(): { min: number; max: number; uniform: boolean } {
+  return replicateBounds(qpcr.groupReplicates);
 }
 
 /** Reference gene as used by the run (falls back to the first gene). */
@@ -375,6 +399,7 @@ function resetPipelineResults(): void {
   qpcr.calcMessage = "";
   qpcr.geneSheetNames = [];
   qpcr.chartSeries = [];
+  resetCalculatedPlot();
   qpcr.chartInjectPhase = "idle";
   qpcr.chartInjectMessage = "";
   qpcr.plotPhase = "idle";
@@ -425,9 +450,11 @@ export async function loadWorkbook(path: string): Promise<void> {
     if (snapshot) {
       qpcr.geneNames = detectTransformedGenes(snapshot);
       qpcr.groups = detectTransformedGroups(snapshot);
+      qpcr.groupReplicates = detectTransformedReplicates(snapshot);
     } else {
       qpcr.geneNames = [];
       qpcr.groups = [];
+      qpcr.groupReplicates = [];
     }
     qpcr.groupRenames = {};
     qpcr.plotOutputDir = parentFolder(path);
@@ -457,6 +484,7 @@ export function clearWorkbook(): void {
   qpcr.selectedSheet = "";
   qpcr.geneNames = [];
   qpcr.groups = [];
+  qpcr.groupReplicates = [];
   qpcr.groupRenames = {};
   qpcr.groupRenamePhase = "idle";
   qpcr.groupRenameMessage = "";
@@ -508,6 +536,7 @@ export async function runTransform(): Promise<void> {
     qpcr.sheetNames = applied.sheetNames;
     qpcr.geneNames = result.geneNames;
     qpcr.groups = result.groups;
+    qpcr.groupReplicates = detectPatchReplicates(result.patch);
     qpcr.groupRenames = {};
     qpcr.groupRenamePhase = "idle";
     qpcr.groupRenameMessage = "";
@@ -542,6 +571,14 @@ export async function applyGroupRenamesToWorkbook(): Promise<void> {
     await saveWorkbookToSource(handle, updated.bytes);
     qpcr.sheetNames = sheetNames;
     qpcr.groups = renamedGroupNames(qpcr.groups, renames);
+    const nextReps: GroupReplicateSummary[] = [];
+    for (const item of qpcr.groupReplicates) {
+      const group = renames[item.group]?.trim() || item.group;
+      const prev = nextReps[nextReps.length - 1];
+      if (prev && prev.group === group) prev.count += item.count;
+      else nextReps.push({ group, count: item.count });
+    }
+    qpcr.groupReplicates = nextReps;
     qpcr.groupRenames = {};
     qpcr.controlGroup = renames[previousControlGroup] ?? previousControlGroup;
     if (!qpcr.groups.includes(qpcr.controlGroup)) qpcr.controlGroup = qpcr.groups[0] ?? "";
@@ -564,8 +601,11 @@ export async function applyGroupRenamesToWorkbook(): Promise<void> {
  * ------------------------------------------------------------------------- */
 
 export function calcValidationFailure(): ValidationFailure | null {
+  const bounds = detectedReplicateBounds();
   return validateCalcForm({
+    repeatMode: qpcr.repeatMode,
     repeatCount: qpcr.repeatCount,
+    maxRepeatCount: bounds.max > 0 ? bounds.max : undefined,
     refGene: selectedRefGene(),
     method: qpcr.calcMethod,
     controlGroup: qpcr.calcMethod === "control-relative" ? selectedControlGroup() : "",
@@ -574,7 +614,7 @@ export function calcValidationFailure(): ValidationFailure | null {
   });
 }
 
-async function injectNativeCharts(result: CalcResult): Promise<void> {
+async function injectNativeCharts(result: CalcResult, repeatCount: number): Promise<void> {
   if (result.chartSeries.length === 0) {
     qpcr.chartInjectPhase = "idle";
     return;
@@ -585,7 +625,8 @@ async function injectNativeCharts(result: CalcResult): Promise<void> {
       v: 1,
       filePath: qpcr.filePath,
       series: result.chartSeries,
-      repeatCount: qpcr.repeatCount,
+      ...(result.summaryChartSeries ? { summarySeries: result.summaryChartSeries } : {}),
+      repeatCount,
       colorHex: qpcr.chartColor,
       method: qpcr.calcMethod,
       controlGroup:
@@ -636,10 +677,13 @@ export async function runCalculate(): Promise<void> {
   qpcr.calcMessage = t("qpcr.calculating");
   try {
     const { snapshot } = await workerExtractSheet(handle, TRANSFORMED_SHEET_NAME);
+    const snapshotReps = detectTransformedReplicates(snapshot);
+    if (snapshotReps.length > 0) qpcr.groupReplicates = snapshotReps;
+    const snapshotMaxReps = replicateBounds(snapshotReps).max;
     const request: CalcRequest = {
       v: 1,
       source: snapshot,
-      repeatCount: qpcr.repeatCount,
+      repeatCount: qpcr.repeatMode === "mixed" ? snapshotMaxReps : qpcr.repeatCount,
       refGene: selectedRefGene(),
       options: {
         method: qpcr.calcMethod,
@@ -647,6 +691,7 @@ export async function runCalculate(): Promise<void> {
           qpcr.calcMethod === "control-relative" ? selectedControlGroup() : "",
         selectNum: qpcr.selectNum,
         outlierSd: qpcr.outlierSd,
+        repeatMode: qpcr.repeatMode,
       },
       withChartsSheet: true,
     };
@@ -657,10 +702,14 @@ export async function runCalculate(): Promise<void> {
     qpcr.sheetNames = sheetNames;
     qpcr.geneSheetNames = result.geneSheetNames;
     qpcr.chartSeries = result.chartSeries;
+    void setCalculatedPlot(result.patch, request.refGene, request.options.method, qpcr.filePath);
     ensurePlotSheet();
     qpcr.calcPhase = "success";
     qpcr.calcMessage = `${t("qpcr.calculated")}（${t(methodLabelKey(qpcr.calcMethod))}），${result.geneSheetNames.length} ${t("qpcr.genes")}`;
-    await injectNativeCharts(result);
+    const chartRepeatCount =
+      summaryRepeatCount(result.patch) ??
+      (qpcr.repeatMode === "mixed" ? Math.max(1, snapshotMaxReps) : qpcr.repeatCount);
+    await injectNativeCharts(result, chartRepeatCount);
   } catch (err) {
     qpcr.calcPhase = "error";
     qpcr.calcMessage = localizedError(err);
@@ -698,9 +747,22 @@ async function expandBatchTargets(): Promise<Array<{ path: string; output: strin
   return targets;
 }
 
-export async function runPlot(): Promise<void> {
+export function plotConfigForSource(draft: QpcrPlotRunConfig, source: NonNullable<ReturnType<typeof activePlotSource>>): QpcrPlotRunConfig {
+  const reference = source.reference;
+  const isAutomaticYLabel = draft.yLabel === "Relative expression" || draft.yLabel === "Normalized to TBP";
+  const yLabel = isAutomaticYLabel ? (reference ? `Normalized to ${reference}` : "Relative expression") : draft.yLabel;
+  return {
+    ...draft, yLabel, filePath: source.path, sheetName: source.data.sheet, outputDir: qpcr.plotOutputDir,
+    expression: source.data, referenceGene: reference, normalization: source.normalization,
+    installMissing: qpcr.installMissing, enableStats: source.independent === true,
+    barOptions: draft.kind === "bar" ? draft.barOptions : undefined,
+  };
+}
+
+export async function runPlot(singleGene?: string): Promise<void> {
   if (qpcr.plotPhase === "running") return;
-  if (!qpcr.filePath || qpcr.workbookHandle === null) return;
+  const source = activePlotSource();
+  if (!source && (!qpcr.filePath || qpcr.workbookHandle === null)) return;
   if (!qpcr.plotOutputDir) {
     qpcr.plotPhase = "error";
     qpcr.plotMessage = t("qpcr.errOutputRequired");
@@ -718,11 +780,12 @@ export async function runPlot(): Promise<void> {
   });
   const draft = activePlotDraft();
   try {
+    const folderBatch = draft.kind === "bar" && draft.batchMode && (!source || source.kind === "calculation");
     const batch =
-      draft.kind === "bar" && draft.batchMode
+      folderBatch
         ? await expandBatchTargets()
         : [];
-    if (draft.kind === "bar" && draft.batchMode && batch.length === 0) {
+    if (folderBatch && batch.length === 0) {
       throw new Error(t("qpcr.plotBatchNone"));
     }
     if (batch.length > 0) {
@@ -748,7 +811,9 @@ export async function runPlot(): Promise<void> {
         installMissing: qpcr.installMissing,
         fallbackControlGroup: plotGroupOptions()[0] ?? "",
       });
-      const result = await qpcrPlotRun(config, appendPlotLog);
+      const result = await qpcrPlotRun(source && !folderBatch
+        ? { ...plotConfigForSource(draft, source), singleGene }
+        : { ...config, barOptions: undefined }, appendPlotLog);
       qpcr.plotResult = result;
       if (!result.ok) {
         if (result.cancelled || result.error === "QPCR_PLOT_CANCELLED") {
@@ -768,7 +833,7 @@ export async function runPlot(): Promise<void> {
     qpcr.plotMessage =
       batch.length > 0
         ? t("qpcr.plotBatchDone", { count: completed })
-        : t("qpcr.plotDone", { dir: qpcr.plotOutputDir });
+        : t("qpcr.plotDone", { dir: qpcr.plotResult?.outputDir ?? qpcr.plotOutputDir });
     pushToast("success", t("qpcr.plotCompleteToast"));
   } catch (err) {
     qpcr.plotPhase = "error";

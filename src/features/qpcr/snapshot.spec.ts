@@ -5,10 +5,14 @@ import type { SheetSnapshot } from "../../lib/contracts/generated/qpcr/SheetSnap
 import {
   TRANSFORMED_SHEET,
   cellAt,
+  detectPatchReplicates,
   detectTransformedGenes,
   detectTransformedGroups,
+  detectTransformedReplicates,
   renamedGroupNames,
   renameSnapshotGroups,
+  replicateBounds,
+  summaryRepeatCount,
 } from "./snapshot.js";
 
 function cell(col: number, value: CellSnapshot["value"], yellowFill = false): CellSnapshot {
@@ -98,5 +102,86 @@ describe("group renaming", () => {
     expect(cellAt(renamed, 2, 2)).toEqual({ t: "text", v: "Treatment" });
     expect(cellAt(snapshot, 2, 2)).toEqual({ t: "text", v: "G1" });
     expect(cellAt(renamed, 1, 2)).toEqual({ t: "text", v: "Group" });
+  });
+});
+
+describe("mixed replicate detection", () => {
+  it("detects unequal contiguous group replicate counts from snapshot and patch", () => {
+    const snapshot = makeSnapshot([
+      row(1, [cell(1, { t: "text", v: "Num" }), cell(2, { t: "text", v: "Group" })]),
+      row(2, [cell(1, { t: "num", v: 1 }), cell(2, { t: "text", v: "Control" })]),
+      row(3, [cell(1, { t: "num", v: 2 }), cell(2, { t: "text", v: " Control " })]),
+      row(4, [cell(1, { t: "num", v: 3 }), cell(2, { t: "text", v: "TreatA" })]),
+      row(5, [cell(1, { t: "num", v: 4 }), cell(2, { t: "text", v: "TreatA" })]),
+      row(6, [cell(1, { t: "num", v: 5 }), cell(2, { t: "text", v: "TreatA" })]),
+      row(7, [cell(1, { t: "num", v: 6 }), cell(2, { t: "text", v: "TreatA" })]),
+    ]);
+    const reps = detectTransformedReplicates(snapshot);
+    expect(reps).toEqual([
+      { group: "Control", count: 2 },
+      { group: "TreatA", count: 4 },
+    ]);
+    expect(replicateBounds(reps)).toEqual({ min: 2, max: 4, uniform: false });
+
+    const patchReps = detectPatchReplicates({
+      v: 1,
+      removeSheets: [],
+      upsertSheets: [
+        {
+          name: TRANSFORMED_SHEET,
+          fontName: "Times New Roman",
+          leftAlign: true,
+          identityFillCols: [2],
+          freezeX: 2,
+          freezeY: 1,
+          colWidths: [],
+          a1Note: null,
+          rows: [
+            { cells: [{ value: { t: "text", v: "Num" }, bold: true, fill: null, bottomBorder: true }, { value: { t: "text", v: "Group" }, bold: true, fill: null, bottomBorder: true }] },
+            { cells: [{ value: { t: "num", v: 1 }, bold: false, fill: null, bottomBorder: false }, { value: { t: "text", v: "A" }, bold: false, fill: null, bottomBorder: false }] },
+            { cells: [{ value: { t: "num", v: 2 }, bold: false, fill: null, bottomBorder: false }, { value: { t: "text", v: "B" }, bold: false, fill: null, bottomBorder: false }] },
+            { cells: [{ value: { t: "num", v: 3 }, bold: false, fill: null, bottomBorder: false }, { value: { t: "text", v: "B" }, bold: false, fill: null, bottomBorder: false }] },
+          ],
+        },
+      ],
+    });
+    expect(patchReps).toEqual([
+      { group: "A", count: 1 },
+      { group: "B", count: 2 },
+    ]);
+  });
+
+  it("extracts Repeat column count from Summary_All_Genes patch", () => {
+    expect(
+      summaryRepeatCount({
+        v: 1,
+        removeSheets: [],
+        upsertSheets: [
+          {
+            name: "Summary_All_Genes",
+            fontName: "Times New Roman",
+            leftAlign: true,
+            identityFillCols: [1, 2],
+            freezeX: 2,
+            freezeY: 1,
+            colWidths: [],
+            a1Note: null,
+            rows: [
+              {
+                cells: [
+                  { value: { t: "text", v: "Gene" }, bold: true, fill: null, bottomBorder: true },
+                  { value: { t: "text", v: "Group_Name" }, bold: true, fill: null, bottomBorder: true },
+                  { value: { t: "text", v: "Repeat1" }, bold: true, fill: null, bottomBorder: true },
+                  { value: { t: "text", v: "Repeat2" }, bold: true, fill: null, bottomBorder: true },
+                  { value: { t: "text", v: "Repeat3" }, bold: true, fill: null, bottomBorder: true },
+                  { value: { t: "text", v: "Repeat4" }, bold: true, fill: null, bottomBorder: true },
+                  { value: { t: "text", v: "Average" }, bold: true, fill: null, bottomBorder: true },
+                ],
+              },
+            ],
+          },
+        ],
+      }),
+    ).toBe(4);
   });
 });

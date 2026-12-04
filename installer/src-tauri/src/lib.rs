@@ -20,9 +20,6 @@ struct InstallContext {
 
 #[tauri::command]
 fn get_install_context(app: tauri::AppHandle) -> InstallContext {
-    let program_files =
-        std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
-
     #[cfg(feature = "uninstaller")]
     let mode = "uninstall";
     #[cfg(not(feature = "uninstaller"))]
@@ -41,7 +38,9 @@ fn get_install_context(app: tauri::AppHandle) -> InstallContext {
         app_name: "Mynx".into(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         publisher: "Han".into(),
-        default_install_path: format!(r"{}\Mynx", program_files),
+        default_install_path: install::default_install_path()
+            .to_string_lossy()
+            .into_owned(),
         installed_path,
         installed_version,
         installed_size_mib: install::estimated_installed_size_bytes() as f64 / (1024.0 * 1024.0),

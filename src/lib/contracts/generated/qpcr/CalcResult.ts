@@ -6,4 +6,9 @@ export type CalcResult = { v: number, patch: WorkbookPatch,
 /**
  * Gene sheets in generation order (names as written to the workbook).
  */
-geneSheetNames: Array<string>, methodNote: string, chartSeries: Array<QpcrChartSeries>, };
+geneSheetNames: Array<string>, methodNote: string, chartSeries: Array<QpcrChartSeries>, 
+/**
+ * Optional separate series list for `Charts_All_Genes` (populated from
+ * `Summary_Best_Replicates` when best-replicate selection is active).
+ */
+summaryChartSeries?: Array<QpcrChartSeries>, };

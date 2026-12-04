@@ -1,3 +1,4 @@
+import { confirmPlotSamplesIndependent, plotData } from "./plot-data.svelte.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CalcResult } from "../../lib/contracts/generated/qpcr/CalcResult.js";
 import type { SheetSnapshot } from "../../lib/contracts/generated/qpcr/SheetSnapshot.js";
@@ -21,6 +22,7 @@ import {
   joinPath,
   loadWorkbook,
   methodLabelKey,
+  plotConfigForSource,
   qpcr,
   runCalculate,
   runPlot,
@@ -79,6 +81,12 @@ vi.mock("./client.js", () => ({
 }));
 
 function resetState(): void {
+  plotData.calculation = null;
+  plotData.alternate = null;
+  plotData.active = "calculation";
+  plotData.loading = false;
+  plotData.calculationLoading = false;
+  plotData.error = "";
   qpcr.loadPhase = "idle";
   qpcr.loadMessage = "";
   qpcr.filePath = "";
@@ -90,9 +98,11 @@ function resetState(): void {
   qpcr.transformMessage = "";
   qpcr.geneNames = [];
   qpcr.groups = [];
+  qpcr.groupReplicates = [];
   qpcr.groupRenames = {};
   qpcr.groupRenamePhase = "idle";
   qpcr.groupRenameMessage = "";
+  qpcr.repeatMode = "fixed";
   qpcr.repeatCount = 2;
   qpcr.refGene = "";
   qpcr.calcMethod = "ref-normalized";
@@ -194,6 +204,29 @@ describe("validateCalcForm (legacy parity)", () => {
     const failure = validateCalcForm({ ...valid, selectNum: 2, outlierSd: 2 });
     expect(failure?.key).toBe("qpcr.errMutualExclusion");
   });
+
+  it("allows mixed replicate mode without fixed repeatCount and validates selectNum against maxRepeatCount", () => {
+    expect(
+      validateCalcForm({
+        ...valid,
+        repeatMode: "mixed",
+        repeatCount: 0,
+        maxRepeatCount: 4,
+      }),
+    ).toBeNull();
+    expect(
+      validateCalcForm({
+        ...valid,
+        repeatMode: "mixed",
+        repeatCount: 1,
+        maxRepeatCount: 4,
+        selectNum: 5,
+      }),
+    ).toEqual({
+      key: "qpcr.errSelectNumTooLarge",
+      values: { selectNum: 5, repeatCount: 4 },
+    });
+  });
 });
 
 describe("plot config defaults (Rust QpcrPlotRunConfig Default mirror)", () => {
@@ -279,12 +312,60 @@ describe("plot config defaults (Rust QpcrPlotRunConfig Default mirror)", () => {
     });
   });
 
-  it("bar draft normalizes the border to hex and keeps defaults", () => {
+  it("bar draft uses the standard journal dimensions and a hex border", () => {
     const draft = makeBarDraft();
     expect(draft.barBorder).toBe("#000000");
+    expect(draft.barFill).toBe("#0000FF");
+    expect(draft.errorColor).toBe("#000000");
     expect(draft.outputPrefix).toBe("qpcr-barplot");
     expect(draft.kind).toBe("bar");
-    expect(draft.width).toBe(5);
+    expect(draft.width * 25.4).toBeCloseTo(76);
+    expect(draft.height * 25.4).toBeCloseTo(102);
+    expect(draft.enableStats).toBe(false);
+    expect(draft.showStats).toBe(false);
+    expect(draft.barOptions?.referenceItalic).toBe(true);
+    expect(draft.barOptions?.bracketGap).toBe(0.05);
+    expect(draft.bracketLabelGap).toBe(0.18);
+    expect(draft.barOptions?.xLabelGap).toBe(6);
+  });
+
+  it("uses the calculation reference in the default Y-axis title", () => {
+    const source = {
+      data: { sheet: "Summary_All_Genes", sheets: ["Summary_All_Genes"], rows: [] },
+      path: "D:/data/run.xlsx",
+      kind: "calculation" as const,
+      reference: "Gapdh",
+      normalization: "ref-normalized" as const,
+    };
+    const config = plotConfigForSource(makeBarDraft(), source);
+    expect(config.yLabel).toBe("Normalized to Gapdh");
+    expect(config.referenceGene).toBe("Gapdh");
+    expect(config.barOptions?.referenceItalic).toBe(true);
+  });
+
+  it("does not assume a reference gene for an uploaded summary table", () => {
+    const source = {
+      data: { sheet: "Expression", sheets: ["Expression"], rows: [] },
+      path: "D:/data/expression.xlsx",
+      kind: "file" as const,
+    };
+    const config = plotConfigForSource({ ...makeBarDraft(), yLabel: "Normalized to TBP" }, source);
+    expect(config.yLabel).toBe("Relative expression");
+  });
+
+  it("keeps group inference off until Repeat independence is confirmed", () => {
+    const source = {
+      data: { sheet: "Expression", sheets: ["Expression"], rows: [] },
+      path: "D:/data/summary.csv",
+      kind: "file" as const,
+    };
+    plotData.alternate = source;
+    plotData.active = "alternate";
+    expect(plotConfigForSource(makeBarDraft(), source).enableStats).toBe(false);
+    confirmPlotSamplesIndependent(true);
+    expect(plotConfigForSource(makeBarDraft(), source).enableStats).toBe(true);
+    confirmPlotSamplesIndependent(false);
+    expect(plotConfigForSource(makeBarDraft(), source).enableStats).toBe(false);
   });
 
   it("heatmap draft overrides the tab-specific values", () => {
@@ -589,6 +670,7 @@ describe("runCalculate", () => {
           controlGroup: "",
           selectNum: 0,
           outlierSd: 0,
+          repeatMode: "fixed",
         },
         withChartsSheet: true,
       }),
@@ -640,6 +722,7 @@ describe("runCalculate", () => {
           controlGroup: "Treatment",
           selectNum: 2,
           outlierSd: 0,
+          repeatMode: "fixed",
         },
       }),
     );
@@ -741,6 +824,97 @@ describe("runCalculate", () => {
     expect(qpcr.calcPhase).toBe("error");
     expect(qpcr.calcMessage).toBe("请先转换数据");
   });
+
+  it("passes repeatMode=mixed and detected max repeatCount to calculate and chart injection", async () => {
+    primeTransformed();
+    qpcr.repeatMode = "mixed";
+    qpcr.repeatCount = 1;
+    const mixedSnapshot: SheetSnapshot = {
+      name: "Transformed Data",
+      columnCount: 4,
+      rowCount: 7,
+      rows: [
+        { row: 1, cells: [{ col: 1, value: { t: "text", v: "Num" }, yellowFill: false }, { col: 2, value: { t: "text", v: "Group" }, yellowFill: false }] },
+        { row: 2, cells: [{ col: 1, value: { t: "num", v: 1 }, yellowFill: false }, { col: 2, value: { t: "text", v: "Control" }, yellowFill: false }] },
+        { row: 3, cells: [{ col: 1, value: { t: "num", v: 2 }, yellowFill: false }, { col: 2, value: { t: "text", v: "Control" }, yellowFill: false }] },
+        { row: 4, cells: [{ col: 1, value: { t: "num", v: 3 }, yellowFill: false }, { col: 2, value: { t: "text", v: "Treatment" }, yellowFill: false }] },
+        { row: 5, cells: [{ col: 1, value: { t: "num", v: 4 }, yellowFill: false }, { col: 2, value: { t: "text", v: "Treatment" }, yellowFill: false }] },
+        { row: 6, cells: [{ col: 1, value: { t: "num", v: 5 }, yellowFill: false }, { col: 2, value: { t: "text", v: "Treatment" }, yellowFill: false }] },
+        { row: 7, cells: [{ col: 1, value: { t: "num", v: 6 }, yellowFill: false }, { col: 2, value: { t: "text", v: "Treatment" }, yellowFill: false }] },
+      ],
+    };
+    mocks.workerExtractSheet.mockResolvedValue({ snapshot: mixedSnapshot });
+    mocks.qpcrCalculate.mockResolvedValue(makeCalcResult());
+    mocks.workerApplyPatch.mockResolvedValue({
+      bytes: new ArrayBuffer(8),
+      sheetNames: ["Transformed Data", "Summary_All_Genes", "Gapdh"],
+    });
+    mocks.qpcrInjectCharts.mockResolvedValue(true);
+    mocks.workerReloadWorkbook.mockResolvedValue({ sheetNames: [] });
+
+    await runCalculate();
+    await flush();
+
+    expect(mocks.qpcrCalculate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        repeatCount: 4,
+        options: expect.objectContaining({
+          repeatMode: "mixed",
+        }),
+      }),
+    );
+    expect(mocks.qpcrInjectCharts).toHaveBeenCalledWith(
+      expect.objectContaining({
+        repeatCount: 4,
+      }),
+    );
+    expect(qpcr.groupReplicates).toEqual([
+      { group: "Control", count: 2 },
+      { group: "Treatment", count: 4 },
+    ]);
+  });
+
+  it("forwards summaryChartSeries as summarySeries to chart injection when present", async () => {
+    primeTransformed();
+    qpcr.selectNum = 2;
+    const result = makeCalcResult();
+    result.summaryChartSeries = [
+      {
+        geneName: "Gapdh",
+        refGene: "Gapdh",
+        points: [
+          { name: "Control", avg: 1, stdev: 0.02 },
+          { name: "Treatment", avg: 2, stdev: 0.04 },
+        ],
+        groupCol: 2,
+        dataStartRow: 2,
+        dataRowCount: 2,
+        sourceSheet: "Summary_Best_Replicates",
+        avgCol: 5,
+        stdevCol: 6,
+      },
+    ];
+    mocks.workerExtractSheet.mockResolvedValue({
+      snapshot: { name: "Transformed Data", columnCount: 0, rowCount: 0, rows: [] },
+    });
+    mocks.qpcrCalculate.mockResolvedValue(result);
+    mocks.workerApplyPatch.mockResolvedValue({
+      bytes: new ArrayBuffer(8),
+      sheetNames: ["Transformed Data", "Summary_All_Genes", "Charts_All_Genes", "Gapdh", "Summary_Best_Replicates"],
+    });
+    mocks.qpcrInjectCharts.mockResolvedValue(true);
+    mocks.workerReloadWorkbook.mockResolvedValue({ sheetNames: [] });
+
+    await runCalculate();
+    await flush();
+
+    expect(mocks.qpcrInjectCharts).toHaveBeenCalledWith(
+      expect.objectContaining({
+        series: result.chartSeries,
+        summarySeries: result.summaryChartSeries,
+      }),
+    );
+  });
 });
 
 describe("runPlot + cancelPlot", () => {
@@ -789,6 +963,29 @@ describe("runPlot + cancelPlot", () => {
         outputPrefix: "qpcr-barplot",
       }),
     );
+  });
+
+  it("exports the selected gene directly from an expression file", async () => {
+    const rows = [{ gene: "GENE_A", group: "Control", average: 1, stdev: 0.1, repeats: [] }];
+    plotData.alternate = { data: { sheet: "", sheets: [], rows }, path: "D:/data/summary.csv", kind: "file" };
+    plotData.active = "alternate";
+    qpcr.plotOutputDir = "D:/data";
+    mocks.qpcrPlotRun.mockResolvedValue({
+      v: 1, ok: true, outputDir: "D:/data/qpcr-plots-qa", files: [],
+      statisticsFile: "D:/data/qpcr-plots-qa/statistical_report.xlsx", error: null, cancelled: false,
+    });
+    try {
+      await runPlot("GENE_A");
+      expect(mocks.qpcrPlotRun).toHaveBeenCalledWith(expect.objectContaining({
+        filePath: "D:/data/summary.csv",
+        expression: expect.objectContaining({ rows }),
+        singleGene: "GENE_A",
+      }), expect.any(Function));
+      expect(qpcr.plotPhase).toBe("success");
+    } finally {
+      plotData.alternate = null;
+      plotData.active = "calculation";
+    }
   });
 
   it("marks cancelled when the runner reports QPCR_PLOT_CANCELLED", async () => {

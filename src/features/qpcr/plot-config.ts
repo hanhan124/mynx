@@ -1,5 +1,24 @@
 import type { QpcrPlotRunConfig } from "../../lib/contracts/generated/qpcr/QpcrPlotRunConfig.js";
 
+import type { QpcrBarOptions } from "../../lib/contracts/generated/qpcr/QpcrBarOptions.js";
+
+export const BAR_COLORS = ["#0000FF", "#0069AB", "#0072B2", "#4F81BD"] as const;
+export const BAR_SIZES = [[76, 102], [89, 105], [85, 100], [183, 110]] as const;
+export const MM_PER_INCH = 25.4;
+
+export function makeBarOptions(): QpcrBarOptions {
+  return {
+    title: null, titleItalic: true, referenceItalic: true, titleGap: 8,
+    xLabelGap: 6, yLabelGap: 8, xTickGap: 4, yTickGap: 4, xLabelSize: 12,
+    margins: [20, 15, 10, 10], axisXWidth: 1, axisYWidth: 1, tickWidth: 1,
+    ticksInward: false, yMax: null, yScientific: "auto",
+    pointSize: 1.6, pointColor: "#000000", pointJitter: 0.08,
+    errorType: "sd", errorCapWidth: 0.5, barOutline: true, bracketGap: 0.05, bracketHeight: 0.025,
+    statScale: "log2", adjustmentScope: "all-tests",
+    groups: [], zip: false,
+  };
+}
+
 /**
  * Plot-run config assembly. The defaults mirror the Rust
  * `QpcrPlotRunConfig` Default (src-tauri/crates/mynx-contracts/src/qpcr.rs),
@@ -110,6 +129,21 @@ export function makeBarDraft(): QpcrPlotRunConfig {
     // Same rendered color as the Rust "black" default, as `#RRGGBB` so the
     // native color input accepts it.
     barBorder: "#000000",
+    barFill: "#0000FF",
+    errorColor: "#000000",
+    width: BAR_SIZES[0][0] / MM_PER_INCH,
+    height: BAR_SIZES[0][1] / MM_PER_INCH,
+    showXTick: true,
+    showRawPoints: false,
+    enableStats: false,
+    showStats: false,
+    xTickSize: 14,
+    xAngle: 0,
+    yLabel: "Relative expression",
+    bracketTextSize: 17,
+    bracketLabelGap: 0.18,
+    sigMode: "all",
+    barOptions: makeBarOptions(),
   };
 }
 

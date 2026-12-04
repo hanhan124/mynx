@@ -205,6 +205,18 @@ pub enum CalcMethod {
     ControlRelative,
 }
 
+/// How group replicate counts are handled during calculation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema, Default)]
+#[ts(export, export_to = "qpcr/")]
+#[serde(rename_all = "kebab-case")]
+pub enum RepeatMode {
+    /// Every group must have the exact `repeat_count` rows.
+    #[default]
+    Fixed,
+    /// Automatically detect each group's replicate count from Transformed Data.
+    Mixed,
+}
+
 impl Default for CalcOptions {
     fn default() -> Self {
         Self {
@@ -212,6 +224,7 @@ impl Default for CalcOptions {
             control_group: String::new(),
             select_num: 0,
             outlier_sd: 0.0,
+            repeat_mode: RepeatMode::Fixed,
         }
     }
 }
@@ -230,6 +243,8 @@ pub struct CalcOptions {
     /// 0 = off; >0 generates Summary_Outlier_Removed (SD multiple).
     #[serde(default)]
     pub outlier_sd: f64,
+    #[serde(default)]
+    pub repeat_mode: RepeatMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -257,10 +272,23 @@ pub struct QpcrChartSeries {
     pub ref_gene: String,
     /// Group_Name / Average / Stdev rows in sheet order.
     pub points: Vec<QpcrChartPoint>,
-    /// 1-based column of the Group_Name header inside the gene sheet.
+    /// 1-based column of the Group_Name header inside the source sheet.
     pub group_col: u32,
     pub data_start_row: u32,
     pub data_row_count: u32,
+    /// Worksheet holding the plotted table when different from `gene_name`
+    /// (e.g. `Summary_Best_Replicates` for `Charts_All_Genes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_sheet: Option<String>,
+    /// 1-based column of the Average header when not `group_col + 1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub avg_col: Option<u32>,
+    /// 1-based column of the Stdev header when not `group_col + 2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stdev_col: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -282,6 +310,11 @@ pub struct CalcResult {
     pub gene_sheet_names: Vec<String>,
     pub method_note: String,
     pub chart_series: Vec<QpcrChartSeries>,
+    /// Optional separate series list for `Charts_All_Genes` (populated from
+    /// `Summary_Best_Replicates` when best-replicate selection is active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub summary_chart_series: Option<Vec<QpcrChartSeries>>,
 }
 
 /// Native chart XML injection request (`qpcr_inject_charts`).
@@ -293,6 +326,11 @@ pub struct ChartInjectionRequest {
     /// Absolute path of the saved workbook (Rust rewrites it in place).
     pub file_path: String,
     pub series: Vec<QpcrChartSeries>,
+    /// Optional separate series list for `Charts_All_Genes`. When omitted,
+    /// `Charts_All_Genes` reuses `series`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub summary_series: Option<Vec<QpcrChartSeries>>,
     pub repeat_count: u32,
     /// "#RRGGBB" chart color from settings.
     pub color_hex: String,
@@ -301,6 +339,109 @@ pub struct ChartInjectionRequest {
 }
 
 // ── R plot runner config (wire format for qpcr_plot_runner.R) ───────────────
+
+/// Expression values consumed by both preview and export.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "qpcr/")]
+#[serde(rename_all = "camelCase")]
+pub struct PlotExpressionRow {
+    pub gene: String,
+    pub group: String,
+    pub average: f64,
+    pub stdev: Option<f64>,
+    pub repeats: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "qpcr/")]
+#[serde(rename_all = "camelCase")]
+pub struct PlotExpressionData {
+    pub sheet: String,
+    pub sheets: Vec<String>,
+    pub rows: Vec<PlotExpressionRow>,
+}
+
+/// Figure controls added to the existing R wire format.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "qpcr/")]
+#[serde(rename_all = "kebab-case")]
+pub enum QpcrStatScale {
+    #[default]
+    Log2,
+    Raw,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "qpcr/")]
+#[serde(rename_all = "kebab-case")]
+pub enum QpcrAdjustmentScope {
+    #[default]
+    AllTests,
+    WithinGene,
+}
+
+fn default_reference_gene_italic() -> bool {
+    true
+}
+
+fn default_x_label_gap() -> f64 {
+    6.0
+}
+fn default_y_label_gap() -> f64 {
+    8.0
+}
+fn default_x_tick_gap() -> f64 {
+    4.0
+}
+fn default_y_tick_gap() -> f64 {
+    4.0
+}
+fn default_bracket_gap() -> f64 {
+    0.05
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "qpcr/")]
+#[serde(rename_all = "camelCase")]
+pub struct QpcrBarOptions {
+    pub title: Option<String>,
+    pub title_italic: bool,
+    /// Italicize occurrences of the selected reference gene in the Y-axis title.
+    #[serde(default = "default_reference_gene_italic")]
+    pub reference_italic: bool,
+    pub title_gap: f64,
+    #[serde(default = "default_x_label_gap")]
+    pub x_label_gap: f64,
+    #[serde(default = "default_y_label_gap")]
+    pub y_label_gap: f64,
+    #[serde(default = "default_x_tick_gap")]
+    pub x_tick_gap: f64,
+    #[serde(default = "default_y_tick_gap")]
+    pub y_tick_gap: f64,
+    pub x_label_size: f64,
+    pub margins: [f64; 4],
+    pub axis_x_width: f64,
+    pub axis_y_width: f64,
+    pub tick_width: f64,
+    pub ticks_inward: bool,
+    pub y_max: Option<f64>,
+    pub y_scientific: String,
+    pub point_size: f64,
+    pub point_color: String,
+    pub point_jitter: f64,
+    pub error_type: String,
+    pub error_cap_width: f64,
+    pub bar_outline: bool,
+    #[serde(default = "default_bracket_gap")]
+    pub bracket_gap: f64,
+    pub bracket_height: f64,
+    #[serde(default)]
+    pub stat_scale: QpcrStatScale,
+    #[serde(default)]
+    pub adjustment_scope: QpcrAdjustmentScope,
+    pub groups: Vec<String>,
+    pub zip: bool,
+}
 
 /// Config passed verbatim to `qpcr_plot_runner.R` as one JSON argument.
 /// Field names are the runner's contract; defaults mirror the legacy UI.
@@ -388,6 +529,18 @@ pub struct QpcrPlotRunConfig {
     #[schemars(schema_with = "crate::json_any_schema")]
     pub gene_clusters: serde_json::Map<String, serde_json::Value>,
     pub install_missing: bool,
+    #[ts(optional)]
+    pub expression: Option<PlotExpressionData>,
+    #[ts(optional)]
+    pub bar_options: Option<QpcrBarOptions>,
+    #[ts(optional)]
+    pub preview_gene: Option<String>,
+    #[ts(optional)]
+    pub reference_gene: Option<String>,
+    #[ts(optional)]
+    pub normalization: Option<CalcMethod>,
+    #[ts(optional)]
+    pub single_gene: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -411,6 +564,8 @@ pub struct QpcrPlotRunResult {
     pub statistics_file: Option<String>,
     pub error: Option<String>,
     pub cancelled: bool,
+    #[ts(optional)]
+    pub preview: Option<String>,
 }
 
 impl Default for QpcrPlotRunConfig {
@@ -497,6 +652,12 @@ impl Default for QpcrPlotRunConfig {
             use_gene_clusters: false,
             gene_clusters: serde_json::Map::new(),
             install_missing: true,
+            expression: None,
+            bar_options: None,
+            preview_gene: None,
+            reference_gene: None,
+            normalization: None,
+            single_gene: None,
         }
     }
 }

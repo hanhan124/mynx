@@ -2,7 +2,9 @@
 //! RunDocument, with warnings retained in metadata for traceability.
 
 mod cfx_pcrd;
+mod expression;
 mod instrument;
+pub use expression::{import_expression, patch_expression};
 mod standard;
 mod table;
 

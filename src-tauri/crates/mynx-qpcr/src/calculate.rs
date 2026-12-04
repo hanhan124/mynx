@@ -8,8 +8,8 @@
 //! by native chart XML injection.
 
 use mynx_contracts::qpcr::{
-    CalcMethod, CalcRequest, CalcResult, PatchCell, QpcrChartPoint, QpcrChartSeries, SheetPatch,
-    WorkbookPatch,
+    CalcMethod, CalcRequest, CalcResult, PatchCell, QpcrChartPoint, QpcrChartSeries, RepeatMode,
+    SheetPatch, WorkbookPatch,
 };
 use mynx_contracts::task::MynxError;
 use mynx_contracts::WIRE_VERSION;
@@ -69,7 +69,9 @@ pub(crate) fn calculate_with_missing_pairs(
 ) -> Result<CalcResult, MynxError> {
     // ── Validation, in the exact legacy order so an invalid parameter
     //    never leaves a half-cleared workbook behind. ─────────────────────
-    if request.repeat_count < 1 {
+    let repeat_mode = request.options.repeat_mode;
+    let is_mixed_excel = !allow_missing_pairs && repeat_mode == RepeatMode::Mixed;
+    if !is_mixed_excel && request.repeat_count < 1 {
         return Err(MynxError::validation("重复次数必须是大于等于 1 的整数"));
     }
     let method = request.options.method;
@@ -81,7 +83,11 @@ pub(crate) fn calculate_with_missing_pairs(
     if method == CalcMethod::ControlRelative && control_group.trim().is_empty() {
         return Err(MynxError::validation("相对对照方法需要指定对照组"));
     }
-    let select_num = validate_select_num(request.options.select_num, request.repeat_count)?;
+    let select_num = if is_mixed_excel {
+        validate_select_num_range(request.options.select_num)?
+    } else {
+        validate_select_num(request.options.select_num, request.repeat_count)?
+    };
     let outlier_sd = validate_outlier_sd(request.options.outlier_sd)?;
     if select_num >= 2 && outlier_sd > 0.0 {
         return Err(MynxError::validation(
@@ -98,10 +104,24 @@ pub(crate) fn calculate_with_missing_pairs(
 
     // Validate all group boundaries before any sheet is regenerated, so a
     // bad repeat count cannot leave a half-cleared workbook.
-    let group_ranges = read_group_ranges(
-        &source,
-        (!allow_missing_pairs).then_some(request.repeat_count),
-    )?;
+    let expected_repeat_count =
+        (!allow_missing_pairs && repeat_mode == RepeatMode::Fixed).then_some(request.repeat_count);
+    let group_ranges = read_group_ranges(&source, expected_repeat_count, !allow_missing_pairs)?;
+    let (summary_repeat_count, select_num) = if is_mixed_excel {
+        let max_reps = group_ranges
+            .iter()
+            .map(|range| range.end_row - range.start_row)
+            .max()
+            .unwrap_or(0);
+        if max_reps < 1 {
+            return Err(MynxError::validation(
+                "Transformed Data 中未找到有效的分组重复数据",
+            ));
+        }
+        (max_reps, validate_select_num(request.options.select_num, max_reps)?)
+    } else {
+        (request.repeat_count, select_num)
+    };
 
     // Gene columns start at C (Num/Group are skipped). Must match the
     // transform output, which writes genes from column 3.
@@ -135,8 +155,8 @@ pub(crate) fn calculate_with_missing_pairs(
 
     let mut summary = PatchSheetBuf::new("Summary_All_Genes");
     let method_col =
-        write_summary_headers(&mut summary, request.repeat_count, &request.ref_gene) as usize;
-    let summary_width = method_col + 2 * request.repeat_count as usize;
+        write_summary_headers(&mut summary, summary_repeat_count, &request.ref_gene) as usize;
+    let summary_width = method_col + 2 * summary_repeat_count as usize;
 
     let mut summary_rows: Vec<SummaryRow> = Vec::new();
     let mut gene_sheet_bufs: Vec<PatchSheetBuf> = Vec::new();
@@ -219,6 +239,8 @@ pub(crate) fn calculate_with_missing_pairs(
                 b.group_name == control_group
                     && (if allow_missing_pairs {
                         !b.raw_re.is_empty()
+                    } else if is_mixed_excel {
+                        b.all_valid && !b.raw_re.is_empty()
                     } else {
                         b.all_valid && b.raw_re.len() as u32 == request.repeat_count
                     })
@@ -279,6 +301,8 @@ pub(crate) fn calculate_with_missing_pairs(
 
             let valid_summary = if allow_missing_pairs {
                 !re_values.is_empty()
+            } else if is_mixed_excel {
+                block.all_valid && !re_values.is_empty()
             } else {
                 block.all_valid && re_values.len() as u32 == request.repeat_count
             };
@@ -303,14 +327,14 @@ pub(crate) fn calculate_with_missing_pairs(
                         }
                     }
                 }
-                s_cells[2 + request.repeat_count as usize] = cell::num(avg);
-                s_cells[3 + request.repeat_count as usize] = cell::num(stdev);
+                s_cells[2 + summary_repeat_count as usize] = cell::num(avg);
+                s_cells[3 + summary_repeat_count as usize] = cell::num(stdev);
                 s_cells[method_col - 1] = cell::text(method_note.clone());
                 // Trailing raw Ct columns, copied with the yellow imputation
                 // markers.
                 for i in 0..block.ref_vals.len() {
                     s_cells[method_col + i] = ct_cell(block.ref_vals[i], block.ref_filled[i]);
-                    s_cells[method_col + request.repeat_count as usize + i] =
+                    s_cells[method_col + summary_repeat_count as usize + i] =
                         ct_cell(block.target_vals[i], block.target_filled[i]);
                 }
                 summary.push_row(s_cells);
@@ -361,6 +385,9 @@ pub(crate) fn calculate_with_missing_pairs(
                 group_col: 1,
                 data_start_row: table_start + 1,
                 data_row_count: group_map.len() as u32,
+                source_sheet: None,
+                avg_col: None,
+                stdev_col: None,
             });
         }
 
@@ -408,9 +435,14 @@ pub(crate) fn calculate_with_missing_pairs(
     }
 
     // ── Summary_Best_Replicates (择优重复) ───────────────────────────────
+    let mut summary_chart_series: Option<Vec<QpcrChartSeries>> = None;
     if select_num >= 2 {
-        let best = build_best_replicates(&summary_rows, select_num, &request.ref_gene);
+        let (best, best_series) =
+            build_best_replicates(&summary_rows, select_num, &request.ref_gene);
         upsert_sheets.push(best);
+        if !best_series.is_empty() {
+            summary_chart_series = Some(best_series);
+        }
     }
 
     // ── Summary_Outlier_Removed (离群值剔除) ─────────────────────────────
@@ -418,7 +450,7 @@ pub(crate) fn calculate_with_missing_pairs(
         let outlier = build_outlier_removed(
             &summary_rows,
             outlier_sd,
-            request.repeat_count,
+            summary_repeat_count,
             &request.ref_gene,
         );
         upsert_sheets.push(outlier);
@@ -434,13 +466,14 @@ pub(crate) fn calculate_with_missing_pairs(
         gene_sheet_names,
         method_note,
         chart_series,
+        summary_chart_series,
     })
 }
 
 // ── Validation ──────────────────────────────────────────────────────────────
 
-/// 择优重复数：0 关闭；否则必须是 ≥2 且 ≤ repeatCount（1 无意义，不允许）。
-fn validate_select_num(select_num: u32, repeat_count: u32) -> Result<u32, MynxError> {
+/// 择优重复数基础范围校验：0 关闭；否则必须是 ≥2（1 无意义，不允许）。
+fn validate_select_num_range(select_num: u32) -> Result<u32, MynxError> {
     if select_num == 0 {
         return Ok(select_num);
     }
@@ -449,6 +482,12 @@ fn validate_select_num(select_num: u32, repeat_count: u32) -> Result<u32, MynxEr
             "择优重复数必须是 0（关闭）或大于等于 2 的整数",
         ));
     }
+    Ok(select_num)
+}
+
+/// 择优重复数：0 关闭；否则必须是 ≥2 且 ≤ repeatCount（1 无意义，不允许）。
+fn validate_select_num(select_num: u32, repeat_count: u32) -> Result<u32, MynxError> {
+    validate_select_num_range(select_num)?;
     if select_num > repeat_count {
         return Err(MynxError::validation(format!(
             "择优重复数 {select_num} 不能大于重复次数 {repeat_count}"
@@ -483,6 +522,7 @@ struct GroupRange {
 fn read_group_ranges(
     source: &SheetView,
     repeat_count: Option<u32>,
+    trim: bool,
 ) -> Result<Vec<GroupRange>, MynxError> {
     let mut last_data_row = 1u32;
     for r in (2..=source.row_count()).rev() {
@@ -499,7 +539,7 @@ fn read_group_ranges(
     while row <= last_data_row {
         let (value, _) = source.cell(row, 2);
         let group_name = js_string_of_value(value);
-        let group_name = if repeat_count.is_some() {
+        let group_name = if trim {
             group_name.trim().to_string()
         } else {
             group_name
@@ -512,7 +552,7 @@ fn read_group_ranges(
         while row <= last_data_row {
             let (value, _) = source.cell(row, 2);
             let name = js_string_of_value(value);
-            let name = if repeat_count.is_some() {
+            let name = if trim {
                 name.trim()
             } else {
                 name.as_str()
@@ -722,10 +762,16 @@ fn finish_summary_sheet(sheet: &mut PatchSheetBuf) {
 
 // ── Summary_Best_Replicates ─────────────────────────────────────────────────
 
-fn build_best_replicates(rows: &[SummaryRow], select_num: u32, ref_gene: &str) -> SheetPatch {
+fn build_best_replicates(
+    rows: &[SummaryRow],
+    select_num: u32,
+    ref_gene: &str,
+) -> (SheetPatch, Vec<QpcrChartSeries>) {
     let mut sheet = PatchSheetBuf::new("Summary_Best_Replicates");
     let method_col = write_summary_headers(&mut sheet, select_num, ref_gene) as usize;
     let width = method_col + 2 * select_num as usize;
+    let avg_col = 3 + select_num;
+    let stdev_col = 4 + select_num;
     sheet.a1_note = Some(
         "QC reference only: each row keeps the K replicates with the lowest standard deviation. \
          This understates variability and is not a standard statistical result — \
@@ -733,10 +779,56 @@ fn build_best_replicates(rows: &[SummaryRow], select_num: u32, ref_gene: &str) -
             .to_string(),
     );
 
+    let mut chart_series: Vec<QpcrChartSeries> = Vec::new();
+    let mut current_gene: Option<String> = None;
+    let mut current_start_row: u32 = 2;
+    let mut current_points: Vec<QpcrChartPoint> = Vec::new();
+    let mut next_row: u32 = 2;
+
+    let flush_series = |chart_series: &mut Vec<QpcrChartSeries>,
+                        gene: Option<String>,
+                        start_row: u32,
+                        points: Vec<QpcrChartPoint>| {
+        if let Some(gene_name) = gene {
+            if !points.is_empty() {
+                let count = points.len() as u32;
+                chart_series.push(QpcrChartSeries {
+                    gene_name,
+                    ref_gene: ref_gene.to_string(),
+                    points,
+                    group_col: 2,
+                    data_start_row: start_row,
+                    data_row_count: count,
+                    source_sheet: Some("Summary_Best_Replicates".to_string()),
+                    avg_col: Some(avg_col),
+                    stdev_col: Some(stdev_col),
+                });
+            }
+        }
+    };
+
     for row in rows {
-        let best_idx = best_k_combination(&row.repeats, select_num as usize);
-        if best_idx.len() != select_num as usize {
+        if row.repeats.is_empty() {
             continue;
+        }
+        let best_idx = if row.repeats.len() <= select_num as usize {
+            (0..row.repeats.len()).collect()
+        } else {
+            best_k_combination(&row.repeats, select_num as usize)
+        };
+        if best_idx.is_empty() {
+            continue;
+        }
+
+        if current_gene.as_deref() != Some(row.gene_name.as_str()) {
+            flush_series(
+                &mut chart_series,
+                current_gene.take(),
+                current_start_row,
+                std::mem::take(&mut current_points),
+            );
+            current_gene = Some(row.gene_name.clone());
+            current_start_row = next_row;
         }
 
         let mut cells: Vec<PatchCell> = vec![cell::empty(); width];
@@ -765,10 +857,23 @@ fn build_best_replicates(rows: &[SummaryRow], select_num: u32, ref_gene: &str) -
                 ct_cell(row.target_cts[idx], row.target_filled[idx]);
         }
         sheet.push_row(cells);
+        current_points.push(QpcrChartPoint {
+            name: row.group_name.clone(),
+            avg,
+            stdev,
+        });
+        next_row += 1;
     }
 
+    flush_series(
+        &mut chart_series,
+        current_gene,
+        current_start_row,
+        current_points,
+    );
+
     finish_summary_sheet(&mut sheet);
-    sheet.build()
+    (sheet.build(), chart_series)
 }
 
 // ── Summary_Outlier_Removed ─────────────────────────────────────────────────
@@ -801,8 +906,12 @@ fn build_outlier_removed(
         // Iterative removal: each round removes the replicate with the
         // largest deviation when it exceeds outlierSd × SD, then recomputes
         // mean/SD, until nothing exceeds (or one replicate remains).
-        let n = repeat_count as usize;
-        let mut keep: Vec<usize> = (0..n).collect();
+        let row_n = row.repeats.len();
+        if row_n == 0 {
+            continue;
+        }
+        let max_n = repeat_count as usize;
+        let mut keep: Vec<usize> = (0..row_n).collect();
         let mut removed: Vec<usize> = Vec::new();
         while keep.len() > 1 {
             let kept_vals: Vec<f64> = keep.iter().map(|&i| row.repeats[i]).collect();
@@ -833,15 +942,15 @@ fn build_outlier_removed(
         let mut cells: Vec<PatchCell> = vec![cell::empty(); width];
         cells[0] = cell::text(row.gene_name.clone());
         cells[1] = cell::text(row.group_name.clone());
-        for i in 0..n {
+        for i in 0..row_n {
             if kept.contains(&i) {
                 cells[2 + i] = cell::num(row.repeats[i]); // removed stay empty
             }
         }
         let kept_vals: Vec<f64> = keep.iter().map(|&i| row.repeats[i]).collect();
         let avg = kept_vals.iter().fold(0.0, |a, b| a + b) / kept_vals.len() as f64;
-        cells[2 + n] = cell::num(avg);
-        cells[3 + n] = cell::num(sample_stdev(&kept_vals));
+        cells[2 + max_n] = cell::num(avg);
+        cells[3 + max_n] = cell::num(sample_stdev(&kept_vals));
         cells[method_col - 1] = if row.method_note.is_empty() {
             cell::text(String::new())
         } else {
@@ -851,12 +960,12 @@ fn build_outlier_removed(
                 js_number_to_string(outlier_sd)
             ))
         };
-        for i in 0..n {
+        for i in 0..row_n {
             if !kept.contains(&i) {
                 continue;
             }
             cells[method_col + i] = ct_cell(row.ref_cts[i], row.ref_filled[i]);
-            cells[method_col + repeat_count as usize + i] =
+            cells[method_col + max_n + i] =
                 ct_cell(row.target_cts[i], row.target_filled[i]);
         }
         cells[removed_col - 1] = if !removed.is_empty() {
@@ -1116,5 +1225,266 @@ mod tests {
             show(&sheet.rows[1].cells[last - 1].value),
             format!("text({})", "-")
         );
+    }
+
+    fn mixed_snapshot() -> mynx_contracts::qpcr::SheetSnapshot {
+        snapshot(vec![
+            vec![
+                Some(CellValue::Text("Num".into())),
+                Some(CellValue::Text("Group".into())),
+                Some(CellValue::Text("GAPDH".into())),
+                Some(CellValue::Text("TNF".into())),
+            ],
+            // Control: 2 replicates
+            vec![
+                Some(CellValue::Num(1.0)),
+                Some(CellValue::Text("Control".into())),
+                Some(CellValue::Num(20.0)),
+                Some(CellValue::Num(22.0)),
+            ],
+            vec![
+                Some(CellValue::Num(2.0)),
+                Some(CellValue::Text("Control".into())),
+                Some(CellValue::Num(20.0)),
+                Some(CellValue::Num(22.0)),
+            ],
+            // TreatA: 4 replicates (with an outlier in rep 1)
+            vec![
+                Some(CellValue::Num(3.0)),
+                Some(CellValue::Text("TreatA".into())),
+                Some(CellValue::Num(20.0)),
+                Some(CellValue::Num(18.0)),
+            ],
+            vec![
+                Some(CellValue::Num(4.0)),
+                Some(CellValue::Text("TreatA".into())),
+                Some(CellValue::Num(20.0)),
+                Some(CellValue::Num(21.0)),
+            ],
+            vec![
+                Some(CellValue::Num(5.0)),
+                Some(CellValue::Text("TreatA".into())),
+                Some(CellValue::Num(20.0)),
+                Some(CellValue::Num(21.0)),
+            ],
+            vec![
+                Some(CellValue::Num(6.0)),
+                Some(CellValue::Text("TreatA".into())),
+                Some(CellValue::Num(20.0)),
+                Some(CellValue::Num(21.0)),
+            ],
+        ])
+    }
+
+    #[test]
+    fn mixed_mode_handles_unequal_replicate_counts_and_qc_sheets() {
+        // Control has 2 replicates, TreatA has 4 replicates.
+        let request = CalcRequest {
+            v: WIRE_VERSION,
+            source: mixed_snapshot(),
+            repeat_count: 0, // ignored in mixed mode
+            ref_gene: "GAPDH".to_string(),
+            options: CalcOptions {
+                method: CalcMethod::ControlRelative,
+                control_group: "Control".to_string(),
+                select_num: 0,
+                outlier_sd: 1.0,
+                repeat_mode: RepeatMode::Mixed,
+            },
+            with_charts_sheet: false,
+        };
+        let result = calculate(request).expect("mixed calculate succeeds");
+
+        // Summary_All_Genes uses max replicate count (4):
+        // Gene, Group_Name, Repeat1..4, Average, Stdev, Method, GAPDH_Ct_R1..4, Target_Ct_R1..4
+        let summary = &result.patch.upsert_sheets[0];
+        assert_eq!(summary.name, "Summary_All_Genes");
+        assert_eq!(summary.rows[0].cells.len(), 17);
+        assert_eq!(show(&summary.rows[0].cells[5].value), "text(Repeat4)");
+        assert_eq!(show(&summary.rows[0].cells[6].value), "text(Average)");
+
+        // Control row: 2 replicates filled, Repeat3 & Repeat4 empty, Average = 1.0, Stdev = 0.0
+        assert_eq!(show(&summary.rows[1].cells[1].value), "text(Control)");
+        assert_eq!(show(&summary.rows[1].cells[2].value), "num(1)");
+        assert_eq!(show(&summary.rows[1].cells[3].value), "num(1)");
+        assert_eq!(show(&summary.rows[1].cells[4].value), "empty");
+        assert_eq!(show(&summary.rows[1].cells[5].value), "empty");
+        assert_eq!(show(&summary.rows[1].cells[6].value), "num(1)");
+        assert_eq!(show(&summary.rows[1].cells[7].value), "num(0)");
+        // Trailing Ct columns for Control: R1..R2 filled, R3..R4 empty
+        assert_eq!(show(&summary.rows[1].cells[9].value), "num(20)");
+        assert_eq!(show(&summary.rows[1].cells[10].value), "num(20)");
+        assert_eq!(show(&summary.rows[1].cells[11].value), "empty");
+        assert_eq!(show(&summary.rows[1].cells[13].value), "num(22)");
+        assert_eq!(show(&summary.rows[1].cells[14].value), "num(22)");
+        assert_eq!(show(&summary.rows[1].cells[15].value), "empty");
+
+        // TreatA row: 4 replicates filled
+        assert_eq!(show(&summary.rows[2].cells[1].value), "text(TreatA)");
+        assert_eq!(show(&summary.rows[2].cells[2].value), "num(16)");
+        assert_eq!(show(&summary.rows[2].cells[3].value), "num(2)");
+        assert_eq!(show(&summary.rows[2].cells[4].value), "num(2)");
+        assert_eq!(show(&summary.rows[2].cells[5].value), "num(2)");
+
+        // Summary_Outlier_Removed: does not panic on 2-rep Control, removes R1 from TreatA
+        let outlier = result
+            .patch
+            .upsert_sheets
+            .iter()
+            .find(|sheet| sheet.name == "Summary_Outlier_Removed")
+            .expect("Summary_Outlier_Removed generated");
+        let last = outlier.rows[0].cells.len();
+        assert_eq!(show(&outlier.rows[1].cells[last - 1].value), "text(-)");
+        assert_eq!(show(&outlier.rows[2].cells[last - 1].value), "text(R1)");
+        assert_eq!(show(&outlier.rows[2].cells[6].value), "num(2)");
+        assert_eq!(show(&outlier.rows[2].cells[7].value), "num(0)");
+    }
+
+    #[test]
+    fn mixed_mode_best_replicates_keeps_smaller_groups_and_validates_max() {
+        let request = CalcRequest {
+            v: WIRE_VERSION,
+            source: mixed_snapshot(),
+            repeat_count: 1,
+            ref_gene: "GAPDH".to_string(),
+            options: CalcOptions {
+                method: CalcMethod::RefNormalized,
+                control_group: String::new(),
+                select_num: 3,
+                outlier_sd: 0.0,
+                repeat_mode: RepeatMode::Mixed,
+            },
+            with_charts_sheet: false,
+        };
+        let result = calculate(request).expect("mixed best replicates succeeds");
+        let best = result
+            .patch
+            .upsert_sheets
+            .iter()
+            .find(|sheet| sheet.name == "Summary_Best_Replicates")
+            .expect("Summary_Best_Replicates generated");
+        // Control (2 reps) is kept with Repeat3 empty; TreatA (4 reps) picks best 3 ([1, 2, 3]).
+        assert_eq!(best.rows.len(), 3);
+        assert_eq!(show(&best.rows[1].cells[1].value), "text(Control)");
+        assert_eq!(show(&best.rows[1].cells[4].value), "empty");
+        assert_eq!(show(&best.rows[2].cells[1].value), "text(TreatA)");
+        assert_eq!(show(&best.rows[2].cells[5].value), "num(0.5)");
+
+        // summary_chart_series drives Charts_All_Genes from Summary_Best_Replicates,
+        // while chart_series keeps all-replicate tables on each gene sheet.
+        let summary_series = result
+            .summary_chart_series
+            .as_ref()
+            .expect("summary_chart_series populated");
+        assert_eq!(summary_series.len(), 1);
+        assert_eq!(summary_series[0].gene_name, "TNF");
+        assert_eq!(
+            summary_series[0].source_sheet.as_deref(),
+            Some("Summary_Best_Replicates")
+        );
+        assert_eq!(summary_series[0].group_col, 2);
+        assert_eq!(summary_series[0].avg_col, Some(6));
+        assert_eq!(summary_series[0].stdev_col, Some(7));
+        assert_eq!(summary_series[0].data_start_row, 2);
+        assert_eq!(summary_series[0].points.len(), 2);
+        assert_eq!(summary_series[0].points[1].avg, 0.5);
+        assert_eq!(summary_series[0].points[1].stdev, 0.0);
+        // Gene sheet chart_series still keeps all 4 replicates for TreatA.
+        assert_eq!(result.chart_series[0].source_sheet, None);
+        assert!(result.chart_series[0].points[1].avg > 0.5);
+
+        // select_num > max_repeat_count (5 > 4) still returns validation error.
+        let err = calculate(CalcRequest {
+            v: WIRE_VERSION,
+            source: mixed_snapshot(),
+            repeat_count: 1,
+            ref_gene: "GAPDH".to_string(),
+            options: CalcOptions {
+                select_num: 5,
+                repeat_mode: RepeatMode::Mixed,
+                ..CalcOptions::default()
+            },
+            with_charts_sheet: false,
+        })
+        .unwrap_err();
+        assert_eq!(err.message, "择优重复数 5 不能大于重复次数 4");
+    }
+
+    #[test]
+    fn mixed_mode_rejects_empty_groups_and_skips_invalid_group() {
+        let empty = snapshot(vec![vec![
+            Some(CellValue::Text("Num".into())),
+            Some(CellValue::Text("Group".into())),
+            Some(CellValue::Text("GAPDH".into())),
+            Some(CellValue::Text("TNF".into())),
+        ]]);
+        let err = calculate(CalcRequest {
+            v: WIRE_VERSION,
+            source: empty,
+            repeat_count: 0,
+            ref_gene: "GAPDH".to_string(),
+            options: CalcOptions {
+                repeat_mode: RepeatMode::Mixed,
+                ..CalcOptions::default()
+            },
+            with_charts_sheet: false,
+        })
+        .unwrap_err();
+        assert_eq!(err.message, "Transformed Data 中未找到有效的分组重复数据");
+
+        // Group A (2 reps) has one invalid cell, Group B (3 reps) is complete.
+        let partial = snapshot(vec![
+            vec![
+                Some(CellValue::Text("Num".into())),
+                Some(CellValue::Text("Group".into())),
+                Some(CellValue::Text("GAPDH".into())),
+                Some(CellValue::Text("TNF".into())),
+            ],
+            vec![
+                Some(CellValue::Num(1.0)),
+                Some(CellValue::Text("A".into())),
+                Some(CellValue::Num(20.0)),
+                Some(CellValue::Num(24.0)),
+            ],
+            vec![
+                Some(CellValue::Num(2.0)),
+                Some(CellValue::Text("A".into())),
+                Some(CellValue::Num(20.0)),
+                Some(CellValue::Text("bad".into())),
+            ],
+            vec![
+                Some(CellValue::Num(3.0)),
+                Some(CellValue::Text("B".into())),
+                Some(CellValue::Num(20.0)),
+                Some(CellValue::Num(22.0)),
+            ],
+            vec![
+                Some(CellValue::Num(4.0)),
+                Some(CellValue::Text("B".into())),
+                Some(CellValue::Num(20.0)),
+                Some(CellValue::Num(22.0)),
+            ],
+            vec![
+                Some(CellValue::Num(5.0)),
+                Some(CellValue::Text("B".into())),
+                Some(CellValue::Num(20.0)),
+                Some(CellValue::Num(22.0)),
+            ],
+        ]);
+        let result = calculate(CalcRequest {
+            v: WIRE_VERSION,
+            source: partial,
+            repeat_count: 0,
+            ref_gene: "GAPDH".to_string(),
+            options: CalcOptions {
+                repeat_mode: RepeatMode::Mixed,
+                ..CalcOptions::default()
+            },
+            with_charts_sheet: false,
+        })
+        .expect("mixed calculate succeeds");
+        let summary = &result.patch.upsert_sheets[0];
+        assert_eq!(summary.rows.len(), 2);
+        assert_eq!(show(&summary.rows[1].cells[1].value), "text(B)");
     }
 }

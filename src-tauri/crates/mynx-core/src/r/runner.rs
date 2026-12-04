@@ -114,7 +114,12 @@ fn build_windows_script(
             q(tmp_target_params),
             q(params_path)
         ));
-        lines.push(format!("& {} {} {}", q(rscript), q(script_path), q(tmp_runner_params)));
+        lines.push(format!(
+            "& {} {} {}",
+            q(rscript),
+            q(script_path),
+            q(tmp_runner_params)
+        ));
         lines.push("$exitCode = $LASTEXITCODE".to_string());
         lines.push("if ($exitCode -eq 0) {".to_string());
         lines.push(format!(
@@ -249,7 +254,11 @@ pub async fn run_engine(
         map.insert(
             "steps".to_string(),
             serde_json::Value::Array(
-                steps.iter().cloned().map(serde_json::Value::String).collect(),
+                steps
+                    .iter()
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect(),
             ),
         );
     }
@@ -266,17 +275,16 @@ pub async fn run_engine(
     // params.json is written to the temp directory first, then the wrapper
     // shell copies it to the target (bypassing any scope restrictions);
     // Rscript always reads the temp file.
-    let tmp_runner_params =
-        join_path(&[&tmp_dir, &format!("mynx_rnaseq_runner_{task_id}.json")]);
+    let tmp_runner_params = join_path(&[&tmp_dir, &format!("mynx_rnaseq_runner_{task_id}.json")]);
     let tmp_target_params = if staging {
         join_path(&[&tmp_dir, &format!("mynx_rnaseq_target_{task_id}.json")])
     } else {
         tmp_runner_params.clone()
     };
-    let runner_json = serde_json::to_string_pretty(&runner_params)
-        .unwrap_or_else(|_| "{}".to_string());
-    let target_json = serde_json::to_string_pretty(&target_params)
-        .unwrap_or_else(|_| "{}".to_string());
+    let runner_json =
+        serde_json::to_string_pretty(&runner_params).unwrap_or_else(|_| "{}".to_string());
+    let target_json =
+        serde_json::to_string_pretty(&target_params).unwrap_or_else(|_| "{}".to_string());
     if let Err(err) = tokio::fs::write(&tmp_runner_params, runner_json.as_bytes()).await {
         log(LogLevel::Error, format!("启动失败: {err}"));
         return result;
@@ -394,9 +402,8 @@ pub async fn run_script(
     proc::run_streamed_shell(&script, token, &sink, Some(CANCEL_NOTE)).await
 }
 
-/// qPCR plot runner orchestration (port of qpcr-plot-runner.ts): copy the
-/// workbook to an ASCII temp path, write the config JSON beside it, run
-/// qpcr_plot_runner.R, clean up temp files and classify the result.
+/// Run the legacy workbook or normalized expression pipeline. Previews
+/// stay in temporary storage and enhanced exports publish together on success.
 pub async fn run_qpcr_plot(
     rscript: &str,
     script_path: &str,
@@ -404,33 +411,7 @@ pub async fn run_qpcr_plot(
     log: LogSink,
     token: &CancellationToken,
 ) -> mynx_contracts::qpcr::QpcrPlotRunResult {
-    
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let tmp = std::env::temp_dir();
-    let params_path = tmp.join(format!("mynx_qpcr_plot_{timestamp}.json"));
-    let input_copy = tmp.join(format!("mynx_qpcr_input_{timestamp}.xlsx"));
-
-    let result =
-        run_qpcr_plot_inner(rscript, script_path, config, &params_path, &input_copy, log, token)
-            .await;
-
-    let _ = tokio::fs::remove_file(&params_path).await;
-    let _ = tokio::fs::remove_file(&input_copy).await;
-    result
-}
-
-async fn run_qpcr_plot_inner(
-    rscript: &str,
-    script_path: &str,
-    config: &mynx_contracts::qpcr::QpcrPlotRunConfig,
-    params_path: &std::path::Path,
-    input_copy: &std::path::Path,
-    log: LogSink,
-    token: &CancellationToken,
-) -> mynx_contracts::qpcr::QpcrPlotRunResult {
+    use base64::Engine as _;
     use mynx_contracts::qpcr::QpcrPlotRunResult;
     let failed = |error: String| QpcrPlotRunResult {
         v: WIRE_VERSION,
@@ -440,83 +421,130 @@ async fn run_qpcr_plot_inner(
         statistics_file: None,
         error: Some(error),
         cancelled: false,
+        preview: None,
     };
-
-    // Always copy the workbook to the ASCII temp path (legacy behavior:
-    // readFile + writeFile unconditionally, config.filePath repointed).
-    if let Err(error) = tokio::fs::copy(&config.file_path, input_copy).await {
-        return failed(format!("读取输入文件失败: {error}"));
-    }
-
-    // Config JSON with filePath repointed to the ASCII copy.
-    let mut config_value = match serde_json::to_value(config) {
-        Ok(value) => value,
-        Err(error) => return failed(format!("序列化配置失败: {error}")),
+    let cancelled = || QpcrPlotRunResult {
+        cancelled: true,
+        ..failed("QPCR_PLOT_CANCELLED".into())
     };
-    if let Some(obj) = config_value.as_object_mut() {
-        obj.insert(
-            "filePath".to_string(),
-            serde_json::Value::String(input_copy.to_string_lossy().into_owned()),
-        );
+    let temp = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => return failed(error.to_string()),
+    };
+    let mut staged = config.clone();
+    if config.expression.is_none() {
+        let extension = std::path::Path::new(&config.file_path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("xlsx");
+        let input = temp.path().join(format!("input.{extension}"));
+        if let Err(error) = tokio::fs::copy(&config.file_path, &input).await {
+            return failed(format!("读取输入文件失败: {error}"));
+        }
+        staged.file_path = input.to_string_lossy().into_owned();
     }
-    if let Err(error) = std::fs::File::create(params_path)
-        .and_then(|mut file| {
-            
-            serde_json::to_writer_pretty(&mut file, &config_value)
-                .map_err(std::io::Error::other)
-        })
-    {
-        return failed(format!("写入临时配置失败: {error}"));
-    }
-
-    let exit = run_script(
-        rscript,
-        script_path,
-        &params_path.to_string_lossy(),
-        log,
-        token,
-    )
-    .await;
-    if token.is_cancelled() {
-        return QpcrPlotRunResult {
-            v: WIRE_VERSION,
-            ok: false,
-            output_dir: None,
-            files: vec![],
-            statistics_file: None,
-            error: Some("QPCR_PLOT_CANCELLED".to_string()),
-            cancelled: true,
-        };
-    }
-    if exit.code != 0 {
-        let stderr = exit.stderr.trim();
-        let failure_note = if stderr.is_empty() {
-            "R 未能生成 qPCR 图表".to_string()
-        } else {
-            stderr.to_string()
-        };
-        return failed(failure_note);
-    }
-
-    let statistics_file = if config.kind == "bar" {
-        let sig = if config.sig_file.trim().is_empty() {
-            "statistical_analysis_summary.csv"
-        } else {
-            config.sig_file.trim()
-        };
-        Some(join_path(&[&config.output_dir, sig]))
+    let preview = config.preview_gene.is_some();
+    let enhanced_export = config.bar_options.is_some() && !preview;
+    let export_stage = if enhanced_export {
+        match tempfile::Builder::new()
+            .prefix(".qpcr-")
+            .tempdir_in(&config.output_dir)
+        {
+            Ok(dir) => Some(dir),
+            Err(error) => return failed(error.to_string()),
+        }
     } else {
         None
     };
-    QpcrPlotRunResult {
+    if preview {
+        staged.output_dir = temp.path().to_string_lossy().into_owned();
+    } else if let Some(dir) = &export_stage {
+        staged.output_dir = dir.path().to_string_lossy().into_owned();
+    }
+    let params = temp.path().join("params.json");
+    if let Err(error) = std::fs::File::create(&params)
+        .and_then(|file| serde_json::to_writer(file, &staged).map_err(std::io::Error::other))
+    {
+        return failed(format!("写入临时配置失败: {error}"));
+    }
+    if token.is_cancelled() {
+        return cancelled();
+    }
+    let exit = run_script(rscript, script_path, &params.to_string_lossy(), log, token).await;
+    if token.is_cancelled() {
+        return cancelled();
+    }
+    if exit.code != 0 {
+        return failed(if exit.stderr.trim().is_empty() {
+            "R 未能生成 qPCR 图表".into()
+        } else {
+            exit.stderr.trim().into()
+        });
+    }
+    let mut result = QpcrPlotRunResult {
         v: WIRE_VERSION,
         ok: true,
-        output_dir: Some(config.output_dir.clone()),
+        output_dir: None,
         files: vec![],
-        statistics_file,
+        statistics_file: None,
         error: None,
         cancelled: false,
+        preview: None,
+    };
+    if preview {
+        match tokio::fs::read(temp.path().join("preview.png")).await {
+            Ok(bytes) => {
+                result.preview = Some(format!(
+                    "data:image/png;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                ))
+            }
+            Err(error) => return failed(error.to_string()),
+        }
+    } else if let Some(dir) = export_stage {
+        let suffix = dir.path().file_name().unwrap_or_default().to_string_lossy();
+        let final_dir = std::path::Path::new(&config.output_dir).join(format!(
+            "qpcr-plots-{}",
+            suffix.trim_start_matches(".qpcr-")
+        ));
+        let files = match std::fs::read_dir(dir.path()).and_then(|entries| {
+            entries
+                .map(|entry| entry.map(|item| item.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()
+        }) {
+            Ok(files) => files,
+            Err(error) => return failed(error.to_string()),
+        };
+        if !files.iter().any(|name| name == "statistical_report.xlsx") {
+            return failed("绘图统计报告未成功生成。".into());
+        }
+        if let Err(error) = std::fs::rename(dir.path(), &final_dir) {
+            return failed(error.to_string());
+        }
+        result.output_dir = Some(final_dir.to_string_lossy().into_owned());
+        result.statistics_file = Some(
+            final_dir
+                .join("statistical_report.xlsx")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        result.files = files
+            .into_iter()
+            .map(|name| final_dir.join(name).to_string_lossy().into_owned())
+            .collect();
+        result.files.sort();
+    } else {
+        result.output_dir = Some(config.output_dir.clone());
+        if config.kind == "bar" {
+            let sig = if config.sig_file.trim().is_empty() {
+                "statistical_analysis_summary.csv"
+            } else {
+                config.sig_file.trim()
+            };
+            result.statistics_file = Some(join_path(&[&config.output_dir, sig]));
+        }
     }
+    result
 }
 
 #[cfg(test)]
@@ -554,8 +582,9 @@ mod tests {
         assert!(script.contains(
             "Copy-Item -LiteralPath 'C:/out/run' -Destination 'C:/t/stage' -Recurse -Force"
         ));
-        assert!(script
-            .contains("[System.IO.Directory]::CreateDirectory('C:/t/stage/run') | Out-Null"));
+        assert!(
+            script.contains("[System.IO.Directory]::CreateDirectory('C:/t/stage/run') | Out-Null")
+        );
         assert!(script.contains(
             "Copy-Item -LiteralPath 'C:/t/target.json' -Destination 'C:/out/run/prepared/params.json' -Force"
         ));

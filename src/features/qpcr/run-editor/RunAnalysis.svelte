@@ -8,6 +8,7 @@
   import type { QpcrExperimentDocument } from "../../../lib/contracts/generated/qpcr_run/QpcrExperimentDocument.js";
   import { qpcrCalculateExperiment, qpcrCalculateRun, qpcrInjectCharts, workerRenderWorkbook, writeFileBytes } from "../client.js";
   import { qpcrRunAnalysisRecord } from "../analysis-template.js";
+  import { setCalculatedPlot } from "../plot-data.svelte.js";
   import { baseName, qpcr } from "../state.svelte";
   import { targetFor, wellLabel } from "./state.svelte.js";
 
@@ -90,7 +91,11 @@
             ? await qpcrCalculateRun(request.document, request.channel, request.referenceGene, request.controlGroup, request.referenceChannel)
             : null;
         if (!value) throw new Error("No qPCR run is available for analysis.");
-        if (active) completed = { input: request, value, calculatedAt: new Date().toISOString() };
+        if (active) {
+          completed = { input: request, value, calculatedAt: new Date().toISOString() };
+          void setCalculatedPlot(value.result.patch, request.referenceGene, "control-relative",
+            request.documents[0]?.metadata.sourceFile ?? "", false);
+        }
       } catch (error) {
         if (active) failed = { input: request, message: error instanceof Error ? error.message : String(error) };
       }
@@ -131,6 +136,7 @@
         v: result.v,
         filePath: path,
         series: result.chartSeries,
+        ...(result.summaryChartSeries ? { summarySeries: result.summaryChartSeries } : {}),
         repeatCount,
         colorHex: qpcr.chartColor,
         method: "control-relative",

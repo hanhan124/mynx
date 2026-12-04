@@ -108,10 +108,19 @@ pub fn audit(request: QpcrAuditRequest) -> Result<QpcrAuditResult, MynxError> {
             record_issue(&mut result, row);
             continue;
         }
+        let value = source.cell(row, ct as u32 + 1).0;
+        if let CellValue::Text(ct_text) = value {
+            if gene.eq_ignore_ascii_case(headers[target].trim())
+                && sample_name.eq_ignore_ascii_case(headers[sample].trim())
+                && ct_text.trim().eq_ignore_ascii_case(headers[ct].trim())
+            {
+                result.skipped_rows += 1;
+                continue;
+            }
+        }
         result.accepted_rows += 1;
         samples.insert(sample_name.clone());
         genes.insert(gene.clone());
-        let value = source.cell(row, ct as u32 + 1).0;
         let valid = match value {
             CellValue::Num(_) => true,
             CellValue::Text(s) => !js_parse_float(s).is_nan(),

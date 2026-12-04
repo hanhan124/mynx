@@ -97,6 +97,7 @@ fn calc_options_from(value: &Value) -> CalcOptions {
         control_group: value["controlGroup"].as_str().unwrap_or("").to_string(),
         select_num: value["selectNum"].as_u64().unwrap_or(0) as u32,
         outlier_sd: value["outlierSd"].as_f64().unwrap_or(0.0),
+        ..CalcOptions::default()
     }
 }
 

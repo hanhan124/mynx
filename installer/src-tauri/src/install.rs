@@ -808,17 +808,25 @@ fn is_update_launch_args(args: impl IntoIterator<Item = String>) -> bool {
     })
 }
 
+fn default_install_path_from(program_files: Option<&Path>) -> PathBuf {
+    let root = program_files
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new(r"C:\Program Files"));
+    root.join("Mynx")
+}
+
+pub fn default_install_path() -> PathBuf {
+    let program_files = std::env::var_os("ProgramFiles");
+    default_install_path_from(program_files.as_deref().map(Path::new))
+}
+
 /// 静默升级:沿用已安装路径与快捷方式,装完自动启动新版。
 /// 没有历史安装信息时按默认路径全新安装。
 pub fn silent_update() -> Result<(), String> {
     let (installed_path, _installed_version) = read_install_info().unwrap_or((None, None));
     let dir = installed_path
         .filter(|p| Path::new(p).exists())
-        .unwrap_or_else(|| {
-            let program_files =
-                std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
-            format!(r"{}\Mynx", program_files)
-        });
+        .unwrap_or_else(|| default_install_path().to_string_lossy().into_owned());
     // 快捷方式沿用现状:之前创建过就保持,没创建过就不新增
     let desktop = dirs::desktop_dir()
         .map(|d| d.join("Mynx.lnk").exists())
@@ -1028,6 +1036,26 @@ fn schedule_uninstall_cleanup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_install_path_stays_under_program_files_not_desktop() {
+        for program_files in [
+            r"C:\Program Files",
+            r"D:\Program Files",
+            r"C:\Program Files (x86)",
+        ] {
+            let path = default_install_path_from(Some(Path::new(program_files)));
+            assert_eq!(path.parent(), Some(Path::new(program_files)));
+            assert_eq!(path.file_name(), Some(std::ffi::OsStr::new("Mynx")));
+            assert!(!path.starts_with(Path::new(r"C:\Users\Han\Desktop")));
+        }
+
+        for missing_root in [None, Some(Path::new(""))] {
+            let path = default_install_path_from(missing_root);
+            assert_eq!(path, PathBuf::from(r"C:\Program Files\Mynx"));
+            assert!(!path.starts_with(Path::new(r"C:\Users\Han\Desktop")));
+        }
+    }
 
     #[test]
     fn recognizes_tauri_updater_passive_launch_arguments() {

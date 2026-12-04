@@ -163,7 +163,7 @@
     "os:default",
     "process:allow-restart",
     {
-      "comment": "http: chat streaming / model list / web search through user-configured OpenAI-compatible APIs (CORS is enforced by WebView2 for direct fetches).",
+      "comment": "http: chat APIs, IP weather location, and weather forecasts through the Rust HTTP client; desktop requests bypass WebView CORS.",
       "identifier": "http:default",
       "allow": [
         { "url": "https://**" },

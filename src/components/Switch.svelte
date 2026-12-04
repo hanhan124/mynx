@@ -11,6 +11,7 @@
     onchange,
     disabled = false,
     title,
+    descriptionId,
     class: className = "",
   }: {
     checked: boolean;
@@ -19,6 +20,7 @@
     onchange: (next: boolean) => void;
     disabled?: boolean;
     title?: string;
+    descriptionId?: string;
     class?: string;
   } = $props();
 </script>
@@ -29,6 +31,7 @@
   class="mynx-switch {className}"
   aria-checked={checked}
   aria-label={label}
+  aria-describedby={descriptionId}
   {title}
   {disabled}
   onclick={() => onchange(!checked)}

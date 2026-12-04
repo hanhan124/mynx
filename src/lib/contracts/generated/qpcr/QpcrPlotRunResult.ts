@@ -3,4 +3,4 @@
 /**
  * Result payload of `qpcr_plot_run` (mirrors legacy QpcrPlotRunResult).
  */
-export type QpcrPlotRunResult = { v: number, ok: boolean, outputDir: string | null, files: Array<string>, statisticsFile: string | null, error: string | null, cancelled: boolean, };
+export type QpcrPlotRunResult = { v: number, ok: boolean, outputDir: string | null, files: Array<string>, statisticsFile: string | null, error: string | null, cancelled: boolean, preview?: string, };

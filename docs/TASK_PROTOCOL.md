@@ -63,11 +63,14 @@ ok, failed, totalInput, totalOutput, watermarkApplied }`。
 | qpcr_parse_run_file | 用户选取的本地路径和运行索引 → RunDocument |
 | qpcr_preview_run_table / qpcr_import_mapped_table | 表格与工作表 → RunTablePreview；表格和手动列映射 → RunDocument |
 | qpcr_resize_plate / qpcr_apply_plate_template | 切换 96/384 孔板、应用带版本号的 JSON 板图模板 |
-| qpcr_plot_run | QpcrPlotRunConfig → QpcrPlotRunResult；日志 Channel<LogLine>；任务化可取消；错误哨兵 QPCR_PLOT_CANCELLED |
+| qpcr_plot_import | Excel/CSV 路径及可选工作表 → PlotExpressionData。Rust 解析行、保留标识并补算缺失汇总值 |
+| qpcr_plot_from_summary | 当前计算产生的 Summary_All_Genes SheetPatch → PlotExpressionData |
+| qpcr_plot_run | QpcrPlotRunConfig → QpcrPlotRunResult；日志 Channel<LogLine>；任务化可取消；错误哨兵 QPCR_PLOT_CANCELLED；实时预览返回 PNG 数据 URL，正式柱状图导出返回本次结果目录、文件及报告路径 |
 
 qPCR Excel 流程：前端 ExcelJS 兼容 worker 提取 SheetSnapshot（值 + 黄色填补
 标记）→ Rust 计算返回 WorkbookPatch → worker 哑渲染写回并保存。数学与输出
 结构 100% 来自 Rust（golden fixture 对比锁定行为）。
+汇总表柱状图中 Repeat 是观测来源；含 Repeat 时以其重算柱高和均值 ± SD/SEM 误差棒（在表达量下限 0 截断），导出报告核对输入 Average/Stdev。用户确认 Repeat 是相互独立且未配对的生物学样本后才执行推断统计；来源未知时只绘图和描述统计。统计默认在 log2 表达量尺度；自动的所有组两两比较在至少三组且每组均有至少两个有效 Repeat 时使用经典单因素 ANOVA + Tukey HSD，两组及计划比较使用 Welch t 检验。经典 ANOVA + Tukey 需近似正态残差和方差齐性，软件不自动检查。比较对与基因级总体检验分别校正 P 值。总体检验任一组有效 Repeat 少于 2 个时不执行并说明原因。Summary-only 没有样本量，不能组间检验；log2 模式遇到零值将标记为不可检验。当前统计按独立组处理，不支持配对/重复测量。改变统计实现时执行 `npm run test:qpcr:plot`，并同步 `installer/src-tauri/resources/r/qpcr_plot_runner.R`。
 自定义组名由 worker 写回 `Transformed Data`；同时创建或更新 `Group Mapping`
 工作表记录原始组名与当前自定义组名，不改变计算读取的 `Transformed Data` 列结构。
 

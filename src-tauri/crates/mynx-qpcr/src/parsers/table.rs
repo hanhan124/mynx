@@ -23,12 +23,12 @@ const MAX_ROWS: usize = 300_000;
 const MAX_COLUMNS: usize = 512;
 const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
-type Rows = Vec<Vec<String>>;
+pub(super) type Rows = Vec<Vec<String>>;
 
-struct InputTable {
-    sheets: Vec<String>,
-    sheet: String,
-    rows: Rows,
+pub(super) struct InputTable {
+    pub sheets: Vec<String>,
+    pub sheet: String,
+    pub rows: Rows,
 }
 
 pub fn parse_table(path: &str) -> Result<RunDocument, MynxError> {
@@ -381,6 +381,14 @@ fn is_missing_cq(text: &str) -> bool {
 }
 
 fn read_table(path: &str, sheet: Option<&str>) -> Result<InputTable, MynxError> {
+    read_table_matching(path, sheet, |rows| suggest_mapping(rows).is_some())
+}
+
+pub(super) fn read_table_matching(
+    path: &str,
+    sheet: Option<&str>,
+    matches: impl Fn(&InputTable) -> bool,
+) -> Result<InputTable, MynxError> {
     let size = fs::metadata(path)
         .map_err(|error| MynxError::io(error.to_string()))?
         .len();
@@ -415,7 +423,7 @@ fn read_table(path: &str, sheet: Option<&str>) -> Result<InputTable, MynxError> 
                         .map(|row| row.iter().map(cell_text).collect())
                         .collect(),
                 };
-                if sheet.is_some() || suggest_mapping(&table).is_some() {
+                if sheet.is_some() || matches(&table) {
                     return Ok(table);
                 }
                 first.get_or_insert(table);

@@ -2,8 +2,9 @@
 //! runner orchestration (port of qpcr-plot-runner.ts).
 
 use mynx_contracts::qpcr::{
-    CalcRequest, CalcResult, ChartInjectionRequest, QpcrAuditRequest, QpcrAuditResult,
-    QpcrPlotRunConfig, QpcrPlotRunResult, TransformRequest, TransformResult,
+    CalcRequest, CalcResult, ChartInjectionRequest, PlotExpressionData, QpcrAuditRequest,
+    QpcrAuditResult, QpcrPlotRunConfig, QpcrPlotRunResult, SheetPatch, TransformRequest,
+    TransformResult,
 };
 use mynx_contracts::task::{LogLine, MynxError, TaskKind};
 use mynx_contracts::WIRE_VERSION;
@@ -62,6 +63,25 @@ pub async fn qpcr_inject_charts(request: ChartInjectionRequest) -> Result<bool, 
     join.await.map_err(|e| MynxError::internal(e.to_string()))?
 }
 
+#[tauri::command]
+pub async fn qpcr_plot_import(
+    path: String,
+    sheet: Option<String>,
+) -> Result<PlotExpressionData, MynxError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        mynx_qpcr::import_expression(&path, sheet.as_deref())
+    })
+    .await
+    .map_err(|error| MynxError::internal(error.to_string()))?
+}
+
+#[tauri::command]
+pub async fn qpcr_plot_from_summary(summary: SheetPatch) -> Result<PlotExpressionData, MynxError> {
+    tauri::async_runtime::spawn_blocking(move || mynx_qpcr::patch_expression(summary))
+        .await
+        .map_err(|error| MynxError::internal(error.to_string()))?
+}
+
 /// Run qpcr_plot_runner.R. Streams log lines through the channel; returns
 /// the final result (frontend keeps the invoke promise). Cancel via
 /// tasks_cancel with the returned job id.
@@ -72,10 +92,10 @@ pub async fn qpcr_plot_run(
     config: QpcrPlotRunConfig,
     on_log: Channel<LogLine>,
 ) -> Result<QpcrPlotRunResult, MynxError> {
-    if config.file_path.trim().is_empty() {
+    if config.expression.is_none() && config.file_path.trim().is_empty() {
         return Err(MynxError::validation("请先选择 qPCR 数据文件。"));
     }
-    if config.output_dir.trim().is_empty() {
+    if config.preview_gene.is_none() && config.output_dir.trim().is_empty() {
         return Err(MynxError::validation("请先选择输出文件夹。"));
     }
     let app_state = state.inner().clone();
@@ -85,6 +105,14 @@ pub async fn qpcr_plot_run(
             "尚未安装 R，请先安装 R 后再运行 qPCR 绘图。",
         ));
     }
+
+    // Resolve the runner script from the resource directory.
+    let resource_dir = app
+        .path()
+        .resource_dir()
+        .map_err(|e| MynxError::io(e.to_string()))?;
+    let script_path = resource_dir.join("r").join("qpcr_plot_runner.R");
+    let script_path = script_path.to_string_lossy().into_owned();
 
     let job = app_state.jobs.start(TaskKind::QpcrPlot, "qPCR 绘图");
     let token = job.token.clone();
@@ -98,16 +126,6 @@ pub async fn qpcr_plot_run(
         };
         let _ = on_log.send(line);
     });
-    let _ = &app;
-
-    // Resolve the runner script from the resource directory.
-    let resource_dir = app
-        .path()
-        .resource_dir()
-        .map_err(|e| MynxError::io(e.to_string()))?;
-    let script_path = resource_dir.join("r").join("qpcr_plot_runner.R");
-    let script_path = script_path.to_string_lossy().into_owned();
-
     let result =
         mynx_core::r::runner::run_qpcr_plot(&rscript, &script_path, &config, log_sink, &token)
             .await;
@@ -117,7 +135,7 @@ pub async fn qpcr_plot_run(
         r if r.cancelled => job.mark_cancelled(),
         r => job.fail(r.error.clone().unwrap_or_default()),
     }
-    if result.ok {
+    if result.ok && config.preview_gene.is_none() {
         if let Some(dir) = &result.output_dir {
             app_state.settings.touch_project(dir, "qpcrPlot");
         }

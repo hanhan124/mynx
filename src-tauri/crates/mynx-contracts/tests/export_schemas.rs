@@ -4,6 +4,9 @@
 
 use mynx_contracts::charts::ChartRunEvent;
 use mynx_contracts::image::ConvertEvent;
+use mynx_contracts::qpcr::{
+    PlotExpressionData, QpcrAdjustmentScope, QpcrBarOptions, QpcrPlotRunResult, QpcrStatScale,
+};
 use mynx_contracts::qpcr_run::{
     QcReport, QpcrExperimentDocument, RunCalculation, RunDocument, RunPlateTemplate,
     RunTableMapping,
@@ -65,7 +68,10 @@ fn export_json_schemas() {
                 vec![
                     ("rnaseqConfig", schema_value::<RnaSeqConfig>()),
                     ("settingsDoc", schema_value::<SettingsDoc>()),
-                    ("qpcrExperimentDocument", schema_value::<QpcrExperimentDocument>()),
+                    (
+                        "qpcrExperimentDocument",
+                        schema_value::<QpcrExperimentDocument>(),
+                    ),
                     ("runPlateTemplate", schema_value::<RunPlateTemplate>()),
                     ("runTableMapping", schema_value::<RunTableMapping>()),
                 ],
@@ -78,6 +84,11 @@ fn export_json_schemas() {
                     ("runDocument", schema_value::<RunDocument>()),
                     ("qcReport", schema_value::<QcReport>()),
                     ("runCalculation", schema_value::<RunCalculation>()),
+                    ("plotExpressionData", schema_value::<PlotExpressionData>()),
+                    ("qpcrBarOptions", schema_value::<QpcrBarOptions>()),
+                    ("qpcrStatScale", schema_value::<QpcrStatScale>()),
+                    ("qpcrAdjustmentScope", schema_value::<QpcrAdjustmentScope>()),
+                    ("qpcrPlotRunResult", schema_value::<QpcrPlotRunResult>()),
                 ],
             );
         })

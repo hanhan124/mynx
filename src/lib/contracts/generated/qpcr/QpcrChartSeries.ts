@@ -10,6 +10,19 @@ export type QpcrChartSeries = { geneName: string, refGene: string,
  */
 points: Array<QpcrChartPoint>, 
 /**
- * 1-based column of the Group_Name header inside the gene sheet.
+ * 1-based column of the Group_Name header inside the source sheet.
  */
-groupCol: number, dataStartRow: number, dataRowCount: number, };
+groupCol: number, dataStartRow: number, dataRowCount: number, 
+/**
+ * Worksheet holding the plotted table when different from `gene_name`
+ * (e.g. `Summary_Best_Replicates` for `Charts_All_Genes`).
+ */
+sourceSheet?: string, 
+/**
+ * 1-based column of the Average header when not `group_col + 1`.
+ */
+avgCol?: number, 
+/**
+ * 1-based column of the Stdev header when not `group_col + 2`.
+ */
+stdevCol?: number, };

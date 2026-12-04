@@ -2358,7 +2358,7 @@ html[data-theme="graphite"] {
   }
 
   html[data-ui-style][data-theme="graphite"] .mynx-input {
-    background: rgb(255 255 255 / 6%);
+    background-color: rgb(255 255 255 / 6%);
     box-shadow: inset 0 0 0 0.5px rgb(255 255 255 / 16%);
   }
 

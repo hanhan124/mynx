@@ -46,6 +46,7 @@ control-relative + 错误文案）；Excel 原生图表 XML 与 legacy 输出逐
 ### 输入
 
 - Excel 工作簿，读取逻辑位于 `src/lib/excel-io.ts`
+- qPCR 页可下载长表导入模板，含 `Target` / `Sample` / `Cq` 示例页和说明页；`Sample` 在旧工作簿路径中表示组名，重复值按行顺序配对
 - 用户选择文件和工作表
 - 已转换工作簿可被重新打开并自动检测基因名
 - 转换阶段使用原始工作表，生成或更新 `Transformed Data`
@@ -77,26 +78,37 @@ control-relative + 错误文案）；Excel 原生图表 XML 与 legacy 输出逐
 
 ### qPCR R 绘图
 
-- 运行器为 `src/lib/qpcr-plot-runner.ts` 和 `src-tauri/r/qpcr_plot_runner.R`
+- 运行器为 `src-tauri/crates/mynx-core/src/r/runner.rs` 和 `src-tauri/r/qpcr_plot_runner.R`
 - 支持 PNG、SVG、PDF
 - 支持柱状图、热图、误差棒、原始点、显著性统计、控制组、p 值校正、标签和热图聚类
 - 支持批量模式、输出目录、统计 CSV 和安装缺失依赖入口
 - Windows 非 ASCII 路径继续复制到 ASCII 临时路径后运行
 - 运行中可取消，临时 JSON 和输入副本完成后清理
 
+- 柱状图承接当前计算结果，另支持从绘图页导入 Excel/CSV 表达量汇总、下载模板和预览模板。模板预览不改动当前绘图数据。Repeat 存在时图中均值和 SD 从 Repeat 重算并在报告核对输入汇总；只有汇总值时保留柱与 SD，但样本量未知且不执行组间检验。
+- 默认关闭原始点，误差棒使用均值 ± SD/SEM（表达量下限为 0）。Repeat 来源未知时默认不执行推断统计；用户确认其为独立、未配对的生物学样本后，才允许检验。推断默认在 log2(表达量) 尺度；自动所有组两两比较（至少三组且每组有效 Repeat ≥ 2）采用经典单因素 ANOVA + Tukey，双组及计划比较用 Welch t 检验。需提示经典 ANOVA + Tukey 的残差近似正态、方差齐性假设；比较对与基因级总体检验各自校正。零值阻止 log2 检验；配对/重复测量设计不受支持并需明确提示。
+- 实时预览使用同一 R 绘图引擎和一个临时 PNG，可通过任务管理器取消。柱状图显著性开关与报告解耦。
+- 单基因和所有基因可分别导出 PNG、PDF、SVG 或 TIFF。每次汇总表柱状图导出生成独立结果子目录，包含统计报告和可选 ZIP。
+
 ### qPCR 回归路径
 
 1. 导入最小有效 xlsx
-2. 选择工作表
-3. 执行转换
-4. 检查 `Transformed Data`、基因名和缺失值颜色
-5. 执行默认计算并检查 `Summary_All_Genes`
-6. 执行 control-relative 并检查 control 归一化
-7. 执行择优重复和离群值剔除的互斥校验
-8. 保存并重新打开 xlsx
-9. 生成 Excel 原生图表
-10. 在 qPCR 绘图区生成 PNG、SVG、PDF
-11. 取消一次正在运行的 R 绘图
+2. 下载 qPCR 导入模板，检查 `Raw Data` 与双语 `Instructions` 页；替换示例数据后打开模板工作簿
+3. 选择工作表
+4. 执行转换
+5. 检查 `Transformed Data`、基因名和缺失值颜色；确认组内重复仍按输入顺序对应
+6. 执行默认计算并检查 `Summary_All_Genes`
+7. 执行 control-relative 并检查 control 归一化
+8. 执行择优重复和离群值剔除的互斥校验
+9. 保存并重新打开 xlsx
+10. 生成 Excel 原生图表
+11. 在 qPCR 绘图区生成 PNG、SVG、PDF
+12. 取消一次正在运行的 R 绘图
+
+- 绘图页打开模板预览，确认不改变当前数据；导入 Repeat-only CSV、summary-only XLSX 和 XLS。检查均值/SD 重算、零值 log2 检验状态、多重校正、分组名称、禁用状态和工作表切换；验证相邻组自动路径、按基因作用的自定义比较、30°/45°锚点、括号首间距/端线以及轴标题间距。通过计算页跳转后检查 Y 轴自动显示实际内参名、内参名默认斜体且可切换；直接上传表不得臆造内参名。
+- 切换预览基因、拖动或用键盘移动分组、试用各比较模式和手动 Y 轴上限。隐藏 ns 或关闭括号后导出，检查报告保留完整比较、效应量、描述统计和 Methods。
+- 检查四种格式和物理尺寸。批量 ZIP 内应含本次图形和报告。取消预览或导出后可重新运行，源表保持原样。
+- 运行 `npm run test:qpcr:plot`：校验 log2 统计、零值阻断、比较对和总体 P 值跨基因校正、汇总值核对、summary-only 状态及 10 组压力/括号上限。
 
 ### 原始孔板分析回归
 

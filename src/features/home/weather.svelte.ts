@@ -83,11 +83,7 @@ export async function locateCurrentWeather(): Promise<void> {
   weather.current = null;
   try {
     const locale = language === "zh" ? "zh-CN" : "en";
-    const response = await fetch(`https://ipwho.is/?lang=${locale}`, {
-      signal: AbortSignal.timeout(12_000),
-    });
-    if (!response.ok) throw new Error(`IP location request failed (${response.status})`);
-    const location = (await response.json()) as IpLocation;
+    const location = await requestJson<IpLocation>(`https://ipwho.is/?lang=${locale}`);
     if (version !== requestVersion || !weather.enabled) return;
     if (
       location.success !== true ||
@@ -126,9 +122,7 @@ async function fetchWeatherForCity(city: WeatherCity, version: number): Promise<
     const currentFields = "temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m";
     const timezone = encodeURIComponent(city.timezone || "auto");
     const url = `https://api.open-meteo.com/v1/forecast?latitude=${city.latitude}&longitude=${city.longitude}&current=${currentFields}&timezone=${timezone}`;
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`Weather request failed (${response.status})`);
-    const payload = (await response.json()) as {
+    const payload = await requestJson<{
       current?: {
         temperature_2m?: number;
         relative_humidity_2m?: number;
@@ -136,7 +130,7 @@ async function fetchWeatherForCity(city: WeatherCity, version: number): Promise<
         weather_code?: number;
         wind_speed_10m?: number;
       };
-    };
+    }>(url);
     const current = payload.current;
     if (
       !current ||
@@ -160,6 +154,18 @@ async function fetchWeatherForCity(city: WeatherCity, version: number): Promise<
     }
   } finally {
     if (version === requestVersion) weather.loading = false;
+  }
+}
+
+async function requestJson<T>(url: string): Promise<T> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12_000);
+  try {
+    const response = await client.httpFetch(url, { signal: controller.signal });
+    if (!response.ok) throw new Error(`HTTP request failed (${response.status})`);
+    return (await response.json()) as T;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 

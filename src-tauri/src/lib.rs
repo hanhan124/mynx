@@ -49,6 +49,8 @@ pub fn run() {
             commands::qpcr::qpcr_audit,
             commands::qpcr::qpcr_calculate,
             commands::qpcr::qpcr_plot_run,
+            commands::qpcr::qpcr_plot_import,
+            commands::qpcr::qpcr_plot_from_summary,
             commands::qpcr::qpcr_inject_charts,
             commands::qpcr::qpcr_save_workbook,
             commands::qpcr_run::qpcr_parse_run_file,
@@ -106,8 +108,9 @@ pub fn run() {
                     .map_err(|e| format!("settings store: {e}"))?;
 
             // AI chat (chat-next) database beside the settings store.
-            let chat_store = mynx_core::chat_store::ChatStore::open(config_dir.join("chat.sqlite3"))
-                .map_err(|e| format!("chat store: {e}"))?;
+            let chat_store =
+                mynx_core::chat_store::ChatStore::open(config_dir.join("chat.sqlite3"))
+                    .map_err(|e| format!("chat store: {e}"))?;
 
             // Migrate the legacy config.json (tauri-plugin-store file) once;
             // keys are identical so this is lossless.

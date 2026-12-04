@@ -1,7 +1,7 @@
 {
   "name": "mynx",
   "private": true,
-  "version": "3.0.5",
+  "version": "3.0.6",
   "license": "Apache-2.0",
   "type": "module",
   "repository": "https://github.com/hanhan124/mynx",
@@ -23,6 +23,7 @@
     "test:rust": "cargo test --workspace --locked --manifest-path src-tauri/Cargo.toml",
     "test:r:engine": "node --experimental-strip-types scripts/rnaseq-engine-smoke.ts",
     "test:r:numeric": "Rscript tests/r/rna-numeric-benchmark.R",
+    "test:qpcr:plot": "Rscript tests/r/qpcr-plot-smoke.R src-tauri/r/qpcr_plot_runner.R",
     "bench:matrix": "node --experimental-strip-types scripts/matrix-benchmark.ts",
     "charts:inventory": "node scripts/validate-chart-inventory.mjs",
     "charts:links": "node scripts/check-chart-links.mjs",

@@ -37,6 +37,7 @@
 | PROTECTED_SHEETS 行为、非保护表删除 | 同（worker 侧展开 __NON_PROTECTED__） | 兼容 |
 | Excel 原生图表（chart XML 注入、chartColor 颜色、errBars） | Rust zip + XML 移植（chart-xml.ts 1:1） | 输出 XML 对比 |
 | qpcr_plot_runner.R 参数（QpcrPlotRunConfig ~60 字段） | 同一 JSON（Rust 类型生成 TS 绑定） | 兼容 |
+| 汇总表柱状图 | 当前计算结果或 Excel/CSV 汇总表可直接预览、导出四种格式及统计 XLSX；Repeat 是计算/绘图/检验的观测来源，误差棒为均值 ± SD/SEM（在 0 截断），原始点默认关闭；用户确认 Repeat 为相互独立、未配对的生物学样本后才执行推断统计。统计默认在 log2 尺度；自动所有组两两或相邻组比较（至少三组且每组有效 Repeat ≥ 2）使用单因素 ANOVA + Tukey，双组及计划比较使用 Welch t 检验；自定义比较支持全基因或指定基因；比较对与基因级总体检验分别校正 P 值 | 旧参数和批处理路径继续可用，增强柱图结果按本次导出独立保存；新统计参数通过 barOptions 扩展 |
 | Rscript 检测 / 依赖安装入口 / 取消 / ASCII 输入副本 | Rust 运行器（行为逐行对齐） | 兼容 |
 | Bio-Rad CFX `.pcrd` 原始数据与孔板修改 | 读取标准加密容器；写回样本名、生物学分组、靶标、角色、对照组/内参标记和排除状态；同步靶标分析集合，保留原复孔编号及原始 `runData`，回读校验后原子写回/另存 | CFX Maestro 重开并成功重算验证；受监管/用户密码保护文件拒绝写回 |
 | CFX `.pcrd` 计算 Cq | 原生文件只含原始读数与分析参数，未持久化软件计算的 Cq；Mynx 需导入 CFX Cq 导出表计算 ΔΔCt | 不以近似曲线阈值冒充仪器 Cq |

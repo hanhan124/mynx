@@ -880,6 +880,16 @@
             "items": {
               "$ref": "#/$defs/QpcrChartSeries"
             }
+          },
+          "summaryChartSeries": {
+            "description": "Optional separate series list for `Charts_All_Genes` (populated from\n`Summary_Best_Replicates` when best-replicate selection is active).",
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/$defs/QpcrChartSeries"
+            }
           }
         },
         "required": [
@@ -1092,7 +1102,7 @@
             }
           },
           "groupCol": {
-            "description": "1-based column of the Group_Name header inside the gene sheet.",
+            "description": "1-based column of the Group_Name header inside the source sheet.",
             "type": "integer",
             "format": "uint32",
             "minimum": 0
@@ -1104,6 +1114,31 @@
           },
           "dataRowCount": {
             "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "sourceSheet": {
+            "description": "Worksheet holding the plotted table when different from `gene_name`\n(e.g. `Summary_Best_Replicates` for `Charts_All_Genes`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "avgCol": {
+            "description": "1-based column of the Average header when not `group_col + 1`.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "stdevCol": {
+            "description": "1-based column of the Stdev header when not `group_col + 2`.",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "uint32",
             "minimum": 0
           }
@@ -1139,5 +1174,311 @@
         ]
       }
     }
+  },
+  "plotExpressionData": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "PlotExpressionData",
+    "type": "object",
+    "properties": {
+      "sheet": {
+        "type": "string"
+      },
+      "sheets": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "rows": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/PlotExpressionRow"
+        }
+      }
+    },
+    "required": [
+      "sheet",
+      "sheets",
+      "rows"
+    ],
+    "$defs": {
+      "PlotExpressionRow": {
+        "description": "Expression values consumed by both preview and export.",
+        "type": "object",
+        "properties": {
+          "gene": {
+            "type": "string"
+          },
+          "group": {
+            "type": "string"
+          },
+          "average": {
+            "type": "number",
+            "format": "double"
+          },
+          "stdev": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "repeats": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            }
+          }
+        },
+        "required": [
+          "gene",
+          "group",
+          "average",
+          "repeats"
+        ]
+      }
+    }
+  },
+  "qpcrBarOptions": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "QpcrBarOptions",
+    "type": "object",
+    "properties": {
+      "title": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "titleItalic": {
+        "type": "boolean"
+      },
+      "referenceItalic": {
+        "description": "Italicize occurrences of the selected reference gene in the Y-axis title.",
+        "type": "boolean",
+        "default": true
+      },
+      "titleGap": {
+        "type": "number",
+        "format": "double"
+      },
+      "xLabelGap": {
+        "type": "number",
+        "format": "double",
+        "default": 6.0
+      },
+      "yLabelGap": {
+        "type": "number",
+        "format": "double",
+        "default": 8.0
+      },
+      "xTickGap": {
+        "type": "number",
+        "format": "double",
+        "default": 4.0
+      },
+      "yTickGap": {
+        "type": "number",
+        "format": "double",
+        "default": 4.0
+      },
+      "xLabelSize": {
+        "type": "number",
+        "format": "double"
+      },
+      "margins": {
+        "type": "array",
+        "items": {
+          "type": "number",
+          "format": "double"
+        },
+        "minItems": 4,
+        "maxItems": 4
+      },
+      "axisXWidth": {
+        "type": "number",
+        "format": "double"
+      },
+      "axisYWidth": {
+        "type": "number",
+        "format": "double"
+      },
+      "tickWidth": {
+        "type": "number",
+        "format": "double"
+      },
+      "ticksInward": {
+        "type": "boolean"
+      },
+      "yMax": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "format": "double"
+      },
+      "yScientific": {
+        "type": "string"
+      },
+      "pointSize": {
+        "type": "number",
+        "format": "double"
+      },
+      "pointColor": {
+        "type": "string"
+      },
+      "pointJitter": {
+        "type": "number",
+        "format": "double"
+      },
+      "errorType": {
+        "type": "string"
+      },
+      "errorCapWidth": {
+        "type": "number",
+        "format": "double"
+      },
+      "barOutline": {
+        "type": "boolean"
+      },
+      "bracketGap": {
+        "type": "number",
+        "format": "double",
+        "default": 0.05
+      },
+      "bracketHeight": {
+        "type": "number",
+        "format": "double"
+      },
+      "statScale": {
+        "$ref": "#/$defs/QpcrStatScale",
+        "default": "log2"
+      },
+      "adjustmentScope": {
+        "$ref": "#/$defs/QpcrAdjustmentScope",
+        "default": "all-tests"
+      },
+      "groups": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "zip": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "titleItalic",
+      "titleGap",
+      "xLabelSize",
+      "margins",
+      "axisXWidth",
+      "axisYWidth",
+      "tickWidth",
+      "ticksInward",
+      "yScientific",
+      "pointSize",
+      "pointColor",
+      "pointJitter",
+      "errorType",
+      "errorCapWidth",
+      "barOutline",
+      "bracketHeight",
+      "groups",
+      "zip"
+    ],
+    "$defs": {
+      "QpcrStatScale": {
+        "description": "Figure controls added to the existing R wire format.",
+        "type": "string",
+        "enum": [
+          "log2",
+          "raw"
+        ]
+      },
+      "QpcrAdjustmentScope": {
+        "type": "string",
+        "enum": [
+          "all-tests",
+          "within-gene"
+        ]
+      }
+    }
+  },
+  "qpcrStatScale": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "QpcrStatScale",
+    "description": "Figure controls added to the existing R wire format.",
+    "type": "string",
+    "enum": [
+      "log2",
+      "raw"
+    ]
+  },
+  "qpcrAdjustmentScope": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "QpcrAdjustmentScope",
+    "type": "string",
+    "enum": [
+      "all-tests",
+      "within-gene"
+    ]
+  },
+  "qpcrPlotRunResult": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "QpcrPlotRunResult",
+    "description": "Result payload of `qpcr_plot_run` (mirrors legacy QpcrPlotRunResult).",
+    "type": "object",
+    "properties": {
+      "v": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0
+      },
+      "ok": {
+        "type": "boolean"
+      },
+      "outputDir": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "files": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "statisticsFile": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "error": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "cancelled": {
+        "type": "boolean"
+      },
+      "preview": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "v",
+      "ok",
+      "files",
+      "cancelled"
+    ]
   }
 }

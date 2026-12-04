@@ -9,7 +9,12 @@ export type ChartInjectionRequest = { v: number,
 /**
  * Absolute path of the saved workbook (Rust rewrites it in place).
  */
-filePath: string, series: Array<QpcrChartSeries>, repeatCount: number, 
+filePath: string, series: Array<QpcrChartSeries>, 
+/**
+ * Optional separate series list for `Charts_All_Genes`. When omitted,
+ * `Charts_All_Genes` reuses `series`.
+ */
+summarySeries?: Array<QpcrChartSeries>, repeatCount: number, 
 /**
  * "#RRGGBB" chart color from settings.
  */

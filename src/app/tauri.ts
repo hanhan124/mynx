@@ -10,6 +10,17 @@ import type { LegacySettings } from "../lib/contracts/generated/settings/LegacyS
 import type { RScriptStatus } from "../lib/contracts/generated/r/RScriptStatus.js";
 import type { RDependencyStatus } from "../lib/contracts/generated/r/RDependencyStatus.js";
 
+import type { PlotExpressionData } from "../lib/contracts/generated/qpcr/PlotExpressionData.js";
+import type { SheetPatch } from "../lib/contracts/generated/qpcr/SheetPatch.js";
+
+export function qpcrPlotImport(path: string, sheet?: string): Promise<PlotExpressionData> {
+  return call("qpcr_plot_import", { path, sheet });
+}
+
+export function qpcrPlotFromSummary(summary: SheetPatch): Promise<PlotExpressionData> {
+  return call("qpcr_plot_from_summary", { summary });
+}
+
 /** Public Mynx site opened by the shell navigation and About dialog. */
 export const MYNX_WEBSITE_URL = "https://fanguanghan.dpdns.org/";
 /** Source repository opened by About and Settings. */
@@ -197,4 +208,23 @@ export function onWindowResized(handler: () => void): Promise<UnlistenFn> {
 export async function openExternal(url: string): Promise<void> {
   const { open } = await import("@tauri-apps/plugin-shell");
   await open(url);
+}
+
+let platformFetchPromise: Promise<typeof fetch> | null = null;
+
+/** Use Tauri's Rust HTTP client in desktop builds to avoid WebView CORS limits. */
+export function platformFetch(): Promise<typeof fetch> {
+  platformFetchPromise ??= (async () => {
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      const { fetch: tauriFetch } = await import("@tauri-apps/plugin-http");
+      return tauriFetch as typeof fetch;
+    }
+    return fetch;
+  })();
+  return platformFetchPromise;
+}
+
+export async function httpFetch(input: URL | Request | string, init?: RequestInit): Promise<Response> {
+  const fetcher = await platformFetch();
+  return fetcher(input, init);
 }

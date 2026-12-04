@@ -235,11 +235,12 @@ fn build_chart_xml(
     let n = data.len();
     let has_error_bars = repeat_count > 1;
     let gene = esc(&safe_gene_name(&sheet.gene_name));
-    let sheet_name = esc(&sheet.gene_name);
-    // Group_Name column (A in every current producer), then Average, Stdev.
+    let sheet_name = esc(sheet.source_sheet.as_deref().unwrap_or(&sheet.gene_name));
+    // Group_Name column (A on gene sheets, or B on Summary_Best_Replicates),
+    // then Average and Stdev (adjacent by default, or overridden on summary sheets).
     let cat_col = column_letter(sheet.group_col);
-    let avg_col = column_letter(sheet.group_col.saturating_add(1));
-    let stdev_col = column_letter(sheet.group_col.saturating_add(2));
+    let avg_col = column_letter(sheet.avg_col.unwrap_or_else(|| sheet.group_col.saturating_add(1)));
+    let stdev_col = column_letter(sheet.stdev_col.unwrap_or_else(|| sheet.group_col.saturating_add(2)));
     let col_a = format!(
         "'{sheet_name}'!${cat_col}${chart_table_start}:${cat_col}${chart_table_end}"
     );
@@ -730,7 +731,14 @@ pub fn inject_charts(request: &ChartInjectionRequest) -> Result<bool, MynxError>
         .iter()
         .filter(|s| !s.points.is_empty())
         .collect();
-    if sheets.is_empty() {
+    let custom_summary_sheets: Vec<&QpcrChartSeries> = request
+        .summary_series
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|s| !s.points.is_empty())
+        .collect();
+    if sheets.is_empty() && custom_summary_sheets.is_empty() {
         return Ok(false);
     }
 
@@ -750,6 +758,7 @@ pub fn inject_charts(request: &ChartInjectionRequest) -> Result<bool, MynxError>
     // Series that resolved to a workbook sheet, with the chart index each one
     // was written as (indices keep legacy gaps when sheets are skipped).
     let mut processed_sheets: Vec<(&QpcrChartSeries, u32)> = Vec::new();
+    let mut summary_only_charts: Vec<u32> = Vec::new();
     let mut summary_drawing_index: u32 = 0;
 
     for sheet in sheets {
@@ -834,25 +843,57 @@ pub fn inject_charts(request: &ChartInjectionRequest) -> Result<bool, MynxError>
     }
 
     // ── 汇总柱状图 sheet：把每个基因的柱状图复制一份，纵向堆叠到一张表里 ──
-    // 图表本身在 xl/charts/chart*.xml（上面循环已生成），这里只新建一个 drawing
-    // 让汇总 sheet 引用这些 chart 部件即可，不必复制 chart XML。
+    // 默认直接复用各基因 sheet 的 chart*.xml；若传入了 summary_series
+    // （如启用择优重复数时来自 Summary_Best_Replicates），则为汇总表生成
+    // 独立的 chart 部件，使各基因 sheet 仍保留全部重复的图而汇总表展示择优图。
     let summary_sheet_id = sheet_name_map.get(CHARTS_SUMMARY_SHEET).copied();
     if let Some(summary_sheet_id) = summary_sheet_id {
-        if !processed_sheets.is_empty() {
+        let mut summary_charts: Vec<u32> = Vec::new();
+        if !custom_summary_sheets.is_empty() {
+            for sheet in custom_summary_sheets {
+                let source_name = sheet.source_sheet.as_deref().unwrap_or(&sheet.gene_name);
+                if !sheet_name_map.contains_key(source_name) {
+                    continue;
+                }
+                chart_index += 1;
+                let chart_table_start = sheet.data_start_row;
+                let chart_table_end = sheet.data_start_row + sheet.points.len() as u32 - 1;
+                let chart_xml = build_chart_xml(
+                    sheet,
+                    chart_table_start,
+                    chart_table_end,
+                    &color_hex,
+                    repeat_count,
+                    method,
+                    control_group,
+                );
+                zip.set(&format!("xl/charts/chart{chart_index}.xml"), chart_xml);
+                zip.set(
+                    &format!("xl/charts/_rels/chart{chart_index}.xml.rels"),
+                    build_chart_rels_xml(),
+                );
+                summary_only_charts.push(chart_index);
+                summary_charts.push(chart_index);
+            }
+        } else {
+            summary_charts.extend(processed_sheets.iter().map(|(_, chart_no)| *chart_no));
+        }
+
+        if !summary_charts.is_empty() {
             let summary_sheet_path = format!("xl/worksheets/sheet{summary_sheet_id}.xml");
             if let Some(summary_sheet_xml) = zip.get_text(&summary_sheet_path) {
                 summary_drawing_index = chart_index + 1; // 与现有 drawing1..N 不冲突
                 let summary_drawing_path = format!("xl/drawings/drawing{summary_drawing_index}.xml");
 
-                let summary_drawing = build_summary_drawing_xml(processed_sheets.len());
+                let summary_drawing = build_summary_drawing_xml(summary_charts.len());
                 zip.set(&summary_drawing_path, summary_drawing);
 
                 // 汇总 drawing 的 rels：每个图表一条关系。Target 指向该系列
                 // 实际写入的 chart 部件（跳过缺失 sheet 时与序号可能不同）。
-                let summary_drawing_rels = processed_sheets
+                let summary_drawing_rels = summary_charts
                     .iter()
                     .enumerate()
-                    .map(|(i, (_, chart_no))| RelsItem {
+                    .map(|(i, chart_no)| RelsItem {
                         id: format!("rId{}", i + 1),
                         ty: NS_CHART_REL,
                         target: format!("../charts/chart{chart_no}.xml"),
@@ -920,6 +961,14 @@ pub fn inject_charts(request: &ChartInjectionRequest) -> Result<bool, MynxError>
                     &format!("  {chart_override}\n  {drawing_override}\n</Types>"),
                     1,
                 );
+            }
+        }
+        for i in summary_only_charts {
+            let chart_override = format!(
+                r#"<Override PartName="/xl/charts/chart{i}.xml" ContentType="{CHART_CT}"/>"#
+            );
+            if !ct_xml.contains(&format!("chart{i}.xml")) {
+                ct_xml = ct_xml.replacen("</Types>", &format!("  {chart_override}\n</Types>"), 1);
             }
         }
         if summary_drawing_index > 0 {
@@ -1033,6 +1082,9 @@ mod tests {
             group_col: 1,
             data_start_row,
             data_row_count,
+            source_sheet: None,
+            avg_col: None,
+            stdev_col: None,
         }
     }
 
@@ -1041,6 +1093,7 @@ mod tests {
             v: WIRE_VERSION,
             file_path: file_path.to_string(),
             series,
+            summary_series: None,
             repeat_count: 2,
             color_hex: "#3C9FDF".to_string(),
             method: CalcMethod::RefNormalized,
@@ -1321,6 +1374,80 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         let sheet = zip_text(&bytes, "xl/worksheets/sheet1.xml");
         assert_eq!(sheet.matches("<drawing").count(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn summary_series_drives_charts_all_genes_while_gene_sheet_keeps_all_replicates() {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default();
+        for (name, body) in [
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="xml" ContentType="application/xml"/>
+</Types>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheets>
+    <sheet name="GeneA" sheetId="1" r:id="rId1"/>
+    <sheet name="Charts_All_Genes" sheetId="2" r:id="rId2"/>
+    <sheet name="Summary_Best_Replicates" sheetId="3" r:id="rId3"/>
+  </sheets>
+</workbook>"#,
+            ),
+            ("xl/worksheets/sheet1.xml", "<worksheet><sheetData/></worksheet>"),
+            ("xl/worksheets/sheet2.xml", "<worksheet><sheetData/></worksheet>"),
+            ("xl/worksheets/sheet3.xml", "<worksheet><sheetData/></worksheet>"),
+        ] {
+            zip.start_file(name, opts).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        let mut path = std::env::temp_dir();
+        path.push(format!("mynx-qpcr-best-summary-{}.xlsx", std::process::id()));
+        std::fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
+
+        let mut req = request(path.to_str().unwrap(), vec![series("GeneA", 5, 2)]);
+        req.summary_series = Some(vec![QpcrChartSeries {
+            gene_name: "GeneA".to_string(),
+            ref_gene: "RefGene".to_string(),
+            points: vec![
+                QpcrChartPoint { name: "Ctrl".to_string(), avg: 1.0, stdev: 0.02 },
+                QpcrChartPoint { name: "Trt".to_string(), avg: 2.2, stdev: 0.05 },
+            ],
+            group_col: 2,
+            data_start_row: 2,
+            data_row_count: 2,
+            source_sheet: Some("Summary_Best_Replicates".to_string()),
+            avg_col: Some(5),
+            stdev_col: Some(6),
+        }]);
+        assert!(inject_charts(&req).unwrap());
+
+        let bytes = std::fs::read(&path).unwrap();
+        // Gene sheet still points to chart1 (GeneA all-replicates table).
+        let gene_chart = zip_text(&bytes, "xl/charts/chart1.xml");
+        assert!(gene_chart.contains("'GeneA'!$A$5:$A$6"));
+        assert!(gene_chart.contains("'GeneA'!$B$5:$B$6"));
+
+        // Charts_All_Genes points to chart2 (Summary_Best_Replicates columns B/E/F).
+        let summary_rels = zip_text(&bytes, "xl/drawings/_rels/drawing3.xml.rels");
+        assert!(summary_rels.contains("Target=\"../charts/chart2.xml\""));
+        let summary_chart = zip_text(&bytes, "xl/charts/chart2.xml");
+        assert!(summary_chart.contains("<a:t>GeneA</a:t>"));
+        assert!(summary_chart.contains("'Summary_Best_Replicates'!$B$2:$B$3"));
+        assert!(summary_chart.contains("'Summary_Best_Replicates'!$E$2:$E$3"));
+        assert!(summary_chart.contains("'Summary_Best_Replicates'!$F$2:$F$3"));
+
+        // [Content_Types].xml has chart2 override but no bogus drawing2 override.
+        let ct = zip_text(&bytes, "[Content_Types].xml");
+        assert!(ct.contains("/xl/charts/chart2.xml"));
+        assert!(!ct.contains("/xl/drawings/drawing2.xml"));
+        assert!(ct.contains("/xl/drawings/drawing3.xml"));
         let _ = std::fs::remove_file(&path);
     }
 }
