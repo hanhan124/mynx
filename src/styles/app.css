@@ -869,6 +869,7 @@ html[data-theme="graphite"] {
   }
 
   .mynx-navrail {
+    inline-size: var(--mynx-navrail-surface-width);
     background: color-mix(in srgb, var(--mynx-page-bg) 76%, transparent);
     border-right: 0;
     color: var(--color-nav-text);
@@ -2135,6 +2136,20 @@ html[data-theme="graphite"] {
   }
 
   /* --- Title bar: traffic lights, title, glass tool capsule ----------- */
+  .mynx-app-shell {
+    --mynx-navrail-surface-width: calc(var(--mynx-nav-rail-width) - 8px);
+    --mynx-navrail-inset: 0px;
+  }
+
+  html[data-ui-style] .mynx-app-shell {
+    --mynx-navrail-inset: 8px;
+  }
+
+  .mynx-titlebar-home-logo {
+    inline-size: var(--mynx-navrail-surface-width);
+    margin-inline-start: var(--mynx-navrail-inset);
+  }
+
   html[data-ui-style] .mynx-traffic {
     gap: 9px;
     padding-inline: 20px 12px;
@@ -2588,6 +2603,14 @@ html[data-theme="graphite"] {
     -webkit-backdrop-filter: var(--mynx-glass-blur-strong);
   }
 
+  .mynx-help-panel {
+    block-size: min(47rem, 85dvh);
+  }
+
+  html[data-ui-style] .mynx-help-panel {
+    background: color-mix(in srgb, var(--color-elevated) 80%, var(--mynx-glass-thick));
+  }
+
   html[data-ui-style] .mynx-modal-close {
     width: 28px;
     height: 28px;
@@ -2733,7 +2756,7 @@ html[data-ui-style] .mynx-update-banner.mynx-update-progress {
 /* Floating glass sidebar, inset from the window edges. */
 html[data-ui-style] .mynx-navrail {
   margin-block: 52px 8px;
-  margin-inline-start: 8px;
+  margin-inline-start: var(--mynx-navrail-inset);
   padding: 6px;
   gap: 2px;
   border-radius: var(--mynx-radius-panel);
@@ -3503,60 +3526,31 @@ html[data-ui-style] .mynx-about > .mynx-divider {
   width: 100%;
 }
 
-/* Help: Apple Help voice — tinted icon tile, grouped definition list,
-   hairline tables, quiet accent rules. */
-html[data-ui-style] .mynx-help {
-  gap: 22px;
+/* Help center framing */
+.mynx-help-panel .mynx-modal-heading {
+  flex-shrink: 0;
 }
 
-html[data-ui-style] .mynx-help-icon {
-  border: 0;
-  border-radius: 10px;
-  background:
-    linear-gradient(to bottom, rgb(255 255 255 / 22%), rgb(255 255 255 / 0%) 60%),
-    var(--color-accent);
-  color: var(--color-on-accent);
-  box-shadow: inset 0 0 0 0.5px rgb(0 0 0 / 10%);
+.mynx-help-panel .mynx-modal-title {
+  font-size: var(--text-title3);
 }
 
-html[data-ui-style] .mynx-help h2 {
-  font-size: 20px;
-  font-weight: 700;
-  letter-spacing: -0.015em;
+.mynx-help-panel .mynx-modal-description {
+  flex-shrink: 0;
+  max-inline-size: 90ch;
+  padding-block: 0.5rem 1rem;
+  line-height: 1.5;
 }
 
-html[data-ui-style] .mynx-help h3 {
-  font-size: 15px;
-  font-weight: 600;
-}
-
-html[data-ui-style] .mynx-help .border-s-2 {
-  border-inline-start-width: 0;
-  padding-inline-start: 0;
+.mynx-help-panel .mynx-modal-body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
 }
 
 html[data-ui-style] :is(.mynx-help-controls, .mynx-help-table) {
-  border: 0;
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--color-surface) 70%, transparent);
-  box-shadow: 0 0 0 0.5px var(--color-separator);
-  overflow: hidden;
-}
-
-html[data-ui-style] .mynx-help-table :is(th, td) {
-  border-color: var(--color-separator);
-}
-
-html[data-ui-style] .mynx-help-pre {
-  border: 0;
-  border-radius: 10px;
-  background: var(--color-fill);
-  font-family: var(--font-mono);
-}
-
-html[data-ui-style] .mynx-help .bg-accent\/10 {
-  background: var(--color-fill-strong);
-  color: var(--color-text-secondary);
+  background: var(--color-surface);
 }
 
 /* Home brand: Large Title voice. */
@@ -3699,6 +3693,10 @@ html[data-ui-style] .mynx-qpcr-batchbar {
 
   html[data-ui-style] .mynx-app-shell[data-scrolled="true"] > .mynx-titlebar {
     background: var(--color-bg);
+  }
+
+  html[data-ui-style] .mynx-help-panel {
+    background: var(--color-elevated);
   }
 }
 

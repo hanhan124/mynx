@@ -20,7 +20,7 @@ pub mod transform;
 pub mod watermark;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::{BufReader, Cursor};
+use std::io::BufReader;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -28,7 +28,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ab_glyph::FontArc;
 use base64::Engine as _;
-use image::{DynamicImage, ImageFormat, ImageReader, RgbaImage};
+use image::{
+    codecs::png::PngEncoder, DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat,
+    ImageReader, RgbaImage,
+};
 use mynx_contracts::WIRE_VERSION;
 use rayon::prelude::*;
 
@@ -537,6 +540,16 @@ fn prepare_pages(
     svg_opts: &SvgOptions,
 ) -> Result<Vec<PageBuffer>, String> {
     let decoded = decode(input, svg_opts, options.svg_width, options.svg_scale)?;
+    Ok(prepare_decoded_pages(input, decoded, options, font, logo))
+}
+
+fn prepare_decoded_pages(
+    input: &Path,
+    decoded: Decoded,
+    options: &ConvertOptions,
+    font: Option<&FontArc>,
+    logo: Option<&RgbaImage>,
+) -> Vec<PageBuffer> {
     let watermark = options.watermark.as_ref().filter(|wm| match wm.kind.as_str() {
         "image" => logo.is_some(),
         _ => font.is_some(),
@@ -550,7 +563,7 @@ fn prepare_pages(
     let transform_active = has_active_transform(transform_opts);
     let target = TargetFormat::resolve(&options.output_format, input);
 
-    let pages: Vec<PageBuffer> = match decoded {
+    match decoded {
         Decoded::Pages(raw_pages) => raw_pages
             .into_iter()
             .map(|page| {
@@ -586,9 +599,7 @@ fn prepare_pages(
                 (None, _, _) => vec![PageBuffer::Rgba(img.into_rgba8())],
             }
         }
-    };
-
-    Ok(pages)
+    }
 }
 
 fn convert_file(
@@ -1128,19 +1139,26 @@ pub fn preview(
         .map_err(|e| format!("读取文件失败: {e}"))?;
 
     let svg_opts = svg_options();
-    let raw_decoded = decode(input, &svg_opts, options.svg_width, options.svg_scale)?;
-    let orig_rgba = match raw_decoded {
-        Decoded::Single(img) => img.into_rgba8(),
-        Decoded::Pages(mut pages) => pages.drain(..).next().unwrap_or_default(),
+    let mut decoded = decode(input, &svg_opts, options.svg_width, options.svg_scale)?;
+    let orig_rgba = match &mut decoded {
+        Decoded::Single(img) => img.to_rgba8(),
+        Decoded::Pages(pages) => {
+            // The preview displays only the first page. Preserve the page-buffer
+            // encoding path used by conversion while skipping later transforms.
+            pages.truncate(1);
+            pages
+                .first()
+                .cloned()
+                .ok_or_else(|| "没有可预览的图像页".to_string())?
+        }
     };
     let (original_width, original_height) = (orig_rgba.width(), orig_rgba.height());
     let orig_capped = cap_preview_dimensions(orig_rgba, max_preview_dim);
     let original_data_url = rgba_to_png_data_url(&orig_capped)?;
 
     let (font, logo, _) = prepare_watermark_assets(options.watermark.as_ref());
-    let mut pages = prepare_pages(input, options, font.as_ref(), logo.as_ref(), &svg_opts)?;
-    let first_page = pages
-        .drain(..)
+    let first_page = prepare_decoded_pages(input, decoded, options, font.as_ref(), logo.as_ref())
+        .into_iter()
         .next()
         .ok_or_else(|| "没有可预览的图像页".to_string())?;
     let (output_width, output_height) = first_page.dimensions();
@@ -1204,8 +1222,13 @@ pub fn stage_clipboard_bytes(name: Option<&str>, bytes: &[u8]) -> Result<String,
 
 fn rgba_to_png_data_url(rgba: &RgbaImage) -> Result<String, String> {
     let mut png = Vec::new();
-    DynamicImage::ImageRgba8(rgba.clone())
-        .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+    PngEncoder::new(&mut png)
+        .write_image(
+            rgba.as_raw(),
+            rgba.width(),
+            rgba.height(),
+            ExtendedColorType::Rgba8,
+        )
         .map_err(|e| format!("预览图编码失败: {e}"))?;
     Ok(format!(
         "data:image/png;base64,{}",
@@ -1217,6 +1240,7 @@ fn rgba_to_png_data_url(rgba: &RgbaImage) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
     use super::*;
     use crate::codecs::optimize_png;
 
@@ -1481,6 +1505,8 @@ mod tests {
         assert!(prev.preview_data_url.starts_with("data:image/png;base64,"));
         // Only the original fixture exists in dir.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let written = convert_test_file(&input, &opts, &Mutex::new(HashSet::new())).unwrap();
+        assert_eq!(prev.output_bytes, written[0].1);
     }
 
     #[test]
@@ -1599,6 +1625,9 @@ mod tests {
             .collect();
         assert!(names.contains(&"multi_p1.png".to_string()));
         assert!(names.contains(&"multi_p2.png".to_string()));
+        let prev = preview(&path.to_string_lossy(), &options, 512).unwrap();
+        assert_eq!((prev.original_width, prev.original_height), (32, 24));
+        assert_eq!(prev.output_bytes, results[0].1);
 
         // Converting multi-page TIFF -> TIFF preserves multi-page container!
         let mut tiff_opts = default_options(vec![]);

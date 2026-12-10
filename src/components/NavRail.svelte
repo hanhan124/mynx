@@ -1,6 +1,4 @@
 <script lang="ts">
-  import { onMount } from "svelte";
-  import type { UnlistenFn } from "@tauri-apps/api/event";
   import type { IconComponent } from "../lib/icons.js";
   import IconHome from "@tabler/icons-svelte/icons/home";
   import IconMessageChatbot from "@tabler/icons-svelte/icons/message-chatbot";
@@ -12,8 +10,8 @@
   import { app } from "../app/state.svelte";
   import { t } from "../app/i18n.svelte";
   import { navigate } from "../lib/router.svelte";
-  import * as client from "../app/tauri.js";
-  import { getNavRailWidth } from "../app/panel-widths.svelte";
+
+  let { railWidth }: { railWidth: number } = $props();
 
   interface NavItem {
     route: string;
@@ -32,44 +30,11 @@
 
   const settingsActive = $derived(app.route === "/settings");
   const settingsLabel = $derived(t("nav.settings"));
-  let maximized = $state(false);
-  let viewportWidth = $state(typeof window === "undefined" ? 1120 : window.innerWidth);
-  const railWidth = $derived(
-    getNavRailWidth(maximized, viewportWidth >= 900),
-  );
   const expanded = $derived(railWidth >= 168);
 
   // macOS 27 sidebar rows (every UI style): compact rows, neutral pill.
   const rowHeightClass = "h-9";
   const rowRadiusClass = "rounded-[8px]";
-
-  onMount(() => {
-    let unlisten: UnlistenFn | null = null;
-    let disposed = false;
-    void (async () => {
-      try {
-        maximized = await client.isMaximized();
-      } catch {
-        /* headless/test environment */
-      }
-      try {
-        const stop = await client.onWindowResized(() => {
-          void client
-            .isMaximized()
-            .then((value) => (maximized = value))
-            .catch(() => {});
-        });
-        if (disposed) stop();
-        else unlisten = stop;
-      } catch {
-        /* headless/test environment */
-      }
-    })();
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  });
 
   function warmRoute(route: string): void {
     if (route === "/charts") {
@@ -78,13 +43,10 @@
   }
 </script>
 
-<svelte:window bind:innerWidth={viewportWidth} />
-
 <nav
   class="mynx-navrail flex shrink-0 flex-col gap-1.5 px-1.5 py-2 {expanded
     ? 'items-stretch'
     : 'items-center'}"
-  style={`width: ${railWidth - 8}px`}
   aria-label={t("nav.primary")}
 >
   {#each items as item (item.route)}

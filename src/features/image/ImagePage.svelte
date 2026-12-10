@@ -173,6 +173,7 @@
   const FILE_LIST_VIRTUALIZE_THRESHOLD = 200;
   const FILE_LIST_OVERSCAN = 8;
   const FILMSTRIP_CAP = 120;
+  const id = $props.id();
 
   let dragOver = $state(false);
   let stageEl: HTMLDivElement | null = $state(null);
@@ -400,7 +401,8 @@
 
   $effect(() => {
     void files.length;
-    scheduleThumbnails();
+    void imageState.selectedPath;
+    if (!running) untrack(scheduleThumbnails);
   });
 
   /* Window-level drag-drop + Ctrl+V clipboard image paste scoped to this page. */
@@ -516,9 +518,9 @@
       class="mynx-card mynx-img-stage flex min-h-0 flex-col overflow-hidden"
     >
       {#if files.length === 0 && !summary}
-        <div class="flex min-h-0 flex-1 flex-col items-center justify-center p-6 text-center">
+        <div class="flex min-h-0 flex-1 flex-col items-center justify-center p-3 text-center sm:p-4">
           <div
-            class="mynx-hero-dropzone flex w-full max-w-[520px] flex-col items-center gap-4 rounded-xl border border-dashed border-border px-6 py-10"
+            class="mynx-hero-dropzone flex w-full max-w-80 flex-col items-center gap-3 rounded-xl border border-dashed border-border px-3 py-6"
           >
             <span
               class="mynx-hero-emblem flex items-center justify-center rounded-full bg-selected text-accent"
@@ -694,10 +696,10 @@
 
           {#if files.length > 0}
             <div
-              class="flex items-center gap-2 border-t border-border bg-surface-2/40 px-2.5 py-2"
+              class="flex shrink-0 items-center gap-2 border-t border-border bg-surface-2/40 px-2.5 py-1"
             >
               <div
-                class="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto pb-0.5"
+                class="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto px-1 pt-1 pb-1.5 scroll-px-1"
                 role="listbox"
                 aria-label={t("imgconv.files")}
               >
@@ -705,7 +707,7 @@
                   {@const active = imageState.selectedPath === item.path}
                   <div
                     class="mynx-film-tile relative shrink-0 rounded-lg p-1 transition-colors {active
-                      ? 'bg-selected ring-2 ring-accent'
+                      ? 'bg-selected inset-ring-2 inset-ring-accent'
                       : 'hover:bg-hover'}"
                   >
                     <button
@@ -985,7 +987,7 @@
     </div>
 
     <!-- ── Right Column: macOS 27 Export Inspector ────────────────────────── -->
-    <aside class="mynx-card mynx-img-inspector flex min-h-0 flex-col overflow-hidden">
+    <aside class="mynx-card mynx-img-inspector flex min-h-0 min-w-0 flex-col overflow-hidden">
       <div class="flex items-center gap-2 border-b border-border px-3 py-2">
         <IconAdjustments
           size={15}
@@ -1082,7 +1084,7 @@
       </div>
 
       <!-- Scrollable Hairline-Divided Inspector Body -->
-      <div class="min-h-0 flex-1 overflow-y-auto px-3 py-2.5">
+      <div class="mynx-img-settings min-h-0 flex-1 px-3 py-2.5">
         <div class="flex flex-col gap-3 border-b border-border pb-3">
           <div class="flex flex-col gap-1.5">
             <span class="flex items-center gap-1.5 text-callout font-medium">
@@ -1090,7 +1092,7 @@
               <InfoTip text={t("imgconv.targetFormatTip")} />
             </span>
             <div
-              class="grid grid-cols-4 gap-1 rounded-lg bg-surface-2/70 p-1"
+              class="mynx-img-formats grid grid-cols-4 gap-1 rounded-lg bg-surface-2/70 p-1"
               role="radiogroup"
               aria-label={t("imgconv.targetFormat")}
             >
@@ -1324,14 +1326,13 @@
           {/if}
         </div>
 
-        <!-- Disclosure 1: Resize & Geometry -->
-        <details class="mynx-inspector-section">
-          <summary>
+        <section class="mynx-img-setting-group" aria-labelledby="{id}-transform">
+          <h2 id="{id}-transform">
             <span class="min-w-0 flex-1">{t("imgconv.secTransform")}</span>
             {#if transformActive}
               <span class="mynx-chip text-accent">{t("imgconv.activeBadge")}</span>
             {/if}
-          </summary>
+          </h2>
           <div class="flex flex-col gap-2.5">
             <select
               class="mynx-input"
@@ -1560,19 +1561,18 @@
               </button>
             {/if}
           </div>
-        </details>
+        </section>
 
-        <!-- Disclosure 2: Watermark -->
-        <details class="mynx-inspector-section">
-          <summary>
+        <section class="mynx-img-setting-group" aria-labelledby="{id}-watermark">
+          <h2 id="{id}-watermark">
             <span class="min-w-0 flex-1">{t("imgconv.watermark")}</span>
             {#if settings.watermarkOn}
               <span class="mynx-chip text-accent">{t("imgconv.activeBadge")}</span>
             {/if}
-          </summary>
+          </h2>
           <div class="flex flex-col gap-2.5">
             <div class="flex items-center justify-between gap-2">
-              <span class="text-callout font-medium">{t("imgconv.watermark")}</span>
+              <span class="text-callout font-medium">{t("imgconv.watermarkOn")}</span>
               {@render toggleSwitch(
                 settings.watermarkOn,
                 (next) => updateSettings({ watermarkOn: next }),
@@ -1816,16 +1816,15 @@
               {/if}
             {/if}
           </div>
-        </details>
+        </section>
 
-        <!-- Disclosure 3: DPI, SVG & Output Naming -->
-        <details class="mynx-inspector-section">
-          <summary>
+        <section class="mynx-img-setting-group" aria-labelledby="{id}-output">
+          <h2 id="{id}-output">
             <span class="min-w-0 flex-1">{t("imgconv.secDpiOutput")}</span>
             {#if settings.dpi}
               <span class="mynx-chip mynx-num text-accent">{settings.dpi} DPI</span>
             {/if}
-          </summary>
+          </h2>
           <div class="flex flex-col gap-2.5">
             <div class="flex flex-col gap-1">
               <span class="flex items-center gap-1.5 text-footnote font-medium text-text-secondary">
@@ -1976,7 +1975,7 @@
               <p class="text-caption2 text-text-secondary">{t("imgconv.outputHint")}</p>
             </div>
           </div>
-        </details>
+        </section>
       </div>
 
       <!-- Sticky Inspector Export Footer -->
@@ -2085,10 +2084,43 @@
 </Modal>
 
 <style>
+  .mynx-img-studio {
+    container: image-workspace / inline-size;
+  }
+
   .mynx-img-grid {
     display: grid;
+    flex: none;
     grid-template-columns: minmax(0, 1fr);
     gap: 12px;
+  }
+
+  .mynx-img-stage {
+    min-block-size: 20rem;
+    max-block-size: 36rem;
+  }
+
+  .mynx-img-inspector {
+    container: image-inspector / inline-size;
+  }
+
+  .mynx-img-setting-group {
+    display: grid;
+    gap: 0.625rem;
+    padding-block: 0.75rem;
+    border-block-end: 1px solid var(--color-separator);
+  }
+
+  .mynx-img-setting-group:last-child {
+    border-block-end: 0;
+  }
+
+  .mynx-img-setting-group > h2 {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: var(--text-callout);
+    font-weight: 600;
   }
 
   .mynx-hero-emblem {
@@ -2129,22 +2161,27 @@
     height: 40px;
   }
 
-  @media (max-width: 819px) {
-    .mynx-img-studio {
-      height: auto;
-      min-height: 100%;
-      overflow-y: auto;
+  @container image-workspace (inline-size >= 40rem) {
+    .mynx-img-grid {
+      flex: 1;
+      grid-template-columns: minmax(0, 4fr) minmax(0, 5fr);
+      grid-template-rows: minmax(0, 1fr);
     }
 
     .mynx-img-stage {
-      min-height: 360px;
+      min-block-size: 0;
+      max-block-size: none;
+    }
+
+    .mynx-img-settings {
+      overflow-y: auto;
+      padding-inline: 1rem;
     }
   }
 
-  @media (min-width: 820px) {
-    .mynx-img-grid {
-      grid-template-columns: minmax(0, 1fr) 316px;
-      grid-template-rows: minmax(0, 1fr);
+  @container image-inspector (inline-size >= 30rem) {
+    .mynx-img-formats {
+      grid-template-columns: repeat(6, minmax(0, 1fr));
     }
   }
 </style>

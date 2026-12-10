@@ -1,6 +1,7 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import type { SettingsDoc } from "../../lib/contracts/generated/settings/SettingsDoc.js";
 import type { ConvertEvent } from "../../lib/contracts/generated/image/ConvertEvent.js";
+import type { ImagePreview } from "../../lib/contracts/generated/image/ImagePreview.js";
 import { app } from "../../app/state.svelte";
 import {
   BUILT_IN_PRESETS,
@@ -23,10 +24,12 @@ import {
   loadImageSettings,
   mergeSettings,
   removeItem,
+  requestPreview,
   retryFailedConversion,
   runConversion,
   saveCustomPreset,
   saveImageSettingsNow,
+  selectPreviewFile,
   updateSettings,
   updateTransform,
 } from "./state.svelte";
@@ -94,7 +97,6 @@ function makeDoc(overrides: Partial<SettingsDoc> = {}): SettingsDoc {
 function resetState(): void {
   imageState.files = [];
   imageState.selectedPath = null;
-  imageState.previewOpen = false;
   imageState.preview = null;
   imageState.previewLoading = false;
   imageState.previewError = null;
@@ -126,6 +128,58 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe("on-demand comparison", () => {
+  const preview: ImagePreview = {
+    v: 1,
+    originalDataUrl: "original",
+    previewDataUrl: "converted",
+    originalWidth: 1200,
+    originalHeight: 800,
+    outputWidth: 1200,
+    outputHeight: 800,
+    originalBytes: 1024,
+    outputBytes: 512,
+    outputFormat: "png",
+  };
+
+  it("encodes only on explicit request, including after adjusting settings", async () => {
+    appendFiles(["C:/photos/a.jpg"]);
+    updateSettings({ quality: 70 });
+    expect(mocks.fetchImagePreview).not.toHaveBeenCalled();
+
+    mocks.fetchImagePreview.mockResolvedValue(preview);
+    requestPreview();
+    await flush();
+    expect(imageState.preview).toEqual(preview);
+
+    updateSettings({ quality: 80 });
+    expect(imageState.preview).toBeNull();
+    expect(mocks.fetchImagePreview).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs only the latest queued request and discards a result for an old selection", async () => {
+    const first = deferred<ImagePreview>();
+    const latest = { ...preview, outputBytes: 256 };
+    mocks.fetchImagePreview.mockReturnValueOnce(first.promise).mockResolvedValueOnce(latest);
+    appendFiles(["C:/photos/a.jpg", "C:/photos/b.jpg", "C:/photos/c.jpg"]);
+    requestPreview();
+    selectPreviewFile("C:/photos/b.jpg");
+    requestPreview();
+    selectPreviewFile("C:/photos/c.jpg");
+    requestPreview();
+    expect(mocks.fetchImagePreview).toHaveBeenCalledTimes(1);
+
+    first.resolve(preview);
+    await flush();
+    expect(mocks.fetchImagePreview.mock.calls.map(([path]) => path)).toEqual([
+      "C:/photos/a.jpg",
+      "C:/photos/c.jpg",
+    ]);
+    expect(imageState.preview).toEqual(latest);
+    expect(imageState.previewLoading).toBe(false);
+  });
 });
 
 describe("mergeSettings (legacy parity)", () => {

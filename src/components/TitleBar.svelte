@@ -162,11 +162,17 @@
     </div>
   {/if}
 
+  {#if !chromeMac && app.route === "/"}
+    <span class="mynx-titlebar-home-logo grid shrink-0 place-items-center" data-tauri-drag-region>
+      <img src="/mynx.svg" alt="" class="h-7 w-7" data-tauri-drag-region />
+    </span>
+  {/if}
+
   <div
     class="flex min-w-0 flex-1 items-center gap-3 {chromeMac ? 'px-3' : 'px-4'}"
     data-tauri-drag-region
   >
-    {#if !chromeMac}
+    {#if !chromeMac && app.route !== "/"}
       <img src="/mynx.svg" alt="" class="h-7 w-7" data-tauri-drag-region />
     {/if}
     <span class={titleClass} data-tauri-drag-region>{windowTitle}</span>

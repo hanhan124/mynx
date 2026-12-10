@@ -157,7 +157,7 @@
   <TitleBar />
   <UpdateBanner />
   <div class="mynx-shell-body flex min-h-0 flex-1">
-    <NavRail />
+    <NavRail railWidth={sidebarWidth} />
     <ColumnResizeHandle
       label={t("layout.resizeSidebar")}
       value={sidebarWidth}

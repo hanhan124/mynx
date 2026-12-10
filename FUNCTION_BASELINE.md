@@ -263,7 +263,7 @@ tga, pnm, pbm, pgm, ppm, pam, qoi, dds, svg, avif, heic, heif
 - 批量几何与色彩变换：尺寸缩放（最长边/宽/高/Fit/Fill/Exact/百分比 + 不放大小图 + 插值算法）、旋转（90°/180°/270°）、水平/垂直翻转、自动去白边（Auto-trim）、灰度、反相、透明铺底
 - `subfolder`、`alongside`、`custom`、保持源目录层级（`preserveTree`）及命名模板（`{name}`、`{index}`、`{width}x{height}`、`{format}`、`{date}`）
 - 文字或图片水印：字体、字号、粗体、黑白或自定义十六进制颜色、透明度、旋转角度、九宫格与平铺（含间距）、背景与 logo 缩放
-- 内存级实时前后分屏对比预览（`image_preview`，不写盘）与 `Ctrl+V` 剪贴板图像粘贴暂存
+- 按需生成内存级前后分屏对比预览（`image_preview`，不写盘），并支持 `Ctrl+V` 剪贴板图像粘贴暂存
 - 原图不被覆盖
 
 ### 事件和输出

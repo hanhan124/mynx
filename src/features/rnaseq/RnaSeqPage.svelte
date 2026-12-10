@@ -56,14 +56,6 @@
     type StepId,
   } from "./state.svelte";
 
-  /**
-   * RNA-seq Workbench Shell (macOS 27 Liquid Glass):
-   * - Top segmented 5-stage stepper + compact utility pills (History, Config, R deps)
-   *   + unified Run Split-Button (frees 100% horizontal width from double-sidebar squeeze).
-   * - Full-width central workspace per stage.
-   * - Slim collapsible bottom run progress & log drawer (hidden when idle).
-   */
-
   const STAGES: Array<{ id: Exclude<StepId, "history">; labelKey: string }> = [
     { id: "import", labelKey: "rnaseq.stageData" },
     { id: "design", labelKey: "rnaseq.stageDesign" },
@@ -286,7 +278,7 @@
   {/if}
 {/snippet}
 
-<section class="flex h-full min-h-0 flex-col gap-3 p-3 sm:p-4">
+<section class="rna-workbench flex h-full min-h-0 flex-col gap-3 p-3 sm:p-4">
   <h1 class="mynx-page-title">{t("rnaseq.title")}</h1>
 
   {#if !rnaseq.configReady}
@@ -295,27 +287,25 @@
       {t("common.loading")}
     </div>
   {:else}
-    <!-- ── Top Glass Project Stepper & Action Bar ───────────────────────── -->
-    <header class="mynx-card flex flex-wrap items-center gap-2 px-2.5 py-2">
-      <!-- 5-Stage Segmented Stepper -->
+    <header class="mynx-card shrink-0">
       <nav
         aria-label={t("rnaseq.title")}
-        class="flex max-w-full items-center gap-1 overflow-x-auto rounded-lg bg-surface-2/70 p-0.5"
+        class="rna-stages grid gap-1 p-2"
       >
         {#each STAGES as stage, idx (stage.id)}
           {@const active = rnaseq.step === stage.id}
           {@const ready = stageReady(stage.id)}
           <button
             type="button"
-            class="inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1 text-callout transition-colors {active
-              ? 'bg-surface font-semibold text-accent shadow-xs'
+            class="rna-stage flex min-h-9 min-w-0 items-center gap-1.5 rounded-(--mynx-radius-control) px-2 py-1 text-left text-callout transition-colors {active
+              ? 'bg-selected font-semibold text-accent'
               : 'text-text-secondary hover:bg-hover hover:text-text'}"
             aria-current={active ? "step" : undefined}
             onclick={() => goStep(stage.id)}
           >
-            <span class="mynx-num text-caption2 opacity-65">{idx + 1}</span>
+            <span class="mynx-num text-caption2" aria-hidden="true">{idx + 1}</span>
             {@render stageIcon(stage.id)}
-            <span>{t(stage.labelKey)}</span>
+            <span class="min-w-0">{t(stage.labelKey)}</span>
             {#if stage.id === "results" && rnaseq.resultFiles.length > 0}
               <span class="mynx-badge mynx-badge-success mynx-count mynx-num">
                 {rnaseq.resultFiles.length}
@@ -327,8 +317,7 @@
         {/each}
       </nav>
 
-      <!-- Right Utility Capsules + Unified Run Split-Button -->
-      <div class="ml-auto flex flex-wrap items-center gap-1.5">
+      <div class="flex flex-wrap items-center gap-1.5 border-t border-separator px-2 py-1.5">
         <!-- R Environment Status Pill -->
         <button
           type="button"
@@ -358,6 +347,8 @@
           type="button"
           class="mynx-btn h-8 gap-1.5 px-2.5 text-footnote"
           onclick={openHistoryModal}
+          aria-label={t("rnaseq.history")}
+          title={t("rnaseq.history")}
         >
           <IconHistory size={14} stroke={1.75} aria-hidden="true" />
           <span class="hidden sm:inline">{t("rnaseq.history")}</span>
@@ -370,6 +361,8 @@
             class="mynx-btn h-8 gap-1 px-2.5 text-footnote"
             aria-haspopup="menu"
             aria-expanded={configMenuOpen}
+            aria-label={t("rnaseq.configMenu")}
+            title={t("rnaseq.configMenu")}
             onclick={() => {
               configMenuOpen = !configMenuOpen;
               runMenuOpen = false;
@@ -425,7 +418,7 @@
         {#if running}
           <button
             type="button"
-            class="mynx-btn mynx-btn-danger h-8 gap-1.5 px-3"
+            class="mynx-btn mynx-btn-danger ms-auto h-8 gap-1.5 px-3"
             onclick={() => void cancelRun()}
           >
             <IconPlayerStop size={14} stroke={1.75} aria-hidden="true" />
@@ -433,7 +426,7 @@
             <span class="mynx-mono mynx-num text-footnote opacity-85">{elapsedSec}s</span>
           </button>
         {:else}
-          <div class="relative inline-flex items-center" onclick={(e) => e.stopPropagation()} role="none">
+          <div class="relative ms-auto inline-flex items-center" onclick={(e) => e.stopPropagation()} role="none">
             <button
               type="button"
               class="mynx-btn mynx-btn-primary h-8 gap-1.5 rounded-r-none px-3"
@@ -570,6 +563,8 @@
               type="button"
               class="mynx-btn h-6 gap-1 px-2 text-footnote"
               onclick={() => (logDrawerOpen = !logDrawerOpen)}
+              aria-label={t("rnaseq.logTitle", { count: rnaseq.logs.length })}
+              aria-expanded={logDrawerOpen}
             >
               <IconTerminal size={12} stroke={1.75} aria-hidden="true" />
               <span class="mynx-num">{rnaseq.logs.length}</span>
@@ -658,6 +653,26 @@
     {/if}
   </div>
 </Modal>
+
+<style>
+  .rna-workbench {
+    container: rna-workbench / inline-size;
+  }
+
+  .rna-stages {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+  }
+
+  .rna-stage > :global(svg) {
+    flex: none;
+  }
+
+  @container rna-workbench (inline-size >= 38rem) {
+    .rna-stages {
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+    }
+  }
+</style>
 
 <!-- ── R Packages & Live Install Logs Modal ───────────────────────────── -->
 <Modal bind:open={rDepsModalOpen} title={t("rnaseq.rPackages")} width={640}>

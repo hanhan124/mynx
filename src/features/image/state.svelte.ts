@@ -455,7 +455,6 @@ export type FinishedSummary = Extract<ConvertEvent, { kind: "finished" }>;
 export interface ImageState {
   files: ImageFileItem[];
   selectedPath: string | null;
-  previewOpen: boolean;
   preview: ImagePreview | null;
   previewLoading: boolean;
   previewError: string | null;
@@ -474,7 +473,6 @@ export interface ImageState {
 export const imageState = $state<ImageState>({
   files: [],
   selectedPath: null,
-  previewOpen: true,
   preview: null,
   previewLoading: false,
   previewError: null,
@@ -514,6 +512,7 @@ export function loadImageSettings(): void {
     try {
       const doc = await settingsLoad();
       imageState.settings = mergeSettings(doc.imageConverterOptions);
+      invalidatePreview();
     } catch {
       // Settings unavailable: keep the defaults.
     }
@@ -545,7 +544,7 @@ export async function saveImageSettingsNow(): Promise<void> {
 export function updateSettings(patch: Partial<ConverterSettings>): void {
   imageState.settings = { ...imageState.settings, ...patch };
   scheduleSettingsSave();
-  schedulePreview();
+  invalidatePreview();
 }
 
 export function updateTransform(patch: Partial<TransformSettings>): void {
@@ -623,65 +622,58 @@ export function deleteCustomPreset(id: string): void {
 }
 
 /* ---------------------------------------------------------------------------
- * Live Before / After preview (debounced, in-memory).
+ * On-demand Before / After preview (in-memory).
  * ------------------------------------------------------------------------- */
 
-const PREVIEW_DEBOUNCE_MS = 260;
-let previewTimer: ReturnType<typeof setTimeout> | null = null;
 let previewGeneration = 0;
+let previewInFlight = false;
+let pendingPreview: { path: string; generation: number } | null = null;
 
 export function selectPreviewFile(path: string | null): void {
   if (imageState.selectedPath === path) return;
   imageState.selectedPath = path;
-  schedulePreview(true);
+  invalidatePreview();
 }
 
-export function setPreviewOpen(open: boolean): void {
-  imageState.previewOpen = open;
-  if (open) schedulePreview(true);
+function invalidatePreview(): void {
+  previewGeneration += 1;
+  pendingPreview = null;
+  imageState.preview = null;
+  imageState.previewError = null;
+  imageState.previewLoading = false;
 }
 
-export function schedulePreview(immediate = false): void {
-  if (previewTimer !== null) {
-    clearTimeout(previewTimer);
-    previewTimer = null;
-  }
-  const targetPath = imageState.selectedPath;
-  if (!imageState.previewOpen || !targetPath) {
-    if (!targetPath) {
-      imageState.preview = null;
-      imageState.previewError = null;
-      imageState.previewLoading = false;
-    }
-    return;
-  }
-  const gen = ++previewGeneration;
-  const run = async () => {
-    imageState.previewLoading = true;
-    imageState.previewError = null;
-    const opts = buildConvertOptions(imageState.settings, [targetPath]);
-    try {
-      const result = await fetchImagePreview(targetPath, opts, 960);
-      if (gen !== previewGeneration) return;
-      imageState.preview = result;
-      imageState.previewError = null;
-    } catch (err) {
-      if (gen !== previewGeneration) return;
-      imageState.preview = null;
-      imageState.previewError = detailOf(err);
-    } finally {
-      if (gen === previewGeneration) {
-        imageState.previewLoading = false;
+export function requestPreview(): void {
+  const path = imageState.selectedPath;
+  if (!path || imageState.running || imageState.previewLoading) return;
+  pendingPreview = { path, generation: ++previewGeneration };
+  imageState.previewLoading = true;
+  imageState.previewError = null;
+  void drainPreviews();
+}
+
+async function drainPreviews(): Promise<void> {
+  if (previewInFlight) return;
+  previewInFlight = true;
+  try {
+    while (pendingPreview) {
+      const { path, generation } = pendingPreview;
+      pendingPreview = null;
+      try {
+        const opts = buildConvertOptions(imageState.settings, [path]);
+        const result = await fetchImagePreview(path, opts, 960);
+        if (generation === previewGeneration) imageState.preview = result;
+      } catch (err) {
+        if (generation === previewGeneration) {
+          imageState.preview = null;
+          imageState.previewError = detailOf(err);
+        }
+      } finally {
+        if (generation === previewGeneration) imageState.previewLoading = false;
       }
     }
-  };
-  if (immediate) {
-    void run();
-  } else {
-    previewTimer = setTimeout(() => {
-      previewTimer = null;
-      void run();
-    }, PREVIEW_DEBOUNCE_MS);
+  } finally {
+    previewInFlight = false;
   }
 }
 
@@ -707,8 +699,7 @@ export function appendFiles(paths: string[]): void {
   if (additions.length > 0) {
     imageState.files.push(...additions);
     if (!imageState.selectedPath) {
-      imageState.selectedPath = additions[0].path;
-      schedulePreview(true);
+      selectPreviewFile(additions[0].path);
     }
   }
 }
@@ -765,8 +756,7 @@ export async function addPastedImageBlobs(blobs: Array<{ bytes: Uint8Array; name
   }
   if (staged.length > 0) {
     appendFiles(staged);
-    imageState.selectedPath = staged[staged.length - 1];
-    schedulePreview(true);
+    selectPreviewFile(staged[staged.length - 1]);
     pushToast("success", t("imgconv.pasteAdded", { count: staged.length }));
   }
 }
@@ -777,20 +767,16 @@ export function removeItem(path: string): void {
   pendingThumbs.delete(path);
   if (imageState.selectedPath === path) {
     const fallback = imageState.files[Math.min(index, imageState.files.length - 1)]?.path ?? null;
-    imageState.selectedPath = fallback;
-    schedulePreview(true);
+    selectPreviewFile(fallback);
   }
 }
 
 export function clearAll(): void {
   if (imageState.running) return;
   intakeGeneration += 1;
-  previewGeneration += 1;
   imageState.files.splice(0, imageState.files.length);
   imageState.selectedPath = null;
-  imageState.preview = null;
-  imageState.previewError = null;
-  imageState.previewLoading = false;
+  invalidatePreview();
   pendingThumbs.clear();
 }
 
@@ -805,19 +791,21 @@ const pendingThumbs = new SvelteSet<string>();
 let thumbPumpActive = false;
 
 export function scheduleThumbnails(): void {
-  if (thumbPumpActive) return;
+  if (thumbPumpActive || imageState.running) return;
   thumbPumpActive = true;
   void pumpThumbnails();
 }
 
 async function pumpThumbnails(): Promise<void> {
   try {
-    for (;;) {
-      const missing = imageState.files
-        .slice(0, THUMBNAIL_LIMIT)
-        .filter((item) => item.thumb === null && !pendingThumbs.has(item.path));
-      if (missing.length === 0) break;
-      const batch = missing.slice(0, THUMBNAIL_BATCH);
+    while (!imageState.running) {
+      const selectedPath = imageState.selectedPath;
+      const selected = imageState.files.find((item) => item.path === selectedPath);
+      const rest = imageState.files.slice(0, THUMBNAIL_LIMIT).filter((item) => item.path !== selectedPath);
+      const batch = (selected ? [selected, ...rest] : rest)
+        .filter((item) => item.thumb === null && !pendingThumbs.has(item.path))
+        .slice(0, THUMBNAIL_BATCH);
+      if (batch.length === 0) break;
       await Promise.all(
         batch.map(async (item) => {
           pendingThumbs.add(item.path);
@@ -907,6 +895,7 @@ export async function runConversion(explicitFiles?: string[]): Promise<void> {
   imageState.results = [];
   imageState.summary = null;
   imageState.running = true;
+  if (imageState.previewLoading) invalidatePreview();
   imageState.cancelling = false;
   imageState.cancelRequested = false;
   imageState.progress = 0;

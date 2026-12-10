@@ -2,12 +2,7 @@
   import IconArrowsHorizontal from "@tabler/icons-svelte/icons/arrows-horizontal";
   import IconRefresh from "@tabler/icons-svelte/icons/refresh";
   import { t } from "../../app/i18n.svelte";
-  import {
-    baseName,
-    formatBytes,
-    imageState,
-    schedulePreview,
-  } from "./state.svelte";
+  import { baseName, formatBytes, imageState, requestPreview } from "./state.svelte";
 
   type ViewMode = "split" | "before" | "after";
 
@@ -25,6 +20,9 @@
   const preview = $derived(imageState.preview);
   const selectedName = $derived(
     imageState.selectedPath ? baseName(imageState.selectedPath) : null,
+  );
+  const selectedThumbnail = $derived(
+    imageState.files.find((item) => item.path === imageState.selectedPath)?.thumb,
   );
 
   const deltaLabel = $derived.by(() => {
@@ -89,11 +87,12 @@
       aria-label={t("imgconv.previewTitle")}
     >
       {#each VIEW_MODES as mode (mode.id)}
-        {@const active = viewMode === mode.id}
+        {@const active = (preview ? viewMode : "before") === mode.id}
         <button
           type="button"
           role="tab"
           aria-selected={active}
+          disabled={!preview && mode.id !== "before"}
           class="rounded-md px-2.5 py-1 text-footnote transition-colors {active
             ? 'bg-surface font-semibold text-accent shadow-xs'
             : 'text-text-secondary hover:text-text'}"
@@ -132,18 +131,20 @@
       {#if imageState.selectedPath}
         <button
           type="button"
-          class="mynx-btn mynx-btn-ghost h-7 w-7 min-h-7 justify-center rounded-full p-0"
-          onclick={() => schedulePreview(true)}
-          disabled={imageState.previewLoading}
-          aria-label={t("imgconv.previewRefresh")}
-          title={t("imgconv.previewRefresh")}
+          class="mynx-btn h-7 min-h-7 gap-1.5 px-2.5 text-footnote"
+          onclick={() => {
+            if (!preview) viewMode = "split";
+            requestPreview();
+          }}
+          disabled={imageState.previewLoading || imageState.running}
         >
           <IconRefresh
             size={14}
             stroke={1.75}
-            class={imageState.previewLoading ? "animate-spin" : ""}
+            class={imageState.previewLoading ? "motion-safe:animate-spin" : ""}
             aria-hidden="true"
           />
+          {t(preview ? "imgconv.previewRefresh" : "imgconv.previewGenerate")}
         </button>
       {/if}
     </div>
@@ -152,10 +153,6 @@
   {#if !imageState.selectedPath}
     <div class="flex min-h-0 flex-1 items-center justify-center p-6 text-center text-callout text-text-secondary">
       {t("imgconv.previewEmpty")}
-    </div>
-  {:else if imageState.previewError}
-    <div class="flex min-h-0 flex-1 items-center justify-center p-6 text-center text-callout text-danger">
-      {imageState.previewError}
     </div>
   {:else if preview}
     {#if viewMode === "split"}
@@ -218,8 +215,9 @@
         {#if imageState.previewLoading}
           <span
             class="pointer-events-none absolute right-2.5 top-2.5 rounded-full border border-border bg-elevated/85 px-2.5 py-0.5 text-caption2 text-text-secondary backdrop-blur"
+            role="status"
           >
-            {t("common.loading")}
+            {t("imgconv.previewPreparing")}
           </span>
         {/if}
       </div>
@@ -243,15 +241,31 @@
         {#if imageState.previewLoading}
           <span
             class="pointer-events-none absolute right-2.5 top-2.5 rounded-full border border-border bg-elevated/85 px-2.5 py-0.5 text-caption2 text-text-secondary backdrop-blur"
+            role="status"
           >
-            {t("common.loading")}
+            {t("imgconv.previewPreparing")}
           </span>
         {/if}
       </div>
     {/if}
+  {:else if selectedThumbnail}
+    <div class="mynx-checker relative flex min-h-0 flex-1 items-center justify-center overflow-hidden">
+      <img
+        src={selectedThumbnail}
+        alt={t("imgconv.previewThumbnail")}
+        class="h-full w-full max-h-64 max-w-64 object-contain p-3"
+        draggable="false"
+      />
+      <span
+        class="absolute inset-x-2.5 bottom-2.5 mx-auto w-fit rounded-(--mynx-radius-control) border border-border bg-elevated px-2.5 py-1 text-center text-footnote text-text-secondary"
+        role="status"
+      >
+        {imageState.previewError ?? t(imageState.previewLoading ? "imgconv.previewPreparing" : "imgconv.previewThumbnail")}
+      </span>
+    </div>
   {:else}
-    <div class="flex min-h-0 flex-1 items-center justify-center p-6 text-callout text-text-secondary">
-      {t("common.loading")}
+    <div class="flex min-h-0 flex-1 items-center justify-center p-6 text-center text-callout text-text-secondary" role="status">
+      {imageState.previewError ?? t(imageState.previewLoading ? "imgconv.previewPreparing" : "imgconv.beforeThumbnailLoading")}
     </div>
   {/if}
 </div>

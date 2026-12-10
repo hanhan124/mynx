@@ -3019,7 +3019,7 @@ dependencies = [
 
 [[package]]
 name = "mynx-next"
-version = "3.0.7"
+version = "3.0.8"
 dependencies = [
  "dunce",
  "mynx-charts",

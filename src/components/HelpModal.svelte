@@ -1,4 +1,12 @@
 <script lang="ts">
+  import { Tabs } from "bits-ui";
+  import IconBook from "@tabler/icons-svelte/icons/book";
+  import IconListDetails from "@tabler/icons-svelte/icons/list-details";
+  import IconRoute from "@tabler/icons-svelte/icons/route";
+  import IconTool from "@tabler/icons-svelte/icons/tool";
+  import IconFileSpreadsheet from "@tabler/icons-svelte/icons/file-spreadsheet";
+  import IconFileText from "@tabler/icons-svelte/icons/file-text";
+  import RnaSeqHelpModes from "../features/rnaseq/RnaSeqHelpModes.svelte";
   import IconChartBar from "@tabler/icons-svelte/icons/chart-bar";
   import IconChartHistogram from "@tabler/icons-svelte/icons/chart-histogram";
   import IconDna2 from "@tabler/icons-svelte/icons/dna-2";
@@ -51,43 +59,43 @@
   });
 
   const PageIcon = $derived(pageIcons[key]);
+  const title = $derived(t("help.manual.title", { tool: toolName }));
   const intro = $derived(t(`help.${key}.body`));
-  const principle = $derived(t(`help.${key}.principle`).split("\n").filter((s) => s.trim()));
-  const prepare = $derived(t(`help.${key}.prepare`).split("\n").filter((s) => s.trim()));
-  const flow = $derived(t(`help.${key}.flow`).split("\n").filter((s) => s.trim()));
-  const steps = $derived.by(() =>
-    t(`help.${key}.steps`)
-      .split("\n")
-      .filter((s) => s.trim())
-      .map((entry) => {
-        const separator = entry.search(/[：:]/);
-        return separator < 0
-          ? { title: entry, detail: "" }
-          : {
-              title: entry.slice(0, separator).trim(),
-              detail: entry.slice(separator + 1).trim(),
-            };
-      }),
-  );
-  const controls = $derived.by(() =>
-    t(`help.${key}.buttons`)
-      .split("\n")
-      .filter((s) => s.trim())
-      .map((entry) => {
-        const separator = entry.search(/[：:]/);
-        return separator < 0
-          ? { name: t("help.manual.other"), detail: entry }
-          : {
-              name: entry.slice(0, separator).trim(),
-              detail: entry.slice(separator + 1).trim(),
-            };
-      }),
-  );
-  const results = $derived(t(`help.${key}.results`).split("\n").filter((s) => s.trim()));
-  const troubleshooting = $derived(
-    t(`help.${key}.troubleshooting`).split("\n").filter((s) => s.trim()),
-  );
+  const principle = $derived(lines(t(`help.${key}.principle`)));
+  const prepare = $derived(lines(t(`help.${key}.prepare`)));
+  const flow = $derived(lines(t(`help.${key}.flow`)));
+  const paths = $derived(flow.map(splitEntry));
+  const steps = $derived(lines(t(`help.${key}.steps`)).map(splitEntry));
+  const controls = $derived(lines(t(`help.${key}.buttons`)).map(splitEntry));
+  const results = $derived(lines(t(`help.${key}.results`)));
+  const troubleshooting = $derived(lines(t(`help.${key}.troubleshooting`)).map(splitEntry));
+  const guideTabs = [
+    { id: "workflow", label: "help.manual.workflowTab", Icon: IconBook },
+    { id: "modes", label: "help.rnaseq.modesTab", Icon: IconRoute, tool: "rnaseq" },
+    { id: "reference", label: "help.manual.referenceTab", Icon: IconListDetails },
+    { id: "troubleshooting", label: "help.manual.troubleshootingTab", Icon: IconTool },
+    { id: "templates", label: "help.manual.templatesTab", Icon: IconFileSpreadsheet, tool: "qpcr" },
+  ] as const;
+  let layoutWidth = $state(0);
+  const orientation = $derived(layoutWidth >= 688 ? "vertical" : "horizontal");
+
   const qpcrTemplate = $derived(qpcrAnalysisTemplate(app.language));
+  const qpcrExampleRows = [
+    ["ReferenceGene", "Control", "20.3"],
+    ["TargetGene", "Control", "25.1"],
+    ["ReferenceGene", "Treatment", "20.1"],
+    ["TargetGene", "Treatment", "22.4"],
+  ];
+
+  function lines(value: string): string[] {
+    return value.split("\n").map((line) => line.trim()).filter(Boolean);
+  }
+
+  function splitEntry(entry: string): { title: string; detail: string } {
+    const separator = entry.search(/[：:]/);
+    if (separator < 0) return { title: entry, detail: "" };
+    return { title: entry.slice(0, separator).trim(), detail: entry.slice(separator + 1).trim() };
+  }
 
   async function downloadQpcrTemplate(): Promise<void> {
     try {
@@ -126,563 +134,431 @@
   }
 </script>
 
-<Modal bind:open={app.helpOpen} title={t("help.label")} description={intro} width={key === "rnaseq" ? 860 : 760}>
-  <article class="help-layout mynx-help flex min-w-0 flex-col gap-5">
-    <div class="flex min-w-0 items-center gap-2.5">
-      <span class="mynx-help-icon flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-surface-2 text-accent">
-        <PageIcon size={18} stroke={1.7} aria-hidden="true" />
-      </span>
-      <h2 class="min-w-0 text-headline font-semibold">{toolName}</h2>
-    </div>
+{#snippet prose(value: string)}
+  {#each value.split(/`([^`]+)`/g) as part, index (index)}
+    {#if index % 2 === 1}
+      <code class="help-code">{part}</code>
+    {:else}{part}{/if}
+  {/each}
+{/snippet}
 
-    <section class="flex flex-col gap-1.5">
-      <h3 class="text-body font-semibold text-text">{t("help.manual.flow")}</h3>
-      <ol class="help-flow" aria-label={t("help.manual.flow")}>
-        {#each flow as stage, i (i)}
-          <li class="help-flow-step">
-            <span class="help-flow-marker" aria-hidden="true">{i + 1}</span>
-            <span class="help-flow-label">{stage}</span>
-          </li>
-        {/each}
-      </ol>
-    </section>
+{#snippet noteList(items: string[])}
+  <ul class="help-notes grid gap-2.5 text-body leading-relaxed text-text-secondary">
+    {#each items as item, index (index)}
+      <li>{@render prose(item)}</li>
+    {/each}
+  </ul>
+{/snippet}
 
-    <div class="help-two-col min-w-0">
-      <section class="min-w-0 border-s-2 border-accent/35 ps-3">
-        <h3 class="mb-2 text-body font-semibold text-text">{t("help.manual.principle")}</h3>
-        <ul class="flex flex-col gap-2">
-          {#each principle as item, i (i)}
-            <li class="text-body leading-relaxed text-text-secondary">{item}</li>
+<Modal bind:open={app.helpOpen} {title} description={intro} width={960} panelClass="mynx-help-panel">
+  {#snippet titleIcon()}
+    <span class="grid size-9 shrink-0 place-items-center rounded-(--mynx-radius-control) bg-selected text-accent">
+      <PageIcon size={19} stroke={1.75} aria-hidden="true" />
+    </span>
+  {/snippet}
+
+  <div class="help-layout min-h-0 flex-1" bind:clientWidth={layoutWidth}>
+    {#key key}
+      <Tabs.Root value="workflow" {orientation} class="mynx-help-tabs">
+        <Tabs.List aria-label={title} class="mynx-help-sections">
+          {#each guideTabs as tab (tab.id)}
+            {#if !("tool" in tab) || tab.tool === key}
+              <Tabs.Trigger value={tab.id} class="mynx-help-section">
+                <tab.Icon size={17} stroke={1.7} aria-hidden="true" />
+                {t(tab.label)}
+              </Tabs.Trigger>
+            {/if}
           {/each}
-        </ul>
-      </section>
+        </Tabs.List>
 
-      <section class="min-w-0 border-s-2 border-border ps-3">
-        <h3 class="mb-2 text-body font-semibold text-text">{t("help.manual.prepare")}</h3>
-        <ul class="flex flex-col gap-2">
-          {#each prepare as item, i (i)}
-            <li class="text-body leading-relaxed text-text-secondary">{item}</li>
-          {/each}
-        </ul>
-      </section>
-    </div>
-
-    <section class="flex flex-col gap-1.5">
-      <h3 class="text-body font-semibold text-text">{t("help.manual.steps")}</h3>
-      <ol class="flex flex-col divide-y divide-border">
-        {#each steps as step, i (i)}
-          <li class="flex min-w-0 gap-3 py-2.5 first:pt-1 last:pb-1">
-            <span
-              class="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-accent/10 text-callout font-semibold text-accent"
-            >{i + 1}</span>
-            <div class="min-w-0 flex-1">
-              <p class="text-body font-medium leading-relaxed text-text">{step.title}</p>
-              {#if step.detail}
-                <p class="mt-0.5 text-body leading-relaxed text-text-secondary">{step.detail}</p>
+        <Tabs.Content value="workflow" class="mynx-help-chapter">
+          <article class="help-reading">
+            <section class="help-overview">
+              <h2 class="text-headline font-semibold">{t("help.manual.flow")}</h2>
+              {#if key === "qpcr"}
+                <dl class="mt-2 divide-y divide-separator">
+                  {#each paths as path (path.title)}
+                    <div class="help-definition-row">
+                      <dt class="text-callout font-semibold">{path.title}</dt>
+                      <dd class="text-body leading-relaxed text-text-secondary">{@render prose(path.detail)}</dd>
+                    </div>
+                  {/each}
+                </dl>
+              {:else}
+                <ol class="help-flow" style:--help-flow-count={flow.length}>
+                  {#each flow as stage, index (index)}
+                    <li class="help-flow-step">
+                      <span class="help-flow-marker mynx-num" aria-hidden="true">{index + 1}</span>
+                      <span class="text-callout font-semibold leading-snug">{stage}</span>
+                    </li>
+                  {/each}
+                </ol>
               {/if}
-            </div>
-          </li>
-        {/each}
-      </ol>
-    </section>
+            </section>
 
-    <section class="flex flex-col gap-1.5">
-      <h3 class="text-body font-semibold text-text">{t("help.manual.buttons")}</h3>
-      <dl class="mynx-help-controls divide-y divide-border rounded-md border border-border">
-        {#each controls as control, i (i)}
-          <div class="help-control-row min-w-0 px-3 py-2.5">
-            <dt class="min-w-0 text-callout font-semibold leading-relaxed text-text">{control.name}</dt>
-            <dd class="min-w-0 text-body leading-relaxed text-text-secondary">{control.detail}</dd>
-          </div>
-        {/each}
-      </dl>
-    </section>
+            <section class="flex flex-col gap-2.5">
+              <h2 class="text-headline font-semibold">{t("help.manual.prepare")}</h2>
+              {@render noteList(prepare)}
+            </section>
 
-    <div class="help-two-col min-w-0">
-      <section class="min-w-0 flex flex-col gap-1.5">
-        <h3 class="text-body font-semibold text-text">{t("help.manual.results")}</h3>
-        <ul class="flex flex-col gap-2">
-          {#each results as item, i (i)}
-            <li class="text-body leading-relaxed text-text-secondary">{item}</li>
-          {/each}
-        </ul>
-      </section>
+            <section>
+              <h2 class="text-headline font-semibold">{t("help.manual.steps")}</h2>
+              <ol class="mt-2 divide-y divide-separator">
+                {#each steps as step, index (index)}
+                  <li class="help-step py-3">
+                    <span class="help-step-marker mynx-num" aria-hidden="true">{index + 1}</span>
+                    <div class="min-w-0">
+                      <h3 class="text-body font-semibold">{@render prose(step.title)}</h3>
+                      {#if step.detail}
+                        <p class="mt-1 text-body leading-relaxed text-text-secondary">{@render prose(step.detail)}</p>
+                      {/if}
+                    </div>
+                  </li>
+                {/each}
+              </ol>
+            </section>
 
-      <section class="min-w-0 flex flex-col gap-1.5">
-        <h3 class="text-body font-semibold text-text">{t("help.manual.troubleshooting")}</h3>
-        <ul class="flex flex-col gap-2">
-          {#each troubleshooting as item, i (i)}
-            <li class="text-body leading-relaxed text-text-secondary">{item}</li>
-          {/each}
-        </ul>
-      </section>
-    </div>
+            <section class="flex flex-col gap-2.5 border-t border-separator pt-4">
+              <h2 class="text-headline font-semibold">{t("help.manual.principle")}</h2>
+              {@render noteList(principle)}
+            </section>
+          </article>
+        </Tabs.Content>
 
-    {#if key === "rnaseq"}
-      <section class="flex min-w-0 flex-col gap-3 border-t border-border pt-4">
-        <div>
-          <h3 class="text-body font-semibold text-text">{t("help.rnaseq.regimesTitle")}</h3>
-          <p class="mt-1 text-callout leading-relaxed text-text-secondary">
-            {t("help.rnaseq.regimesIntro")}
-          </p>
-        </div>
+        {#if key === "rnaseq"}
+          <Tabs.Content value="modes" class="mynx-help-chapter">
+            <article class="help-reading">
+              <RnaSeqHelpModes />
+            </article>
+          </Tabs.Content>
+        {/if}
 
-        <!-- 3-Regime Comparison Matrix -->
-        <div class="mynx-help-table max-w-full overflow-auto rounded-md border border-border">
-          <table class="w-full min-w-[600px] border-separate border-spacing-0 text-left text-footnote">
-            <caption class="sr-only">{t("help.rnaseq.regimesTitle")}</caption>
-            <thead class="bg-surface-2 text-text-secondary">
-              <tr>
-                <th scope="col" class="border-b border-r border-border px-2.5 py-2 font-semibold">{t("help.rnaseq.tblRegime")}</th>
-                <th scope="col" class="border-b border-r border-border px-2.5 py-2 font-semibold">{t("help.rnaseq.tblCondition")}</th>
-                <th scope="col" class="border-b border-r border-border px-2.5 py-2 font-semibold">{t("help.rnaseq.tblEngine")}</th>
-                <th scope="col" class="border-b border-r border-border px-2.5 py-2 font-semibold">{t("help.rnaseq.tblUiParams")}</th>
-                <th scope="col" class="border-b border-border px-2.5 py-2 font-semibold">{t("help.rnaseq.tblPlots")}</th>
-              </tr>
-            </thead>
-            <tbody class="align-top text-text-secondary">
-              <tr>
-                <td class="border-b border-r border-border px-2.5 py-2 font-semibold text-success">{t("help.rnaseq.regRepName")}</td>
-                <td class="border-b border-r border-border px-2.5 py-2">{t("help.rnaseq.regRepCond")}</td>
-                <td class="border-b border-r border-border px-2.5 py-2">{t("help.rnaseq.regRepEngine")}</td>
-                <td class="border-b border-r border-border px-2.5 py-2">{t("help.rnaseq.regRepParams")}</td>
-                <td class="border-b border-border px-2.5 py-2">{t("help.rnaseq.regRepPlots")}</td>
-              </tr>
-              <tr>
-                <td class="border-b border-r border-border px-2.5 py-2 font-semibold text-warning">{t("help.rnaseq.regNoRepName")}</td>
-                <td class="border-b border-r border-border px-2.5 py-2">{t("help.rnaseq.regNoRepCond")}</td>
-                <td class="border-b border-r border-border px-2.5 py-2">{t("help.rnaseq.regNoRepEngine")}</td>
-                <td class="border-b border-r border-border px-2.5 py-2">{t("help.rnaseq.regNoRepParams")}</td>
-                <td class="border-b border-border px-2.5 py-2">{t("help.rnaseq.regNoRepPlots")}</td>
-              </tr>
-              <tr>
-                <td class="border-r border-border px-2.5 py-2 font-semibold text-accent">{t("help.rnaseq.regMixName")}</td>
-                <td class="border-r border-border px-2.5 py-2">{t("help.rnaseq.regMixCond")}</td>
-                <td class="border-r border-border px-2.5 py-2">{t("help.rnaseq.regMixEngine")}</td>
-                <td class="border-r border-border px-2.5 py-2">{t("help.rnaseq.regMixParams")}</td>
-                <td class="px-2.5 py-2">{t("help.rnaseq.regMixPlots")}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+        <Tabs.Content value="reference" class="mynx-help-chapter">
+          <article class="help-reading">
+            <section class="flex flex-col gap-3">
+              <h2 class="text-headline font-semibold">{t("help.manual.buttons")}</h2>
+              <dl class="mynx-help-controls divide-y divide-separator rounded-(--mynx-radius-control) border border-separator">
+                {#each controls as control, index (index)}
+                  <div class="help-definition-row px-3">
+                    <dt class="min-w-0 text-callout font-semibold leading-relaxed">
+                      {@render prose(control.detail ? control.title : t("help.manual.other"))}
+                    </dt>
+                    <dd class="min-w-0 text-body leading-relaxed text-text-secondary">
+                      {@render prose(control.detail || control.title)}
+                    </dd>
+                  </div>
+                {/each}
+              </dl>
+            </section>
 
-        <!-- Flowchart 1: Pure Multi-Replicate -->
-        <div class="rnaseq-flow-card rnaseq-flow-rep rounded-lg border border-border bg-surface-2/40 p-3">
-          <div class="mb-2.5 flex flex-wrap items-center gap-2">
-            <span class="mynx-badge mynx-badge-success">{t("help.rnaseq.flowRepBadge")}</span>
-            <h4 class="text-callout font-semibold text-text">{t("help.rnaseq.flowRepTitle")}</h4>
-          </div>
-          <div class="rnaseq-fc">
-            <div class="rnaseq-fc-node">
-              <span class="rnaseq-fc-step">1</span>
-              <div class="rnaseq-fc-body">
-                <div class="rnaseq-fc-title">{t("help.rnaseq.flowRepS1Title")}</div>
-                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowRepS1Desc")}</div>
-              </div>
-            </div>
-            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
-            <div class="rnaseq-fc-node">
-              <span class="rnaseq-fc-step">2</span>
-              <div class="rnaseq-fc-body">
-                <div class="rnaseq-fc-title">{t("help.rnaseq.flowRepS2Title")}</div>
-                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowRepS2Desc")}</div>
-              </div>
-            </div>
-            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
-            <div class="rnaseq-fc-split">
-              <div class="rnaseq-fc-branch">
-                <div class="rnaseq-fc-branch-tag text-accent">Option A · DESeq2</div>
-                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowRepBranchA")}</div>
-              </div>
-              <div class="rnaseq-fc-branch">
-                <div class="rnaseq-fc-branch-tag text-accent">Option B · edgeR QLF</div>
-                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowRepBranchB")}</div>
-              </div>
-            </div>
-            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
-            <div class="rnaseq-fc-node">
-              <span class="rnaseq-fc-step">4</span>
-              <div class="rnaseq-fc-body">
-                <div class="rnaseq-fc-title">{t("help.rnaseq.flowRepS4Title")}</div>
-                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowRepS4Desc")}</div>
-              </div>
-            </div>
-            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
-            <div class="rnaseq-fc-node rnaseq-fc-node-accent">
-              <span class="rnaseq-fc-step">5</span>
-              <div class="rnaseq-fc-body">
-                <div class="rnaseq-fc-title">{t("help.rnaseq.flowRepS5Title")}</div>
-                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowRepS5Desc")}</div>
-              </div>
-            </div>
-          </div>
-        </div>
+            <section class="flex flex-col gap-2.5">
+              <h2 class="text-headline font-semibold">{t("help.manual.results")}</h2>
+              {@render noteList(results)}
+            </section>
+          </article>
+        </Tabs.Content>
 
-        <!-- Flowchart 2: Pure Single-Replicate -->
-        <div class="rnaseq-flow-card rnaseq-flow-norep rounded-lg border border-border bg-surface-2/40 p-3">
-          <div class="mb-2.5 flex flex-wrap items-center gap-2">
-            <span class="mynx-badge mynx-badge-queued">{t("help.rnaseq.flowNoRepBadge")}</span>
-            <h4 class="text-callout font-semibold text-text">{t("help.rnaseq.flowNoRepTitle")}</h4>
-          </div>
-          <div class="rnaseq-fc">
-            <div class="rnaseq-fc-node">
-              <span class="rnaseq-fc-step">1</span>
-              <div class="rnaseq-fc-body">
-                <div class="rnaseq-fc-title">{t("help.rnaseq.flowNoRepS1Title")}</div>
-                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowNoRepS1Desc")}</div>
-              </div>
-            </div>
-            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
-            <div class="rnaseq-fc-node">
-              <span class="rnaseq-fc-step">2</span>
-              <div class="rnaseq-fc-body">
-                <div class="rnaseq-fc-title">{t("help.rnaseq.flowNoRepS2Title")}</div>
-                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowNoRepS2Desc")}</div>
-              </div>
-            </div>
-            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
-            <div class="rnaseq-fc-node rnaseq-fc-node-warn">
-              <span class="rnaseq-fc-step">3</span>
-              <div class="rnaseq-fc-body">
-                <div class="rnaseq-fc-title">{t("help.rnaseq.flowNoRepS3Title")}</div>
-                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowNoRepS3Desc")}</div>
-              </div>
-            </div>
-            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
-            <div class="rnaseq-fc-node">
-              <span class="rnaseq-fc-step">4</span>
-              <div class="rnaseq-fc-body">
-                <div class="rnaseq-fc-title">{t("help.rnaseq.flowNoRepS4Title")}</div>
-                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowNoRepS4Desc")}</div>
-              </div>
-            </div>
-            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
-            <div class="rnaseq-fc-node">
-              <span class="rnaseq-fc-step">5</span>
-              <div class="rnaseq-fc-body">
-                <div class="rnaseq-fc-title">{t("help.rnaseq.flowNoRepS5Title")}</div>
-                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowNoRepS5Desc")}</div>
-              </div>
-            </div>
-          </div>
-        </div>
+        <Tabs.Content value="troubleshooting" class="mynx-help-chapter">
+          <article class="help-reading">
+            <section>
+              <h2 class="text-headline font-semibold">{t("help.manual.troubleshooting")}</h2>
+              <dl class="mt-2 divide-y divide-separator">
+                {#each troubleshooting as issue, index (index)}
+                  <div class="py-3">
+                    <dt class="text-body font-semibold">{@render prose(issue.title)}</dt>
+                    {#if issue.detail}
+                      <dd class="mt-1 text-body leading-relaxed text-text-secondary">{@render prose(issue.detail)}</dd>
+                    {/if}
+                  </div>
+                {/each}
+              </dl>
+            </section>
+          </article>
+        </Tabs.Content>
 
-        <!-- Flowchart 3: Mixed Replicate + Single-Replicate -->
-        <div class="rnaseq-flow-card rnaseq-flow-mixed rounded-lg border border-border bg-surface-2/40 p-3">
-          <div class="mb-2.5 flex flex-wrap items-center gap-2">
-            <span class="mynx-badge mynx-badge-running">{t("help.rnaseq.flowMixBadge")}</span>
-            <h4 class="text-callout font-semibold text-text">{t("help.rnaseq.flowMixTitle")}</h4>
-          </div>
-          <div class="rnaseq-fc">
-            <div class="rnaseq-fc-node">
-              <span class="rnaseq-fc-step">1</span>
-              <div class="rnaseq-fc-body">
-                <div class="rnaseq-fc-title">{t("help.rnaseq.flowMixS1Title")}</div>
-                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowMixS1Desc")}</div>
-              </div>
-            </div>
-            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
-            <div class="rnaseq-fc-node rnaseq-fc-node-accent">
-              <span class="rnaseq-fc-step">2</span>
-              <div class="rnaseq-fc-body">
-                <div class="rnaseq-fc-title">{t("help.rnaseq.flowMixS2Title")}</div>
-                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowMixS2Desc")}</div>
-              </div>
-            </div>
-            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
-            <div class="rnaseq-fc-split">
-              <div class="rnaseq-fc-branch rnaseq-fc-branch-rep">
-                <div class="rnaseq-fc-branch-tag text-success">{t("help.rnaseq.flowMixLeftTag")}</div>
-                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowMixLeftDesc")}</div>
-              </div>
-              <div class="rnaseq-fc-branch rnaseq-fc-branch-norep">
-                <div class="rnaseq-fc-branch-tag text-warning">{t("help.rnaseq.flowMixRightTag")}</div>
-                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowMixRightDesc")}</div>
-              </div>
-            </div>
-            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
-            <div class="rnaseq-fc-node">
-              <span class="rnaseq-fc-step">4</span>
-              <div class="rnaseq-fc-body">
-                <div class="rnaseq-fc-title">{t("help.rnaseq.flowMixS4Title")}</div>
-                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowMixS4Desc")}</div>
-              </div>
-            </div>
-            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
-            <div class="rnaseq-fc-node">
-              <span class="rnaseq-fc-step">5</span>
-              <div class="rnaseq-fc-body">
-                <div class="rnaseq-fc-title">{t("help.rnaseq.flowMixS5Title")}</div>
-                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowMixS5Desc")}</div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-    {/if}
+        {#if key === "qpcr"}
+          <Tabs.Content value="templates" class="mynx-help-chapter">
+            <article class="help-reading">
+              <section class="flex flex-col gap-3">
+                <div class="help-template-heading">
+                  <IconFileSpreadsheet size={22} stroke={1.6} class="text-accent" aria-hidden="true" />
+                  <div class="min-w-0">
+                    <h2 class="text-headline font-semibold">{t("qpcr.importTemplateTitle")}</h2>
+                    <p class="mt-1 text-body leading-relaxed text-text-secondary">{t("qpcr.importTemplateHint")}</p>
+                  </div>
+                </div>
+                <button type="button" class="mynx-btn self-start" onclick={() => void downloadQpcrImportTemplate()}>
+                  <IconDownload size={16} stroke={1.7} aria-hidden="true" />
+                  {t("qpcr.downloadImportTemplate")}
+                </button>
+                <div class="mynx-help-table rounded-(--mynx-radius-control) border border-separator">
+                  <table class="w-full border-collapse text-left text-callout">
+                    <caption class="sr-only">{t("qpcr.importTemplateTitle")}</caption>
+                    <thead class="bg-surface-2 text-text-secondary">
+                      <tr>
+                        <th scope="col">Target</th>
+                        <th scope="col">Sample</th>
+                        <th scope="col">Cq</th>
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y divide-separator">
+                      {#each qpcrExampleRows as row (row[0] + row[1])}
+                        <tr>
+                          {#each row as cell, index (index)}
+                            <td class:mynx-num={index === 2}>{cell}</td>
+                          {/each}
+                        </tr>
+                      {/each}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
 
-    {#if key === "qpcr"}
-      <section class="flex min-w-0 flex-col gap-2 border-t border-border pt-4">
-        <div>
-          <h3 class="text-body font-semibold text-text">{t("qpcr.importTemplateTitle")}</h3>
-          <p class="mt-1 text-callout leading-relaxed text-text-secondary">{t("qpcr.importTemplateHint")}</p>
-        </div>
-        <div class="mynx-help-table max-w-full overflow-auto rounded-md border border-border">
-          <table class="w-full min-w-[360px] border-separate border-spacing-0 text-left text-callout">
-            <caption class="sr-only">{t("qpcr.importTemplateTitle")}</caption>
-            <thead class="bg-surface-2 text-text-secondary">
-              <tr>
-                <th scope="col" class="border-b border-r border-border px-3 py-2">Target</th>
-                <th scope="col" class="border-b border-r border-border px-3 py-2">Sample</th>
-                <th scope="col" class="border-b border-border px-3 py-2">Cq</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr><td class="border-b border-r border-border px-3 py-2">ReferenceGene</td><td class="border-b border-r border-border px-3 py-2">Control</td><td class="border-b border-border px-3 py-2">20.3</td></tr>
-              <tr><td class="border-b border-r border-border px-3 py-2">TargetGene</td><td class="border-b border-r border-border px-3 py-2">Control</td><td class="border-b border-border px-3 py-2">25.1</td></tr>
-              <tr><td class="border-b border-r border-border px-3 py-2">ReferenceGene</td><td class="border-b border-r border-border px-3 py-2">Treatment</td><td class="border-b border-border px-3 py-2">20.1</td></tr>
-              <tr><td class="border-r border-border px-3 py-2">TargetGene</td><td class="border-r border-border px-3 py-2">Treatment</td><td class="px-3 py-2">22.4</td></tr>
-            </tbody>
-          </table>
-        </div>
-        <button type="button" class="mynx-btn self-start" onclick={() => void downloadQpcrImportTemplate()}>
-          <IconDownload size={15} stroke={1.7} aria-hidden="true" />
-          {t("qpcr.downloadImportTemplate")}
-        </button>
-      </section>
-
-      <section class="flex min-w-0 flex-col gap-2 border-t border-border pt-4">
-        <div>
-          <h3 class="text-body font-semibold text-text">{t("qpcr.templateTitle")}</h3>
-          <p class="mt-1 text-callout leading-relaxed text-text-secondary">{t("qpcr.templateHint")}</p>
-        </div>
-        <div class="flex flex-wrap items-center gap-2">
-          <CopyableText text={qpcrTemplate} label={t("qpcr.copyTemplate")} copyLabel={t("qpcr.copyTemplate")} />
-          <button type="button" class="mynx-btn" onclick={() => void downloadQpcrTemplate()}>
-            <IconDownload size={15} stroke={1.7} aria-hidden="true" />
-            {t("qpcr.downloadTemplate")}
-          </button>
-        </div>
-        <pre class="mynx-help-pre max-h-64 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-surface-2 p-3 text-footnote leading-relaxed text-text-secondary">{qpcrTemplate}</pre>
-      </section>
-    {/if}
-  </article>
+              <section class="flex flex-col gap-3 border-t border-separator pt-5">
+                <div class="help-template-heading">
+                  <IconFileText size={22} stroke={1.6} class="text-accent" aria-hidden="true" />
+                  <div class="min-w-0">
+                    <h2 class="text-headline font-semibold">{t("qpcr.templateTitle")}</h2>
+                    <p class="mt-1 text-body leading-relaxed text-text-secondary">{t("qpcr.templateHint")}</p>
+                  </div>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <CopyableText text={qpcrTemplate} label={t("qpcr.copyTemplate")} copyLabel={t("qpcr.copyTemplate")} />
+                  <button type="button" class="mynx-btn" onclick={() => void downloadQpcrTemplate()}>
+                    <IconDownload size={16} stroke={1.7} aria-hidden="true" />
+                    {t("qpcr.downloadTemplate")}
+                  </button>
+                </div>
+                <pre class="max-h-56 overflow-y-auto whitespace-pre-wrap rounded-(--mynx-radius-control) border border-separator bg-surface-2 p-3 text-footnote leading-relaxed text-text-secondary">{qpcrTemplate}</pre>
+              </section>
+            </article>
+          </Tabs.Content>
+        {/if}
+      </Tabs.Root>
+    {/key}
+  </div>
 </Modal>
 
 <style>
   .help-layout {
-    container: help / inline-size;
+    container: help-layout / inline-size;
+  }
+
+  .help-layout :global(.mynx-help-tabs) {
+    display: grid;
+    block-size: 100%;
+    grid-template-rows: auto minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
+    border-block-start: 1px solid var(--color-separator);
+  }
+
+  .help-layout :global(.mynx-help-sections) {
+    display: flex;
+    gap: 0.25rem;
+    min-inline-size: 0;
+    overflow-x: auto;
+    padding-inline: 0.75rem;
+    border-block-end: 1px solid var(--color-separator);
+    background: var(--color-surface-2);
+  }
+
+  .help-layout :global(.mynx-help-section) {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 0.5rem;
+    min-block-size: 2.625rem;
+    padding-inline: 0.625rem;
+    border-block-end: 2px solid transparent;
+    color: var(--color-text-secondary);
+    font-size: var(--text-callout);
+    font-weight: 600;
+    text-align: start;
+    white-space: nowrap;
+  }
+
+  .help-layout :global(.mynx-help-section:hover) {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+
+  .help-layout :global(.mynx-help-section[aria-selected="true"]) {
+    border-color: var(--color-accent);
+    color: var(--color-accent);
+  }
+
+  .help-layout :global(.mynx-help-section > svg) {
+    flex: none;
+  }
+
+  .help-layout :global(.mynx-help-section:focus-visible),
+  .help-layout :global(.mynx-help-chapter:focus-visible) {
+    outline-offset: -3px;
+  }
+
+  .help-layout :global(.mynx-help-chapter) {
+    grid-row: 2;
+    min-block-size: 0;
+    min-inline-size: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    container: help-chapter / inline-size;
+  }
+
+  .help-layout :global(.mynx-help-tabs[data-orientation="vertical"]) {
+    grid-template-columns: 10.75rem minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  .help-layout :global([data-orientation="vertical"] > .mynx-help-sections) {
+    flex-direction: column;
+    padding: 0.875rem 0.625rem;
+    border-block-end: 0;
+    border-inline-end: 1px solid var(--color-separator);
+    overflow-y: auto;
+  }
+
+  .help-layout :global([data-orientation="vertical"] .mynx-help-section) {
+    min-block-size: 2.5rem;
+    border-block-end: 0;
+    border-inline-start: 2px solid transparent;
+    border-radius: var(--mynx-radius-control);
+    white-space: normal;
+  }
+
+  .help-layout :global([data-orientation="vertical"] .mynx-help-section[aria-selected="true"]) {
+    border-inline-start-color: var(--color-accent);
+    background: var(--color-selected);
+  }
+
+  .help-layout :global([data-orientation="vertical"] > .mynx-help-chapter) {
+    grid-area: 1 / 2;
+  }
+
+  .help-reading {
+    display: flex;
+    flex-direction: column;
+    gap: 1.5rem;
+    max-inline-size: 52rem;
+    margin-inline: auto;
+    padding: 1.125rem clamp(1rem, 4cqi, 2rem) 1.5rem;
+    overflow-wrap: anywhere;
+  }
+
+  .help-overview {
+    padding: 0.875rem 1rem;
+    border: 1px solid var(--color-separator);
+    border-radius: var(--mynx-radius-control);
+    background: var(--color-surface-2);
   }
 
   .help-flow {
     display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: 0;
+    margin-block-start: 0.875rem;
+  }
+
+  .help-flow-step,
+  .help-step,
+  .help-template-heading {
+    display: grid;
+    grid-template-columns: 1.75rem minmax(0, 1fr);
+    align-items: start;
+    gap: 0.625rem;
   }
 
   .help-flow-step {
     position: relative;
-    display: grid;
-    grid-template-columns: 2rem minmax(0, 1fr);
-    align-items: start;
-    gap: 0.75rem;
-    min-width: 0;
-    padding-block: 0.375rem 1rem;
+    align-items: center;
+    padding-block-end: 0.75rem;
   }
 
-  .help-flow-step:not(:last-child)::before {
+  .help-flow-step:last-child {
+    padding-block-end: 0;
+  }
+
+  .help-flow-step:not(:last-child)::after {
     position: absolute;
-    inset-block: 2.375rem 0;
-    inset-inline-start: 0.9375rem;
-    width: 1px;
-    background: var(--color-border);
+    inset-block: 1.75rem 0;
+    inset-inline-start: calc(0.875rem - 0.5px);
+    inline-size: 1px;
+    background: var(--color-separator);
     content: "";
   }
 
-  .help-flow-marker {
-    position: relative;
-    z-index: 1;
+  .help-flow-marker,
+  .help-step-marker {
     display: grid;
-    width: 2rem;
-    height: 2rem;
+    inline-size: 1.75rem;
+    block-size: 1.75rem;
     place-items: center;
-    border: 1px solid var(--color-accent);
-    border-radius: 9999px;
-    background: var(--color-surface);
+    border-radius: 50%;
+    background: var(--color-selected);
     color: var(--color-accent);
-    font-size: 12px;
+    font-size: var(--text-footnote);
     font-weight: 600;
-    line-height: 1;
   }
 
-  .help-flow-label {
-    min-width: 0;
-    padding-block-start: 0.375rem;
+  .help-flow-marker {
+    border: 1px solid var(--color-accent);
+  }
+
+  .help-notes {
+    list-style: disc;
+    padding-inline-start: 1.125rem;
+  }
+
+  .help-notes > li::marker {
+    color: var(--color-accent);
+  }
+
+  .help-code {
+    border-radius: var(--mynx-radius-control);
+    background: var(--color-fill);
+    padding-inline: 0.25em;
     color: var(--color-text);
-    font-size: 13px;
-    font-weight: 500;
-    line-height: 1.5;
+    font-family: var(--font-mono);
+    font-size: var(--text-footnote);
   }
 
-  .help-two-col {
+  .help-definition-row {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
-    gap: 1rem;
+    gap: 0.25rem 1rem;
+    padding-block: 0.625rem;
   }
 
-  .help-control-row {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: 0.375rem;
+  .mynx-help-table :is(th, td) {
+    padding: 0.5rem 0.75rem;
   }
 
-  @container help (inline-size >= 40rem) {
+  @container help-layout (inline-size < 27rem) {
+    .help-layout :global(.mynx-help-section > svg) {
+      display: none;
+    }
+  }
+
+  @container help-chapter (inline-size >= 34rem) {
     .help-flow {
-      grid-template-columns: repeat(4, minmax(0, 1fr));
+      grid-template-columns: repeat(var(--help-flow-count), minmax(0, 1fr));
     }
 
     .help-flow-step {
       display: flex;
       flex-direction: column;
-      align-items: center;
-      gap: 0.625rem;
+      gap: 0.5rem;
       padding: 0 0.375rem;
       text-align: center;
     }
 
-    .help-flow-step:not(:last-child)::before {
-      inset-block-start: 1rem;
-      inset-block-end: auto;
-      inset-inline-start: calc(50% + 1rem);
-      inset-inline-end: calc(-50% + 1rem);
-      width: auto;
-      height: 1px;
+    .help-flow-step:not(:last-child)::after {
+      inset-block: 0.875rem auto;
+      inset-inline: calc(50% + 0.875rem) calc(-50% + 0.875rem);
+      inline-size: auto;
+      block-size: 1px;
     }
 
-    .help-flow-label {
-      padding-block-start: 0;
+    .help-definition-row {
+      grid-template-columns: minmax(7.5rem, 0.4fr) minmax(0, 1fr);
     }
-
-    .help-two-col {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-
-    .help-control-row {
-      grid-template-columns: minmax(0, 0.34fr) minmax(0, 1fr);
-      gap: 1rem;
-    }
-  }
-  :global(html[data-ui-style]) .help-flow-marker {
-    border: 0;
-    background: var(--color-accent);
-    color: var(--color-on-accent);
-    box-shadow: 0 1px 2px color-mix(in srgb, var(--color-accent) 30%, transparent);
-  }
-
-  :global(html[data-ui-style]) .help-flow-step:not(:last-child)::before {
-    background: var(--color-separator);
-  }
-
-  .rnaseq-fc {
-    display: flex;
-    flex-direction: column;
-    gap: 0.35rem;
-  }
-
-  .rnaseq-fc-node {
-    display: flex;
-    align-items: flex-start;
-    gap: 0.625rem;
-    padding: 0.5rem 0.65rem;
-    border-radius: 0.5rem;
-    border: 1px solid var(--color-border);
-    background: var(--color-surface);
-  }
-
-  .rnaseq-fc-node-accent {
-    border-color: color-mix(in srgb, var(--color-accent) 45%, var(--color-border));
-    background: color-mix(in srgb, var(--color-accent) 6%, var(--color-surface));
-  }
-
-  .rnaseq-fc-node-warn {
-    border-color: color-mix(in srgb, var(--color-warning) 45%, var(--color-border));
-    background: color-mix(in srgb, var(--color-warning) 7%, var(--color-surface));
-  }
-
-  .rnaseq-fc-step {
-    display: inline-grid;
-    place-items: center;
-    width: 1.35rem;
-    height: 1.35rem;
-    flex-shrink: 0;
-    border-radius: 9999px;
-    background: var(--color-surface-2);
-    border: 1px solid var(--color-border);
-    color: var(--color-text);
-    font-size: 11px;
-    font-weight: 600;
-    margin-top: 0.08rem;
-  }
-
-  .rnaseq-fc-body {
-    min-width: 0;
-    flex: 1;
-  }
-
-  .rnaseq-fc-title {
-    font-size: 12.5px;
-    font-weight: 600;
-    color: var(--color-text);
-    line-height: 1.4;
-  }
-
-  .rnaseq-fc-desc {
-    margin-top: 0.15rem;
-    font-size: 12px;
-    color: var(--color-text-secondary);
-    line-height: 1.5;
-  }
-
-  .rnaseq-fc-arrow {
-    align-self: center;
-    color: var(--color-text-secondary);
-    font-size: 12px;
-    line-height: 1;
-    user-select: none;
-  }
-
-  .rnaseq-fc-split {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: 0.5rem;
-  }
-
-  @container help (inline-size >= 36rem) {
-    .rnaseq-fc-split {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-  }
-
-  .rnaseq-fc-branch {
-    padding: 0.55rem 0.65rem;
-    border-radius: 0.5rem;
-    border: 1px dashed var(--color-border);
-    background: var(--color-surface);
-  }
-
-  .rnaseq-fc-branch-rep {
-    border-color: color-mix(in srgb, var(--color-success) 55%, var(--color-border));
-    background: color-mix(in srgb, var(--color-success) 6%, var(--color-surface));
-  }
-
-  .rnaseq-fc-branch-norep {
-    border-color: color-mix(in srgb, var(--color-warning) 55%, var(--color-border));
-    background: color-mix(in srgb, var(--color-warning) 6%, var(--color-surface));
-  }
-
-  .rnaseq-fc-branch-tag {
-    font-size: 12px;
-    font-weight: 600;
-    line-height: 1.35;
   }
 </style>
