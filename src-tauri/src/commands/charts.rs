@@ -38,8 +38,9 @@ pub async fn charts_read_manifest(
     template_id: String,
 ) -> Result<ChartTemplateManifest, MynxError> {
     let resource_dir = resource_dir(&app)?;
+    let user_dir = user_templates_dir(&app);
     let join = tauri::async_runtime::spawn_blocking(move || {
-        mynx_charts::read_manifest(&template_id, &resource_dir)
+        mynx_charts::read_manifest_with_user_dir(&template_id, &resource_dir, user_dir.as_deref())
     });
     join.await.map_err(|e| MynxError::internal(e.to_string()))?
 }
@@ -48,8 +49,9 @@ pub async fn charts_read_manifest(
 #[tauri::command]
 pub async fn charts_list_templates(app: tauri::AppHandle) -> Result<Vec<String>, MynxError> {
     let resource_dir = resource_dir(&app)?;
+    let user_dir = user_templates_dir(&app);
     let join = tauri::async_runtime::spawn_blocking(move || {
-        mynx_charts::list_templates(&resource_dir)
+        mynx_charts::list_templates_with_user_dir(&resource_dir, user_dir.as_deref())
     });
     join.await.map_err(|e| MynxError::internal(e.to_string()))
 }
@@ -62,8 +64,9 @@ pub async fn charts_export_zip(
     app: tauri::AppHandle,
 ) -> Result<bool, MynxError> {
     let resource_dir = resource_dir(&app)?;
+    let user_dir = user_templates_dir(&app);
     let join = tauri::async_runtime::spawn_blocking(move || {
-        mynx_charts::export_zip(request, &resource_dir)
+        mynx_charts::export_zip_with_user_dir(request, &resource_dir, user_dir.as_deref())
     });
     join.await.map_err(|e| MynxError::internal(e.to_string()))?
 }
@@ -142,10 +145,15 @@ pub async fn charts_run(
         let _ = on_event.send(event);
     });
 
-    let resource_dir = resource_dir(&app)?;
-    let script_path = resource_dir
-        .join("r")
-        .join("chart_runner.R")
+    let resource_dir = match resource_dir(&app) {
+        Ok(dir) => dir,
+        Err(err) => {
+            job.fail(err.message.clone());
+            return Err(err);
+        }
+    };
+    let user_dir = user_templates_dir(&app);
+    let script_path = dunce::simplified(&resource_dir.join("r").join("chart_runner.R"))
         .to_string_lossy()
         .into_owned();
 
@@ -155,8 +163,14 @@ pub async fn charts_run(
     // Job id + timestamp: two runs started in the same millisecond must not
     // share (and overwrite) one params file.
     let params_path = std::env::temp_dir().join(format!("mynx_chart_{}_{}.json", job.id, now_ms()));
-    let mut params = serde_json::to_value(&config)
-        .map_err(|e| MynxError::internal(e.to_string()))?;
+    let mut params = match serde_json::to_value(&config) {
+        Ok(v) => v,
+        Err(e) => {
+            let err = MynxError::internal(e.to_string());
+            job.fail(err.message.clone());
+            return Err(err);
+        }
+    };
     if config.verified == Some(true) {
         if let Some(object) = params.as_object_mut() {
             object.insert(
@@ -169,14 +183,27 @@ pub async fn charts_run(
             );
             object.insert(
                 "templateDir".to_string(),
-                serde_json::Value::String(template_path_for_r(&resource_dir, &config.template)),
+                serde_json::Value::String(template_path_for_r_with_user(
+                    &resource_dir,
+                    user_dir.as_deref(),
+                    &config.template,
+                )),
             );
         }
     }
-    let params_json = serde_json::to_string(&params)
-        .map_err(|e| MynxError::internal(e.to_string()))?;
-    std::fs::write(&params_path, params_json.as_bytes())
-        .map_err(|e| MynxError::io(format!("写入临时配置失败: {e}")))?;
+    let params_json = match serde_json::to_string(&params) {
+        Ok(s) => s,
+        Err(e) => {
+            let err = MynxError::internal(e.to_string());
+            job.fail(err.message.clone());
+            return Err(err);
+        }
+    };
+    if let Err(e) = std::fs::write(&params_path, params_json.as_bytes()) {
+        let err = MynxError::io(format!("写入临时配置失败: {e}"));
+        job.fail(err.message.clone());
+        return Err(err);
+    }
 
     let exit = mynx_core::r::runner::run_script(
         &rscript,
@@ -273,11 +300,26 @@ fn resource_dir(app: &tauri::AppHandle) -> Result<PathBuf, MynxError> {
     app.path().resource_dir().map_err(|e| MynxError::io(e.to_string()))
 }
 
-fn template_path_for_r(resource_dir: &Path, template: &str) -> String {
-    let dir = resource_dir.join("r").join("chart-templates").join(template);
-    // R's file.exists cannot resolve the verbatim drive prefix on Windows.
-    // Simplify only when the ordinary path can represent the same location.
+fn user_templates_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|dir| dir.join("chart-templates"))
+}
+
+fn template_path_for_r_with_user(
+    resource_dir: &Path,
+    user_templates_dir: Option<&Path>,
+    template: &str,
+) -> String {
+    let dir = mynx_charts::resolve_template_dir(resource_dir, user_templates_dir, template)
+        .unwrap_or_else(|_| resource_dir.join("r").join("chart-templates").join(template));
     dunce::simplified(&dir).to_string_lossy().into_owned()
+}
+
+#[cfg(all(test, windows))]
+fn template_path_for_r(resource_dir: &Path, template: &str) -> String {
+    template_path_for_r_with_user(resource_dir, None, template)
 }
 
 #[cfg(all(test, windows))]

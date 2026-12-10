@@ -1,8 +1,10 @@
 <script module lang="ts">
   let pending: Promise<void> = Promise.resolve();
+  let activeToken = 0;
 </script>
 
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import { app } from "../../app/state.svelte.js";
   import { localizeErrorMessage, t } from "../../app/i18n.svelte.js";
   import type { QpcrPlotRunConfig } from "../../lib/contracts/generated/qpcr/QpcrPlotRunConfig.js";
@@ -29,12 +31,23 @@
   let revision = $state(0);
   let lastRevision = -1;
   let rendering = $state(false);
+  let disposed = false;
+
+  onDestroy(() => {
+    disposed = true;
+    if (rendering) {
+      busy = false;
+      void cancelPlot();
+    }
+  });
 
   $effect(() => {
     const request = config;
     const attempt = revision;
     if (blocked || rendering || (lastConfig === request && lastRevision === attempt)) return;
     const timer = setTimeout(() => {
+      if (disposed) return;
+      const token = ++activeToken;
       lastConfig = request;
       lastRevision = attempt;
       stopped = false;
@@ -42,18 +55,29 @@
       busy = true;
       rendering = true;
       pending = pending.catch(() => undefined).then(async () => {
+        if (disposed || token !== activeToken) {
+          if (!disposed) {
+            busy = false;
+            rendering = false;
+          }
+          return;
+        }
         try {
           const result = await qpcrPlotRun(request, () => {});
+          if (disposed || token !== activeToken) return;
           if (result.cancelled) stopped = true;
           else if (!result.ok) error = localizeErrorMessage(result.error ?? t("qpcr.plotFailed"), app.language);
           else if (result.preview) image = {
             src: result.preview, expression: request.expression, gene: request.previewGene, kind: request.kind,
           };
         } catch (reason) {
+          if (disposed || token !== activeToken) return;
           error = localizeErrorMessage(reason instanceof Error ? reason.message : String(reason), app.language);
         } finally {
-          busy = false;
-          rendering = false;
+          if (!disposed && token === activeToken) {
+            busy = false;
+            rendering = false;
+          }
         }
       });
     }, 325);

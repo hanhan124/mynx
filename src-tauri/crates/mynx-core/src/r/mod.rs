@@ -24,8 +24,21 @@ const CRAN_INSTALL_EXPR: &str = "args <- commandArgs(trailingOnly = TRUE); repo 
 
 const BIOCONDUCTOR_INSTALL_EXPR: &str = "args <- commandArgs(trailingOnly = TRUE); manager <- args[1]; installer <- args[2]; pkgs <- args[-c(1, 2)]; if (!requireNamespace(manager, quietly = TRUE)) install.packages(manager); if (length(pkgs)) getExportedValue(manager, installer)(pkgs, ask = FALSE, update = FALSE)";
 
-/// Packages the Bioconductor installer handles (legacy installRDependencies).
-const BIOC_PACKAGES: [&str; 3] = ["edgeR", "DESeq2", "ComplexHeatmap"];
+/// Packages the Bioconductor installer handles (RNA-seq + local enrichment).
+const BIOC_PACKAGES: [&str; 12] = [
+    "edgeR",
+    "DESeq2",
+    "ComplexHeatmap",
+    "SummarizedExperiment",
+    "apeglm",
+    "clusterProfiler",
+    "AnnotationDbi",
+    "org.Hs.eg.db",
+    "org.Mm.eg.db",
+    "org.Rn.eg.db",
+    "org.Dr.eg.db",
+    "org.Dm.eg.db",
+];
 
 // ── Log classification ───────────────────────────────────────────────────────
 
@@ -178,9 +191,8 @@ impl RRuntime {
     /// Install the R runtime via the system package manager; only called
     /// after user confirmation (legacy installRRuntime).
     /// Windows: winget / macOS: brew / Linux: apt-get.
-    pub async fn install_runtime(log: LogSink) -> RInstallResult {
+    pub async fn install_runtime(log: LogSink, token: &CancellationToken) -> RInstallResult {
         let sink = logging_sink(&log);
-        let token = CancellationToken::new();
         let exit = if cfg!(windows) {
             let mut cmd = Command::new("winget");
             cmd.args([
@@ -191,15 +203,15 @@ impl RRuntime {
                 "--accept-package-agreements",
                 "--accept-source-agreements",
             ]);
-            proc::run_streamed_cmd(cmd, &token, &sink, None).await
+            proc::run_streamed_cmd(cmd, token, &sink, None).await
         } else if cfg!(target_os = "macos") {
             let mut cmd = Command::new("brew");
             cmd.args(["install", "--cask", "r"]);
-            proc::run_streamed_cmd(cmd, &token, &sink, None).await
+            proc::run_streamed_cmd(cmd, token, &sink, None).await
         } else {
             let mut cmd = Command::new("apt-get");
             cmd.args(["install", "-y", "r-base"]);
-            proc::run_streamed_cmd(cmd, &token, &sink, None).await
+            proc::run_streamed_cmd(cmd, token, &sink, None).await
         };
         let cancelled = exit.cancelled;
         let ok = exit.spawn_error.is_none() && exit.code == 0 && !cancelled;
@@ -302,7 +314,7 @@ fn r_expression_script(rscript: &str, expression: &str, args: &[String]) -> Stri
     let mut script = if windows {
         format!("& {} --vanilla -e {}", quote(rscript), quote(expression))
     } else {
-        format!("{} --vanilla -e {}", quote(rscript), quote(expression))
+        format!("exec {} --vanilla -e {}", quote(rscript), quote(expression))
     };
     for arg in args {
         script.push(' ');

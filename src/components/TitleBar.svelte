@@ -13,12 +13,11 @@
   import IconArrowsMinimize from "@tabler/icons-svelte/icons/arrows-minimize";
   import { platform } from "@tauri-apps/plugin-os";
   import CommandPalette from "./CommandPalette.svelte";
-  import { app, setAlwaysOnTopState } from "../app/state.svelte";
+  import { app, toggleAlwaysOnTop } from "../app/state.svelte";
   import { t } from "../app/i18n.svelte";
   import * as client from "../app/tauri.js";
 
   let maximized = $state(false);
-  let unlisten: UnlistenFn | null = null;
   let windowFocused = $state(true);
 
   // Window chrome follows the OS convention, independent of the visual style:
@@ -36,29 +35,35 @@
   );
 
   onMount(() => {
+    let unlisten: UnlistenFn | null = null;
+    let disposed = false;
     void (async () => {
       try {
         maximized = await client.isMaximized();
       } catch {
         /* headless/test environment */
       }
-      unlisten = await client.onWindowResized(() => {
-        void client
-          .isMaximized()
-          .then((value) => (maximized = value))
-          .catch(() => {});
-      });
+      try {
+        const stop = await client.onWindowResized(() => {
+          void client
+            .isMaximized()
+            .then((value) => (maximized = value))
+            .catch(() => {});
+        });
+        if (disposed) stop();
+        else unlisten = stop;
+      } catch {
+        /* headless/test environment */
+      }
     })();
     return () => {
+      disposed = true;
       unlisten?.();
     };
   });
 
   function togglePin(): void {
-    const previous = setAlwaysOnTopState(!app.alwaysOnTop);
-    void client.setAlwaysOnTop(!previous).catch(() => {
-      setAlwaysOnTopState(previous);
-    });
+    void toggleAlwaysOnTop();
   }
 
   async function toggleTasks(): Promise<void> {
@@ -169,10 +174,10 @@
 
   <div class="flex shrink-0 items-stretch">
     <div class="mynx-toolbar-group">
-    {#if app.route !== "/"}
-    <div class="flex items-center px-1.5 max-[520px]:px-1">
-      <CommandPalette />
+    <div class="flex items-center {app.route === '/' ? '' : 'px-1.5 max-[520px]:px-1'}">
+      <CommandPalette hideTrigger={app.route === "/"} />
     </div>
+    {#if app.route !== "/"}
     <button
       type="button"
       class={toolBtnClass}
@@ -182,6 +187,8 @@
     >
       <IconHelp size={16} stroke={1.6} />
     </button>
+    {/if}
+    {#if app.route !== "/" || runningCount > 0}
     <button
       type="button"
       class="{toolBtnClass} relative"

@@ -88,11 +88,20 @@
     if (folder) startFolderRename(folder.id, folder.name);
   }
 
+  function focusSelect(node: HTMLInputElement): void {
+    queueMicrotask(() => {
+      node.focus();
+      node.select();
+    });
+  }
+
   function onRenameKey(event: KeyboardEvent, commit: () => void): void {
     if (event.key === "Enter" && !event.isComposing) {
       event.preventDefault();
       commit();
     } else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
       renamingId = null;
       renamingFolder = null;
     }
@@ -109,6 +118,7 @@
       <input
         class="mynx-input mynx-cn-rename"
         bind:value={renameText}
+        use:focusSelect
         aria-label={t("chatNext.rename")}
         onkeydown={(event) => onRenameKey(event, commitRename)}
         onblur={commitRename}
@@ -213,7 +223,7 @@
           {@const inside = conversationsInFolder(chatNext.snapshot.conversations, folder.id)}
           <div class="mynx-cn-folder">
             {#if renamingFolder === folder.id}
-              <input class="mynx-input mynx-cn-rename" bind:value={renameText} aria-label={t("chatNext.rename")} onkeydown={(event) => onRenameKey(event, commitFolderRename)} onblur={commitFolderRename} />
+              <input class="mynx-input mynx-cn-rename" bind:value={renameText} use:focusSelect aria-label={t("chatNext.rename")} onkeydown={(event) => onRenameKey(event, commitFolderRename)} onblur={commitFolderRename} />
             {:else}
               <button type="button" class="mynx-cn-folder-main" aria-expanded={!collapsed[folder.id]} onclick={() => (collapsed[folder.id] = !collapsed[folder.id])}>
                 <IconChevronRight size={12} class="mynx-cn-caret {collapsed[folder.id] ? '' : 'is-open'}" aria-hidden="true" />
@@ -254,7 +264,7 @@
           {@render item(conversation)}
         {/each}
       {:else}
-        {#if folders.length === 0}
+        {#if chatNext.showArchived || folders.length === 0}
           <p class="mynx-note px-2">{chatNext.showArchived ? t("chatNext.noArchived") : t("chatNext.noChats")}</p>
         {/if}
       {/each}

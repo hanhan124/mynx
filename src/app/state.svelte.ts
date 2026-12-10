@@ -201,18 +201,41 @@ export async function patchSettings(patch: Record<string, unknown>): Promise<voi
   await operation;
 }
 
+/** Patch persisted settings in order, returning the saved document or throwing on failure. */
+export async function patchSettingsStrict(
+  patch: Record<string, unknown>,
+): Promise<Awaited<ReturnType<typeof settingsLoad>>> {
+  const result = settingsPatchQueue.then(async () => {
+    const doc = await settingsLoad();
+    const next = { ...doc, ...patch } as typeof doc;
+    await settingsSave(next);
+    return next;
+  });
+  settingsPatchQueue = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return await result;
+}
+
 /** Set the theme preference and persist it (command palette / settings). */
 export function setTheme(preference: ThemeId): void {
   applyTheme(preference);
   void patchSettings({ theme: preference });
 }
 
-/** Toggle always-on-top via the window API and persist the result. */
-export function toggleAlwaysOnTop(): void {
+/** Toggle always-on-top via the window API and persist only when the window call succeeds. */
+export async function toggleAlwaysOnTop(): Promise<boolean> {
   const next = !app.alwaysOnTop;
   app.alwaysOnTop = next;
-  void setAlwaysOnTop(next).catch(() => (app.alwaysOnTop = !next));
-  void patchSettings({ alwaysOnTop: next });
+  try {
+    await setAlwaysOnTop(next);
+    await patchSettings({ alwaysOnTop: next });
+    return true;
+  } catch {
+    app.alwaysOnTop = !next;
+    return false;
+  }
 }
 
 /**

@@ -21,6 +21,13 @@
   import { MYNX_WEBSITE_URL } from "../app/tauri.js";
   import type { IconComponent } from "../lib/icons.js";
 
+  interface Props {
+    /** Keep the global Ctrl/Cmd+K dialog active while hiding the toolbar button. */
+    hideTrigger?: boolean;
+  }
+
+  let { hideTrigger = false }: Props = $props();
+
   interface PaletteItem {
     id: string;
     label: string;
@@ -111,6 +118,7 @@
 
 <svelte:window onkeydown={onWindowKeydown} />
 
+{#if !hideTrigger}
 <button
   type="button"
   class="mynx-btn mynx-palette-trigger flex items-center gap-1.5 px-2 py-1 text-footnote text-text-secondary"
@@ -123,6 +131,7 @@
   <span class="hidden sm:inline">{t("palette.open")}</span>
   <kbd class="hidden rounded border border-border bg-surface-2 px-1 text-caption2 min-[521px]:inline">{shortcutLabel}</kbd>
 </button>
+{/if}
 
 <Dialog.Root bind:open>
   <Dialog.Portal>

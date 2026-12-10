@@ -32,6 +32,8 @@ let current: {
   typed: string;
   typedAt: number;
   openedAt: number;
+  pointerMovedInMenu: boolean;
+  clickedInsideMenu: boolean;
 } | null = null;
 
 function eligible(target: EventTarget | null): HTMLSelectElement | null {
@@ -83,10 +85,19 @@ function close(restoreFocus = true): void {
   select.removeAttribute("aria-activedescendant");
   select.removeAttribute("aria-controls");
   select.setAttribute("aria-expanded", "false");
+  select.removeEventListener("focusout", onSelectFocusOut);
   window.removeEventListener("resize", onDismiss);
   window.removeEventListener("blur", onDismiss);
+  window.removeEventListener("hashchange", onDismiss);
   document.removeEventListener("scroll", onScroll, true);
-  if (restoreFocus) select.focus({ preventScroll: true });
+  if (restoreFocus && select.isConnected) select.focus({ preventScroll: true });
+}
+
+function onSelectFocusOut(event: FocusEvent): void {
+  if (!current) return;
+  const next = event.relatedTarget;
+  if (next instanceof Node && current.menu.contains(next)) return;
+  close(false);
 }
 
 function choose(option: HTMLOptionElement | undefined): void {
@@ -179,13 +190,21 @@ function open(select: HTMLSelectElement): void {
         selectedIndex = optionCount;
       }
       row.addEventListener("pointerenter", () => {
+        if (!current) return;
         const index = optionRows().findIndex((entry) => entry.row === row);
+        if (index !== current.active) current.pointerMovedInMenu = true;
         if (index >= 0 && !node.disabled) setActive(index);
       });
       row.addEventListener("mouseup", (event) => {
         // The menu opens over the button, so the release of the opening
-        // click lands on a row; only a later release (or press-drag) picks.
-        if (event.button !== 0 || !current || Date.now() - current.openedAt < 300) return;
+        // click lands on a row; pick immediately on a second click inside the
+        // menu, on press-drag onto another row, or after a deliberate hold.
+        if (event.button !== 0 || !current) return;
+        const canPick =
+          current.clickedInsideMenu ||
+          current.pointerMovedInMenu ||
+          Date.now() - current.openedAt >= 250;
+        if (!canPick) return;
         choose(node);
       });
       menu.append(row);
@@ -196,14 +215,26 @@ function open(select: HTMLSelectElement): void {
   if (optionCount === 0) return;
 
   document.body.append(menu);
-  current = { select, menu, entries, active: selectedIndex, typed: "", typedAt: 0, openedAt: Date.now() };
+  current = {
+    select,
+    menu,
+    entries,
+    active: selectedIndex,
+    typed: "",
+    typedAt: 0,
+    openedAt: Date.now(),
+    pointerMovedInMenu: false,
+    clickedInsideMenu: false,
+  };
   select.setAttribute("aria-expanded", "true");
   select.setAttribute("aria-controls", MENU_ID);
   if (selectedRow) menu.scrollTop = Math.max(0, selectedRow.offsetTop - menu.clientHeight / 2);
   position(select, menu, selectedRow);
   setActive(selectedIndex);
+  select.addEventListener("focusout", onSelectFocusOut);
   window.addEventListener("resize", onDismiss);
   window.addEventListener("blur", onDismiss);
+  window.addEventListener("hashchange", onDismiss);
   document.addEventListener("scroll", onScroll, true);
 }
 
@@ -218,7 +249,11 @@ function typeahead(key: string): void {
 }
 
 function onPointerDown(event: PointerEvent | MouseEvent): void {
+  if (current && !current.select.isConnected) {
+    close(false);
+  }
   if (current && event.target instanceof Node && current.menu.contains(event.target)) {
+    current.clickedInsideMenu = true;
     event.preventDefault();
     return;
   }
@@ -240,6 +275,15 @@ function onPointerDown(event: PointerEvent | MouseEvent): void {
 function onKeyDown(event: KeyboardEvent): void {
   if (event.isComposing) return;
   if (current) {
+    if (!current.select.isConnected) {
+      close(false);
+      return;
+    }
+    if (event.ctrlKey || event.metaKey || event.altKey) {
+      // Close cleanly so global shortcuts (e.g. Ctrl+K / Cmd+K) are never hijacked.
+      close(false);
+      return;
+    }
     const rows = optionRows();
     switch (event.key) {
       case "ArrowDown":
@@ -248,12 +292,20 @@ function onKeyDown(event: KeyboardEvent): void {
       case "ArrowUp":
         moveActive(-1);
         break;
-      case "Home":
-        setActive(0);
+      case "Home": {
+        const first = rows.findIndex((entry) => !entry.option?.disabled);
+        if (first >= 0) setActive(first);
         break;
-      case "End":
-        setActive(rows.length - 1);
+      }
+      case "End": {
+        for (let i = rows.length - 1; i >= 0; i -= 1) {
+          if (!rows[i].option?.disabled) {
+            setActive(i);
+            break;
+          }
+        }
         break;
+      }
       case "Enter":
       case " ":
         choose(rows[current.active]?.option);
@@ -265,7 +317,7 @@ function onKeyDown(event: KeyboardEvent): void {
         close(false);
         return;
       default:
-        if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        if (event.key.length === 1) {
           typeahead(event.key);
           break;
         }

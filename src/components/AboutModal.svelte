@@ -77,7 +77,9 @@
           type="button"
           class="mynx-btn"
           onclick={checkUpdate}
-          disabled={app.update.status === "checking" || app.update.status === "downloading"}
+          disabled={app.update.status === "checking" ||
+            app.update.status === "downloading" ||
+            app.update.status === "ready"}
         >
           {t("about.checkUpdate")}
         </button>

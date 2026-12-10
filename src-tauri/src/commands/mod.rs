@@ -10,3 +10,4 @@ pub mod qpcr_run;
 pub mod r_runtime;
 pub mod rnaseq;
 pub mod settings;
+pub mod weather;

@@ -4,20 +4,37 @@
   // svelte-streamdown (marked + highlighting + math + mermaid) loads on the
   // first rendered answer, not with the page.
   let cached: Component<any> | null = null;
+  let cachedCode: Component<any> | null = null;
+  let cachedMermaid: Component<any> | null = null;
   let cachedMath: Component<any> | null = null;
-  let loading: Promise<{ renderer: Component<any>; math: Component<any> }> | null = null;
+  type LoadedRenderers = {
+    renderer: Component<any>;
+    code: Component<any>;
+    mermaid: Component<any>;
+    math: Component<any>;
+  };
+  let loading: Promise<LoadedRenderers> | null = null;
 
-  function loadRenderer(): Promise<{ renderer: Component<any>; math: Component<any> }> {
-    // The Math component brings KaTeX styles (~25 KB + fonts) only when an
-    // answer is rendered.
+  function loadRenderer(): Promise<LoadedRenderers> {
+    // Load the core renderer + code highlighting + mermaid + KaTeX lazily on
+    // the first rendered answer so the initial bundle stays lean.
     loading ??= Promise.all([
       import("svelte-streamdown"),
+      import("svelte-streamdown/code"),
+      import("svelte-streamdown/mermaid"),
       import("svelte-streamdown/math"),
     ])
-      .then(([mod, math]) => {
+      .then(([mod, code, mermaid, math]) => {
         cached = mod.Streamdown as Component<any>;
+        cachedCode = code.default as Component<any>;
+        cachedMermaid = mermaid.default as Component<any>;
         cachedMath = math.default as Component<any>;
-        return { renderer: cached, math: cachedMath };
+        return {
+          renderer: cached,
+          code: cachedCode,
+          mermaid: cachedMermaid,
+          math: cachedMath,
+        };
       })
       .catch((error: unknown) => {
         // Let the next answer try again instead of staying plain text forever.
@@ -38,6 +55,8 @@
 
   let { content, streaming = false }: { content: string; streaming?: boolean } = $props();
   let Renderer = $state<Component<any> | null>(cached);
+  let CodeRenderer = $state<Component<any> | null>(cachedCode);
+  let MermaidRenderer = $state<Component<any> | null>(cachedMermaid);
   let MathRenderer = $state<Component<any> | null>(cachedMath);
   const translations = $derived({
     controls: {
@@ -62,10 +81,12 @@
   const source = $derived(normalizeMath(content));
 
   $effect(() => {
-    if (Renderer && MathRenderer) return;
+    if (Renderer && CodeRenderer && MermaidRenderer && MathRenderer) return;
     void loadRenderer().then(
-      ({ renderer, math }) => {
+      ({ renderer, code, mermaid, math }) => {
         Renderer = renderer;
+        CodeRenderer = code;
+        MermaidRenderer = mermaid;
         MathRenderer = math;
         loadFailed = false;
       },
@@ -93,11 +114,11 @@
 </script>
 
 <div class="mynx-cn-markdown text-body" bind:this={root}>
-  {#if Renderer && MathRenderer}
+  {#if Renderer && CodeRenderer && MermaidRenderer && MathRenderer}
     <Renderer
       content={source}
       {translations}
-      components={{ math: MathRenderer }}
+      components={{ code: CodeRenderer, mermaid: MermaidRenderer, math: MathRenderer }}
       katexConfig={KATEX_CONFIG}
       static={!streaming}
       parseIncompleteMarkdown={streaming}

@@ -22,9 +22,10 @@ pub async fn settings_save(
     doc: SettingsDoc,
 ) -> Result<(), MynxError> {
     let store = state.settings.clone_store_handle();
-    tauri::async_runtime::spawn_blocking(move || store.save(&doc))
+    tauri::async_runtime::spawn_blocking(move || store.save_checked(&doc))
         .await
-        .map_err(|e| MynxError::internal(e.to_string()))
+        .map_err(|e| MynxError::internal(e.to_string()))?
+        .map_err(|e| MynxError::io(e.to_string()))
 }
 
 /// One-time (idempotent) migration of legacy store/localStorage values.

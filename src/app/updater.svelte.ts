@@ -7,11 +7,19 @@ let pendingUpdate: UpdaterCheck = null;
 let checking = false;
 
 /** Check the updater endpoint once; results land in `app.update`. */
-export async function checkForUpdates(): Promise<void> {
-  if (checking) return;
+export async function checkForUpdates(options?: { silent?: boolean }): Promise<void> {
+  if (
+    checking ||
+    app.update.status === "downloading" ||
+    app.update.status === "ready"
+  ) {
+    return;
+  }
   checking = true;
-  app.update.status = "checking";
-  app.update.error = null;
+  if (!options?.silent) {
+    app.update.status = "checking";
+    app.update.error = null;
+  }
   try {
     const { check } = await import("@tauri-apps/plugin-updater");
     const update = await check();
@@ -19,14 +27,16 @@ export async function checkForUpdates(): Promise<void> {
     if (update) {
       app.update.version = update.version ?? null;
       app.update.status = "available";
-    } else {
+    } else if (!options?.silent) {
       app.update.version = null;
       app.update.status = "uptodate";
     }
   } catch (err) {
     pendingUpdate = null;
-    app.update.status = "failed";
-    app.update.error = err instanceof Error ? err.message : String(err);
+    if (!options?.silent) {
+      app.update.status = "failed";
+      app.update.error = err instanceof Error ? err.message : String(err);
+    }
   } finally {
     checking = false;
   }
@@ -34,6 +44,7 @@ export async function checkForUpdates(): Promise<void> {
 
 /** Download and install the pending update (plugin-updater). */
 export async function downloadAndInstallUpdate(): Promise<void> {
+  if (app.update.status === "downloading" || app.update.status === "ready") return;
   const update = pendingUpdate;
   if (!update) {
     app.update.status = "failed";

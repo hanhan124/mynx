@@ -1480,5 +1480,772 @@
       "files",
       "cancelled"
     ]
+  },
+  "enrichrRunRequest": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "EnrichrRunRequest",
+    "type": "object",
+    "properties": {
+      "v": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0,
+        "default": 1
+      },
+      "portal": {
+        "$ref": "#/$defs/EnrichrPortal",
+        "default": "enrichr"
+      },
+      "clusters": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/EnrichrClusterInput"
+        },
+        "default": []
+      },
+      "libraries": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": [
+          "GO_Biological_Process_2025",
+          "KEGG_2021_Human",
+          "Reactome_Pathways_2024"
+        ]
+      },
+      "backgroundGenes": {
+        "description": "Optional Speedrichr custom background gene list (supported on `Enrichr` portal).",
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": []
+      },
+      "backgroundName": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "runDir": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "padjCutoff": {
+        "type": "number",
+        "format": "double",
+        "default": 0.05
+      },
+      "topTermsPerCluster": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0,
+        "default": 25
+      },
+      "maxTermsPerLibrary": {
+        "description": "Per-library retained term limit (`0` = keep ALL terms, `> 0` = keep top N per library).",
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0,
+        "default": 0
+      },
+      "useCache": {
+        "description": "Enable on-disk resume cache (`ids.json` + per-library raw JSON responses).",
+        "type": "boolean",
+        "default": true
+      },
+      "requestDelayMs": {
+        "description": "Polite delay between live HTTP requests in milliseconds (default 150ms; raise for huge 600+ batches).",
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0,
+        "default": 150
+      },
+      "sourceLabel": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "$defs": {
+      "EnrichrPortal": {
+        "description": "Supported Enrichr / modEnrichr organism portals.",
+        "type": "string",
+        "enum": [
+          "enrichr",
+          "fly_enrichr",
+          "worm_enrichr",
+          "yeast_enrichr",
+          "fish_enrichr"
+        ]
+      },
+      "EnrichrClusterInput": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "default": ""
+          },
+          "name": {
+            "type": "string",
+            "default": ""
+          },
+          "source": {
+            "$ref": "#/$defs/EnrichrClusterSourceKind",
+            "default": "custom"
+          },
+          "genes": {
+            "description": "Supports crisp symbols (`TP53`) or fuzzy weighted entries (`TP53,0.85`).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": []
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "userListId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          },
+          "shortId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "EnrichrClusterSourceKind": {
+        "type": "string",
+        "enum": [
+          "de_up",
+          "de_down",
+          "de_both",
+          "gene_cluster",
+          "user_list_id",
+          "custom"
+        ]
+      }
+    }
+  },
+  "enrichrRunResult": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "EnrichrRunResult",
+    "type": "object",
+    "properties": {
+      "v": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0
+      },
+      "taskId": {
+        "type": "integer",
+        "format": "uint64",
+        "minimum": 0
+      },
+      "status": {
+        "$ref": "#/$defs/RunStatus"
+      },
+      "portal": {
+        "$ref": "#/$defs/EnrichrPortal"
+      },
+      "libraries": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "usedBackground": {
+        "type": "boolean"
+      },
+      "backgroundId": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "backgroundGeneCount": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0
+      },
+      "clusters": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/EnrichrClusterResult"
+        }
+      },
+      "savedDir": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "createdAtMs": {
+        "type": "integer",
+        "format": "int64"
+      },
+      "error": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "maxTermsPerLibrary": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0,
+        "default": 0
+      },
+      "sourceLabel": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "cacheKey": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "cacheHits": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0,
+        "default": 0
+      }
+    },
+    "required": [
+      "v",
+      "taskId",
+      "status",
+      "portal",
+      "libraries",
+      "usedBackground",
+      "backgroundGeneCount",
+      "clusters",
+      "createdAtMs"
+    ],
+    "$defs": {
+      "RunStatus": {
+        "description": "Status mirror of the legacy run state machine (UI-side labels).",
+        "type": "string",
+        "enum": [
+          "idle",
+          "running",
+          "done",
+          "failed",
+          "cancelled"
+        ]
+      },
+      "EnrichrPortal": {
+        "description": "Supported Enrichr / modEnrichr organism portals.",
+        "type": "string",
+        "enum": [
+          "enrichr",
+          "fly_enrichr",
+          "worm_enrichr",
+          "yeast_enrichr",
+          "fish_enrichr"
+        ]
+      },
+      "EnrichrClusterResult": {
+        "type": "object",
+        "properties": {
+          "clusterId": {
+            "type": "string"
+          },
+          "clusterName": {
+            "type": "string"
+          },
+          "inputGeneCount": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "submittedGenes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "userListId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          },
+          "shortId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shareUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "usedBackground": {
+            "type": "boolean"
+          },
+          "terms": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/EnrichrTermResult"
+            }
+          }
+        },
+        "required": [
+          "clusterId",
+          "clusterName",
+          "inputGeneCount",
+          "submittedGenes",
+          "usedBackground",
+          "terms"
+        ]
+      },
+      "EnrichrTermResult": {
+        "type": "object",
+        "properties": {
+          "library": {
+            "type": "string"
+          },
+          "rank": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "termName": {
+            "type": "string"
+          },
+          "pValue": {
+            "type": "number",
+            "format": "double"
+          },
+          "adjustedPValue": {
+            "type": "number",
+            "format": "double"
+          },
+          "oddsRatio": {
+            "type": "number",
+            "format": "double"
+          },
+          "oddsRatioInfinite": {
+            "type": "boolean"
+          },
+          "combinedScore": {
+            "type": "number",
+            "format": "double"
+          },
+          "combinedScoreInfinite": {
+            "type": "boolean"
+          },
+          "overlapCount": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "termSize": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "overlapGenes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "oldPValue": {
+            "type": "number",
+            "format": "double"
+          },
+          "oldAdjustedPValue": {
+            "type": "number",
+            "format": "double"
+          },
+          "geneRatio": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "required": [
+          "library",
+          "rank",
+          "termName",
+          "pValue",
+          "adjustedPValue",
+          "oddsRatio",
+          "oddsRatioInfinite",
+          "combinedScore",
+          "combinedScoreInfinite",
+          "overlapCount",
+          "overlapGenes",
+          "oldPValue",
+          "oldAdjustedPValue",
+          "geneRatio"
+        ]
+      }
+    }
+  },
+  "enrichrPlotExportRequest": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "EnrichrPlotExportRequest",
+    "type": "object",
+    "properties": {
+      "v": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0,
+        "default": 1
+      },
+      "outputDir": {
+        "type": "string",
+        "default": ""
+      },
+      "fileStem": {
+        "type": "string",
+        "default": "enrichr_plot"
+      },
+      "plotKind": {
+        "$ref": "#/$defs/EnrichrPlotKind",
+        "default": "compare_dotplot"
+      },
+      "metric": {
+        "$ref": "#/$defs/EnrichrPlotMetric",
+        "default": "neg_log10_padj"
+      },
+      "title": {
+        "type": "string",
+        "default": "Enrichr Functional Enrichment"
+      },
+      "subtitle": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "palette": {
+        "type": "string",
+        "default": "viridis"
+      },
+      "topN": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0,
+        "default": 10
+      },
+      "widthIn": {
+        "type": "number",
+        "format": "double",
+        "default": 8.5
+      },
+      "heightIn": {
+        "type": "number",
+        "format": "double",
+        "default": 6.2
+      },
+      "dpi": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0,
+        "default": 300
+      },
+      "fontFamily": {
+        "type": "string",
+        "default": "Arial"
+      },
+      "baseSize": {
+        "type": "number",
+        "format": "double",
+        "default": 9.0
+      },
+      "formats": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": [
+          "pdf",
+          "svg"
+        ]
+      },
+      "clusters": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/EnrichrClusterResult"
+        },
+        "default": []
+      },
+      "libraryFilter": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "padjCutoff": {
+        "type": "number",
+        "format": "double",
+        "default": 0.05
+      },
+      "maxGenesNetwork": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0,
+        "default": 40
+      }
+    },
+    "$defs": {
+      "EnrichrPlotKind": {
+        "type": "string",
+        "enum": [
+          "compare_dotplot",
+          "barplot",
+          "dotplot",
+          "heatmap",
+          "network"
+        ]
+      },
+      "EnrichrPlotMetric": {
+        "type": "string",
+        "enum": [
+          "combined_score",
+          "neg_log10_padj",
+          "neg_log10_pval",
+          "odds_ratio",
+          "gene_ratio",
+          "overlap_count"
+        ]
+      },
+      "EnrichrClusterResult": {
+        "type": "object",
+        "properties": {
+          "clusterId": {
+            "type": "string"
+          },
+          "clusterName": {
+            "type": "string"
+          },
+          "inputGeneCount": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "submittedGenes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "userListId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          },
+          "shortId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shareUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "usedBackground": {
+            "type": "boolean"
+          },
+          "terms": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/EnrichrTermResult"
+            }
+          }
+        },
+        "required": [
+          "clusterId",
+          "clusterName",
+          "inputGeneCount",
+          "submittedGenes",
+          "usedBackground",
+          "terms"
+        ]
+      },
+      "EnrichrTermResult": {
+        "type": "object",
+        "properties": {
+          "library": {
+            "type": "string"
+          },
+          "rank": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "termName": {
+            "type": "string"
+          },
+          "pValue": {
+            "type": "number",
+            "format": "double"
+          },
+          "adjustedPValue": {
+            "type": "number",
+            "format": "double"
+          },
+          "oddsRatio": {
+            "type": "number",
+            "format": "double"
+          },
+          "oddsRatioInfinite": {
+            "type": "boolean"
+          },
+          "combinedScore": {
+            "type": "number",
+            "format": "double"
+          },
+          "combinedScoreInfinite": {
+            "type": "boolean"
+          },
+          "overlapCount": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "termSize": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "overlapGenes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "oldPValue": {
+            "type": "number",
+            "format": "double"
+          },
+          "oldAdjustedPValue": {
+            "type": "number",
+            "format": "double"
+          },
+          "geneRatio": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "required": [
+          "library",
+          "rank",
+          "termName",
+          "pValue",
+          "adjustedPValue",
+          "oddsRatio",
+          "oddsRatioInfinite",
+          "combinedScore",
+          "combinedScoreInfinite",
+          "overlapCount",
+          "overlapGenes",
+          "oldPValue",
+          "oldAdjustedPValue",
+          "geneRatio"
+        ]
+      }
+    }
+  },
+  "imagePreview": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "ImagePreview",
+    "description": "In-memory Before/After single-image preview payload (never writes to disk).",
+    "type": "object",
+    "properties": {
+      "v": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0
+      },
+      "originalDataUrl": {
+        "type": "string"
+      },
+      "previewDataUrl": {
+        "type": "string"
+      },
+      "originalWidth": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0
+      },
+      "originalHeight": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0
+      },
+      "outputWidth": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0
+      },
+      "outputHeight": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0
+      },
+      "originalBytes": {
+        "type": "integer",
+        "format": "uint64",
+        "minimum": 0
+      },
+      "outputBytes": {
+        "type": "integer",
+        "format": "uint64",
+        "minimum": 0
+      },
+      "outputFormat": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "v",
+      "originalDataUrl",
+      "previewDataUrl",
+      "originalWidth",
+      "originalHeight",
+      "outputWidth",
+      "outputHeight",
+      "originalBytes",
+      "outputBytes",
+      "outputFormat"
+    ]
   }
 }

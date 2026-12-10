@@ -4,8 +4,25 @@ import { readTextFile, writeTextFile } from "@tauri-apps/plugin-fs";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { call } from "../../app/tauri.js";
 import type { DeSummaryRow } from "../../lib/contracts/generated/rnaseq/DeSummaryRow.js";
+import type { DeTableData } from "../../lib/contracts/generated/rnaseq/DeTableData.js";
+import type { EnrichrDeExtractRequest } from "../../lib/contracts/generated/rnaseq/EnrichrDeExtractRequest.js";
+import type { EnrichrDeExtractResult } from "../../lib/contracts/generated/rnaseq/EnrichrDeExtractResult.js";
+import type { EnrichrGenemapResult } from "../../lib/contracts/generated/rnaseq/EnrichrGenemapResult.js";
+import type { EnrichrInspectListResult } from "../../lib/contracts/generated/rnaseq/EnrichrInspectListResult.js";
+import type { EnrichrLibraryCatalog } from "../../lib/contracts/generated/rnaseq/EnrichrLibraryCatalog.js";
+import type { EnrichrMatrixFileInfo } from "../../lib/contracts/generated/rnaseq/EnrichrMatrixFileInfo.js";
+import type { EnrichrMatrixImportResult } from "../../lib/contracts/generated/rnaseq/EnrichrMatrixImportResult.js";
+import type { EnrichrPlotExportRequest } from "../../lib/contracts/generated/rnaseq/EnrichrPlotExportRequest.js";
+import type { EnrichrPlotExportResult } from "../../lib/contracts/generated/rnaseq/EnrichrPlotExportResult.js";
+import type { EnrichrPortal } from "../../lib/contracts/generated/rnaseq/EnrichrPortal.js";
+import type { EnrichrRunRequest } from "../../lib/contracts/generated/rnaseq/EnrichrRunRequest.js";
+import type { EnrichrRunResult } from "../../lib/contracts/generated/rnaseq/EnrichrRunResult.js";
+import type { EnrichrXlsxExportRequest } from "../../lib/contracts/generated/rnaseq/EnrichrXlsxExportRequest.js";
+import type { GeneExpressionData } from "../../lib/contracts/generated/rnaseq/GeneExpressionData.js";
 import type { ImportData } from "../../lib/contracts/generated/rnaseq/ImportData.js";
 import type { ImportRequest } from "../../lib/contracts/generated/rnaseq/ImportRequest.js";
+import type { LocalEnrichRequest } from "../../lib/contracts/generated/rnaseq/LocalEnrichRequest.js";
+import type { LocalEnrichResult } from "../../lib/contracts/generated/rnaseq/LocalEnrichResult.js";
 import type { ResultFileItem } from "../../lib/contracts/generated/rnaseq/ResultFileItem.js";
 import type { RunDirEntry } from "../../lib/contracts/generated/rnaseq/RunDirEntry.js";
 import type { RunResult } from "../../lib/contracts/generated/rnaseq/RunResult.js";
@@ -76,14 +93,44 @@ export function rnaseqReadDeSummary(runDir: string): Promise<DeSummaryRow[]> {
   return call("rnaseq_read_de_summary", { runDir });
 }
 
+/** Full DE/DE_<comparison>.csv table for interactive DEG exploration. */
+export function rnaseqReadDeTable(runDir: string, comparison: string): Promise<DeTableData> {
+  return call("rnaseq_read_de_table", { runDir, comparison });
+}
+
+/** Per-sample expression series for selected genes from a run directory. */
+export function rnaseqReadGeneExpression(
+  runDir: string,
+  genes: string[],
+): Promise<GeneExpressionData> {
+  return call("rnaseq_read_gene_expression", { runDir, genes });
+}
+
+/** Run local offline clusterProfiler ORA or GSEA with streaming logs. */
+export function rnaseqLocalEnrichRun(
+  request: LocalEnrichRequest,
+  onLog: (line: LogLine) => void,
+): Promise<LocalEnrichResult> {
+  const channel = new Channel<LogLine>();
+  channel.onmessage = onLog;
+  return call("rnaseq_local_enrich_run", { request, onLog: channel });
+}
+
 /** Result images/files (png/svg/pdf) grouped by subdir. */
 export function rnaseqListResultFiles(runDir: string): Promise<ResultFileItem[]> {
   return call("rnaseq_list_result_files", { runDir });
 }
 
-/** Asset URL for a result image (webview-safe custom protocol). */
-export function resultFileUrl(runDir: string, subdir: string, name: string): string {
-  return convertFileSrc(joinPath(runDir, subdir, name));
+/** Asset URL for a result image (webview-safe custom protocol + optional cache-bust revision). */
+export function resultFileUrl(
+  runDir: string,
+  subdir: string,
+  name: string,
+  revision?: number,
+): string {
+  const base = convertFileSrc(joinPath(runDir, subdir, name));
+  if (revision === undefined || revision <= 0) return base;
+  return `${base}${base.includes("?") ? "&" : "?"}v=${revision}`;
 }
 
 /* ---------------------------------------------------------------------------
@@ -162,4 +209,101 @@ export async function defaultOutputBase(): Promise<string> {
 export async function defaultConfigSavePath(): Promise<string> {
   const { homeDir } = await import("@tauri-apps/api/path");
   return joinPath(await homeDir(), "rnaseq_config.json");
+}
+
+/* ---------------------------------------------------------------------------
+ * Enrichr / modEnrichr / Speedrichr commands
+ * ------------------------------------------------------------------------- */
+
+export function rnaseqEnrichrLibraries(
+  portal: EnrichrPortal,
+  forceRefresh = false,
+): Promise<EnrichrLibraryCatalog> {
+  return call("rnaseq_enrichr_libraries", { portal, forceRefresh });
+}
+
+export function rnaseqEnrichrInspectList(
+  portal: EnrichrPortal,
+  userListId: number,
+): Promise<EnrichrInspectListResult> {
+  return call("rnaseq_enrichr_inspect_list", { portal, userListId });
+}
+
+export function rnaseqEnrichrGenemap(
+  portal: EnrichrPortal,
+  gene: string,
+): Promise<EnrichrGenemapResult> {
+  return call("rnaseq_enrichr_genemap", { portal, gene });
+}
+
+export function rnaseqEnrichrExportOfficialTsv(
+  portal: EnrichrPortal,
+  userListId: number,
+  library: string,
+  filenameStem: string,
+  targetPath: string,
+): Promise<boolean> {
+  return call("rnaseq_enrichr_export_official_tsv", {
+    portal,
+    userListId,
+    library,
+    filenameStem,
+    targetPath,
+  });
+}
+
+export function rnaseqEnrichrExtractDeClusters(
+  request: EnrichrDeExtractRequest,
+): Promise<EnrichrDeExtractResult> {
+  return call("rnaseq_enrichr_extract_de_clusters", { request });
+}
+
+export function rnaseqEnrichrRun(
+  request: EnrichrRunRequest,
+  onLog: (line: LogLine) => void,
+): Promise<EnrichrRunResult> {
+  const channel = new Channel<LogLine>();
+  channel.onmessage = onLog;
+  return call("rnaseq_enrichr_run", { request, onLog: channel });
+}
+
+export function rnaseqEnrichrLoadLatest(
+  runDir: string,
+): Promise<EnrichrRunResult | null> {
+  return call("rnaseq_enrichr_load_latest", { runDir });
+}
+
+export function rnaseqEnrichrExportTable(
+  result: EnrichrRunResult,
+  targetPath: string,
+  comparisonMode: boolean,
+): Promise<boolean> {
+  return call("rnaseq_enrichr_export_table", { result, targetPath, comparisonMode });
+}
+
+export function rnaseqEnrichrPlotR(
+  request: EnrichrPlotExportRequest,
+  onLog: (line: LogLine) => void,
+): Promise<EnrichrPlotExportResult> {
+  const channel = new Channel<LogLine>();
+  channel.onmessage = onLog;
+  return call("rnaseq_enrichr_plot_r", { request, onLog: channel });
+}
+
+export function rnaseqEnrichrListMatrixFiles(
+  runDir: string,
+): Promise<EnrichrMatrixFileInfo[]> {
+  return call("rnaseq_enrichr_list_matrix_files", { runDir });
+}
+
+export function rnaseqEnrichrImportMatrixCsv(
+  path: string,
+): Promise<EnrichrMatrixImportResult> {
+  return call("rnaseq_enrichr_import_matrix_csv", { path });
+}
+
+export function rnaseqEnrichrExportXlsx(
+  request: EnrichrXlsxExportRequest,
+): Promise<boolean> {
+  return call("rnaseq_enrichr_export_xlsx", { request });
 }

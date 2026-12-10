@@ -171,7 +171,7 @@
         v: QPCR_WIRE_VERSION, plate, assignments: { wells, templateName: baseName(path) },
       };
       const bytes = new TextEncoder().encode(JSON.stringify(template, null, 2));
-      await writeFileBytes(path, bytes.buffer, true);
+      await writeFileBytes(path, bytes.buffer);
       pushToast("success", t("qpcr.templateSaved"));
     } catch (error) {
       showPlateError(error);

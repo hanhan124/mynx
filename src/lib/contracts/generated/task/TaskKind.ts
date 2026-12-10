@@ -4,4 +4,4 @@
  * Stable identifiers for the task center; the UI maps these to icons and
  * i18n labels. Feature pages may also carry their own event streams.
  */
-export type TaskKind = "imageConvert" | "qpcrPlot" | "qpcrExcel" | "rnaseqRun" | "chartRun" | "rInstall" | "rDependencyCheck";
+export type TaskKind = "imageConvert" | "qpcrPlot" | "qpcrExcel" | "rnaseqRun" | "rnaseqEnrich" | "rnaseqEnrichPlot" | "chartRun" | "rInstall" | "rDependencyCheck";

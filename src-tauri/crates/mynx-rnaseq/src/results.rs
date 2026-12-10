@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use std::fs;
 
 use mynx_contracts::rnaseq::{
-    DeSummaryRow, ResultFileItem, RnaSeqConfig, RunDirEntry,
+    DeGeneRow, DeSummaryRow, DeTableData, GeneExpressionData, GeneExpressionSample,
+    GeneExpressionSeries, ResultFileItem, RnaSeqConfig, RunDirEntry,
 };
 use mynx_contracts::task::MynxError;
 use mynx_contracts::WIRE_VERSION;
@@ -334,6 +335,286 @@ pub fn read_de_summary(run_dir: &str) -> Result<Vec<DeSummaryRow>, MynxError> {
         .collect())
 }
 
+fn optional_number_field(row: &HashMap<String, String>, key: &str) -> Option<f64> {
+    row.get(key)
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+}
+
+/// Read full `DE/DE_<comparison>.csv` for interactive exploration (volcano/MA/table).
+pub fn read_de_table(run_dir: &str, comparison: &str) -> Result<DeTableData, MynxError> {
+    let cmp = comparison.trim();
+    if cmp.is_empty() || cmp.contains('/') || cmp.contains('\\') || cmp.contains("..") {
+        return Err(MynxError::validation("无效的比较名称"));
+    }
+    let run_path = {
+        let raw = std::path::Path::new(run_dir);
+        if !raw.is_absolute() {
+            return Err(MynxError::validation("run 目录必须为绝对路径"));
+        }
+        fs::canonicalize(raw)
+            .map_err(|e| MynxError::not_found(format!("run 目录不存在: {e}")))?
+    };
+
+    let de_path = run_path.join("DE").join(format!("DE_{cmp}.csv"));
+    let text = fs::read_to_string(&de_path)
+        .map_err(|_| MynxError::not_found(format!("DE 结果文件不存在: {}", de_path.display())))?;
+
+    let mut padj_cutoff = 0.05;
+    let mut log2fc_cutoff = 1.0;
+    let mut control_label = "Control".to_string();
+    let mut case_label = "Case".to_string();
+    if let Ok(summary_rows) = read_de_summary(run_dir) {
+        if let Some(found) = summary_rows.into_iter().find(|r| r.comparison == cmp) {
+            if found.padj_cutoff > 0.0 {
+                padj_cutoff = found.padj_cutoff;
+            }
+            if found.log2fc_cutoff >= 0.0 {
+                log2fc_cutoff = found.log2fc_cutoff;
+            }
+            if !found.control.is_empty() {
+                control_label = found.control;
+            }
+            if !found.case.is_empty() {
+                case_label = found.case;
+            }
+        }
+    }
+
+    let delimiter = detect_delimiter(&text);
+    let parsed_rows = parse_delimited(&text, delimiter);
+    if parsed_rows.len() < 2 {
+        return Ok(DeTableData {
+            v: WIRE_VERSION,
+            comparison: cmp.to_string(),
+            total_rows: 0,
+            padj_cutoff,
+            log2fc_cutoff,
+            control_label,
+            case_label,
+            rows: Vec::new(),
+        });
+    }
+
+    let headers: Vec<String> = parsed_rows[0]
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let s = h.trim();
+            if i == 0 {
+                s.trim_start_matches('\u{feff}').to_string()
+            } else {
+                s.to_string()
+            }
+        })
+        .collect();
+
+    let col_idx = |name: &str| headers.iter().position(|h| h == name);
+    let i_gene = col_idx("gene").unwrap_or(0);
+    let i_ave = col_idx("ave_expr");
+    let i_lfc = col_idx("log2FC").or_else(|| col_idx("log2FoldChange"));
+    let i_lfc_raw = col_idx("log2FC_unshrunk");
+    let i_pval = col_idx("pvalue");
+    let i_padj = col_idx("padj");
+    let i_reg = col_idx("regulation");
+
+    // Mean expression columns written by rnaseq_engine.R:
+    // `mean_normalized_count_<control>`, `mean_normalized_count_<case>` or `mean_cpm_*`.
+    let mean_cols: Vec<usize> = headers
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.starts_with("mean_normalized_count_") || h.starts_with("mean_cpm_"))
+        .map(|(idx, _)| idx)
+        .collect();
+    let i_mean_ctrl = mean_cols.first().copied();
+    let i_mean_case = mean_cols.get(1).copied();
+
+    let parse_f64 = |row: &[String], idx: Option<usize>| -> Option<f64> {
+        let s = row.get(idx?)?.trim();
+        if s.is_empty() || s.eq_ignore_ascii_case("NA") || s.eq_ignore_ascii_case("NaN") {
+            return None;
+        }
+        s.parse::<f64>().ok().filter(|v| v.is_finite())
+    };
+
+    let mut rows = Vec::with_capacity(parsed_rows.len().saturating_sub(1));
+    for raw in parsed_rows.into_iter().skip(1) {
+        let gene = raw.get(i_gene).map(|s| s.trim()).unwrap_or("");
+        if gene.is_empty() {
+            continue;
+        }
+        let ave_expr = parse_f64(&raw, i_ave).unwrap_or(0.0);
+        let log2_fc = parse_f64(&raw, i_lfc).unwrap_or(0.0);
+        let log2_fc_unshrunk = parse_f64(&raw, i_lfc_raw);
+        let pvalue = parse_f64(&raw, i_pval);
+        let padj = parse_f64(&raw, i_padj);
+        let regulation = i_reg
+            .and_then(|idx| raw.get(idx))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "NS".to_string());
+        rows.push(DeGeneRow {
+            gene: gene.to_string(),
+            ave_expr,
+            log2_fc,
+            log2_fc_unshrunk,
+            pvalue,
+            padj,
+            regulation,
+            mean_control: parse_f64(&raw, i_mean_ctrl),
+            mean_case: parse_f64(&raw, i_mean_case),
+        });
+    }
+
+    let total_rows = rows.len() as u32;
+    Ok(DeTableData {
+        v: WIRE_VERSION,
+        comparison: cmp.to_string(),
+        total_rows,
+        padj_cutoff,
+        log2fc_cutoff,
+        control_label,
+        case_label,
+        rows,
+    })
+}
+
+/// Read per-sample expression (raw count, CPM, log2(CPM+1)) for selected genes
+/// from `<run_dir>/data/counts_clean_integer.csv` + `sample_table.csv`.
+pub fn read_gene_expression(
+    run_dir: &str,
+    genes: &[String],
+) -> Result<GeneExpressionData, MynxError> {
+    let run_path = {
+        let raw = std::path::Path::new(run_dir);
+        if !raw.is_absolute() {
+            return Err(MynxError::validation("run 目录必须为绝对路径"));
+        }
+        fs::canonicalize(raw)
+            .map_err(|e| MynxError::not_found(format!("run 目录不存在: {e}")))?
+    };
+
+    let targets: Vec<String> = genes
+        .iter()
+        .map(|g| g.trim().to_string())
+        .filter(|g| !g.is_empty())
+        .collect();
+    if targets.is_empty() {
+        return Ok(GeneExpressionData { v: WIRE_VERSION, series: Vec::new() });
+    }
+
+    let sample_table_path = run_path.join("data").join("sample_table.csv");
+    let mut sample_group: HashMap<String, String> = HashMap::new();
+    let mut sample_order: Vec<String> = Vec::new();
+    if let Ok(st_text) = fs::read_to_string(&sample_table_path) {
+        for row in parse_csv_text(&st_text) {
+            let s = text_field(&row, "sample");
+            let g = text_field(&row, "group");
+            if !s.is_empty() {
+                sample_order.push(s.clone());
+                sample_group.insert(s, g);
+            }
+        }
+    }
+
+    let counts_path = run_path.join("data").join("counts_clean_integer.csv");
+    let text = fs::read_to_string(&counts_path).map_err(|_| {
+        MynxError::not_found(format!("counts 文件不存在: {}", counts_path.display()))
+    })?;
+    let delimiter = detect_delimiter(&text);
+    let parsed = parse_delimited(&text, delimiter);
+    if parsed.len() < 2 {
+        return Ok(GeneExpressionData { v: WIRE_VERSION, series: Vec::new() });
+    }
+
+    let headers: Vec<String> = parsed[0]
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let s = h.trim();
+            if i == 0 {
+                s.trim_start_matches('\u{feff}').to_string()
+            } else {
+                s.to_string()
+            }
+        })
+        .collect();
+    let sample_cols: Vec<String> = headers.iter().skip(1).cloned().collect();
+    if sample_cols.is_empty() {
+        return Ok(GeneExpressionData { v: WIRE_VERSION, series: Vec::new() });
+    }
+
+    let target_lookup: HashMap<String, usize> = targets
+        .iter()
+        .enumerate()
+        .map(|(idx, g)| (g.to_ascii_lowercase(), idx))
+        .collect();
+
+    let mut lib_sizes = vec![0f64; sample_cols.len()];
+    let mut matched_rows: HashMap<usize, (String, Vec<f64>)> = HashMap::new();
+
+    for row in parsed.iter().skip(1) {
+        let gene = row.first().map(|s| s.trim()).unwrap_or("");
+        if gene.is_empty() {
+            continue;
+        }
+        let mut vals = vec![0f64; sample_cols.len()];
+        for (idx, cell) in row.iter().skip(1).enumerate() {
+            if idx >= sample_cols.len() {
+                break;
+            }
+            if let Ok(v) = cell.trim().parse::<f64>() {
+                if v.is_finite() && v > 0.0 {
+                    vals[idx] = v;
+                    lib_sizes[idx] += v;
+                }
+            }
+        }
+        if let Some(&t_idx) = target_lookup.get(&gene.to_ascii_lowercase()) {
+            matched_rows.entry(t_idx).or_insert_with(|| (gene.to_string(), vals));
+        }
+    }
+
+    // Order samples by sample_table order if available, otherwise CSV column order.
+    let col_order: Vec<usize> = if !sample_order.is_empty() {
+        let mut idx_list = Vec::new();
+        for s in &sample_order {
+            if let Some(pos) = sample_cols.iter().position(|c| c == s) {
+                idx_list.push(pos);
+            }
+        }
+        if idx_list.is_empty() {
+            (0..sample_cols.len()).collect()
+        } else {
+            idx_list
+        }
+    } else {
+        (0..sample_cols.len()).collect()
+    };
+
+    let mut series = Vec::new();
+    for t_idx in 0..targets.len() {
+        if let Some((gene_name, vals)) = matched_rows.remove(&t_idx) {
+            let samples = col_order
+                .iter()
+                .map(|&ci| {
+                    let sname = sample_cols[ci].clone();
+                    let grp = sample_group.get(&sname).cloned().unwrap_or_default();
+                    let count = vals[ci];
+                    let lib = lib_sizes[ci];
+                    let cpm = if lib > 0.0 { count * 1_000_000.0 / lib } else { 0.0 };
+                    let log2_cpm = (cpm + 1.0).log2();
+                    GeneExpressionSample { sample: sname, group: grp, count, cpm, log2_cpm }
+                })
+                .collect();
+            series.push(GeneExpressionSeries { gene: gene_name, samples });
+        }
+    }
+
+    let _ = optional_number_field;
+    Ok(GeneExpressionData { v: WIRE_VERSION, series })
+}
+
 // ── result files ────────────────────────────────────────────────────────────
 
 /// `listResultImages`: png/svg/pdf files in the engine sub-directories,
@@ -622,6 +903,56 @@ mod tests {
         assert_eq!(files[3].name, "dist.png");
         assert_eq!(files[0].size, 1);
         assert!(files[0].v >= 1);
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn read_de_table_and_gene_expression_work() {
+        let base = temp_dir("de_explorer");
+        let run = base.join("run");
+        fs::create_dir_all(run.join("DE")).expect("DE");
+        fs::create_dir_all(run.join("data")).expect("data");
+        fs::write(
+            run.join("DE").join("DE_summary.csv"),
+            "comparison,case,control,n_case,n_control,path,method,genes_tested,padj_cutoff,log2fc_cutoff,Up,Down\n\
+             KO_vs_WT,KO,WT,2,2,replicate,deseq2,2,0.01,1.5,1,0\n",
+        )
+        .expect("summary");
+        fs::write(
+            run.join("DE").join("DE_KO_vs_WT.csv"),
+            "gene,ave_expr,log2FC,pvalue,padj,mean_normalized_count_WT,mean_normalized_count_KO,regulation\n\
+             TP53,500.5,2.4,0.0001,0.002,200.0,801.0,Up\n\
+             ACTB,1000.0,0.1,0.8,NA,990.0,1010.0,NS\n",
+        )
+        .expect("de csv");
+        fs::write(
+            run.join("data").join("sample_table.csv"),
+            "sample,group\nWT1,WT\nWT2,WT\nKO1,KO\nKO2,KO\n",
+        )
+        .expect("sample table");
+        fs::write(
+            run.join("data").join("counts_clean_integer.csv"),
+            "gene,WT1,WT2,KO1,KO2\nTP53,100,100,400,400\nACTB,900,900,600,600\n",
+        )
+        .expect("counts");
+
+        let table = read_de_table(run.to_str().expect("utf8"), "KO_vs_WT").expect("table");
+        assert_eq!(table.total_rows, 2);
+        assert_eq!(table.control_label, "WT");
+        assert_eq!(table.case_label, "KO");
+        assert!((table.padj_cutoff - 0.01).abs() < 1e-12);
+        assert_eq!(table.rows[0].gene, "TP53");
+        assert_eq!(table.rows[0].regulation, "Up");
+        assert_eq!(table.rows[1].padj, None);
+
+        let expr = read_gene_expression(run.to_str().expect("utf8"), &["tp53".into()]).expect("expr");
+        assert_eq!(expr.series.len(), 1);
+        assert_eq!(expr.series[0].gene, "TP53");
+        assert_eq!(expr.series[0].samples.len(), 4);
+        assert_eq!(expr.series[0].samples[0].group, "WT");
+        assert!((expr.series[0].samples[0].cpm - 100_000.0).abs() < 1e-6);
+        assert!((expr.series[0].samples[2].cpm - 400_000.0).abs() < 1e-6);
 
         fs::remove_dir_all(&base).ok();
     }

@@ -87,6 +87,8 @@
           "qpcrPlot",
           "qpcrExcel",
           "rnaseqRun",
+          "rnaseqEnrich",
+          "rnaseqEnrichPlot",
           "chartRun",
           "rInstall",
           "rDependencyCheck"

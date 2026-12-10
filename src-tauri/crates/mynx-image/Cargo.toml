@@ -21,3 +21,11 @@ ab_glyph = "0.2"
 rayon = "1.10"
 base64 = "0.22"
 tiff = "0.11"
+webp = "0.3"
+ravif = { version = "0.11", default-features = false, features = ["threading"] }
+rgb = "0.8"
+fast_image_resize = "5"
+miniz_oxide = "0.8"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "=0.61.3", features = ["Win32_Foundation", "Win32_System_Com", "Win32_Graphics_Imaging"] }

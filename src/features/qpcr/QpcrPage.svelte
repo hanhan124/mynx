@@ -201,7 +201,8 @@
   const groupRenameBusy = $derived(
     qpcr.groupRenamePhase === "running" ||
       qpcr.transformPhase === "running" ||
-      qpcr.calcPhase === "running",
+      qpcr.calcPhase === "running" ||
+      qpcr.chartInjectPhase === "running",
   );
   const plotRunning = $derived(qpcr.plotPhase === "running");
   const resultPreviewSeries = $derived(
@@ -226,7 +227,11 @@
     !previewBusy && !plotRunning && !plotData.loading && (!!plotSource || (hasFile && !!qpcr.plotSheetName)),
   );
   const canTransform = $derived(
-    hasFile && !!qpcr.selectedSheet && qpcr.transformPhase !== "running" && qpcr.groupRenamePhase !== "running",
+    hasFile &&
+      !!qpcr.selectedSheet &&
+      qpcr.transformPhase !== "running" &&
+      qpcr.groupRenamePhase !== "running" &&
+      qpcr.chartInjectPhase !== "running",
   );
   const canCalculate = $derived(
     hasFile && transformed && calcFailure === null && !hasPendingGroupRenames() && !groupRenameBusy,
@@ -417,10 +422,13 @@
     };
   });
 
+  let plotPreviewVersion = $state(0);
+
   /* Match files logged by this run against its output folder to avoid stale previews. */
   $effect(() => {
     const result = qpcr.plotPhase === "success" ? qpcr.plotResult : null;
     if (result?.files.length) {
+      plotPreviewVersion += 1;
       plotPreviewFiles = result.files.filter(isPreviewablePlotFile);
       plotPreviewStatus = "ready";
       return;
@@ -449,6 +457,7 @@
     void listDir(outputDir)
       .then((entries) => {
         if (!current) return;
+        plotPreviewVersion += 1;
         plotPreviewFiles = entries
           .filter((entry) => !entry.isDir && loggedNames.has(entry.name))
           .map((entry) => joinPath(outputDir, entry.name));
@@ -470,6 +479,7 @@
     const hasTransformedSheet = transformed;
     if (handle === null || !hasTransformedSheet) {
       transformedSheetPreview = null;
+      transformedAudit = null;
       transformedPreviewStatus = "idle";
       return;
     }
@@ -487,6 +497,7 @@
       .catch(() => {
         if (!current) return;
         transformedSheetPreview = null;
+        transformedAudit = null;
         transformedPreviewStatus = "error";
       });
     return () => {
@@ -514,8 +525,10 @@
           const path = payload.paths.find((item) => /\.(xlsx|xls)$/i.test(item));
           if (path) void loadWorkbook(path);
           else {
-            const runPath = payload.paths.find((item) => /\.(pcrd|eds|rdml|rdm|lc96p|ixo|xml|csv|tsv|txt)$/i.test(item));
-            if (runPath && !runMapPath) void startImportBatch([runPath], "vendorRaw");
+            const vendorPath = payload.paths.find((item) => /\.(pcrd|eds|rdml|rdm|lc96p|ixo|xml)$/i.test(item));
+            const tablePath = payload.paths.find((item) => /\.(csv|tsv|txt)$/i.test(item));
+            if (vendorPath && !runMapPath) void startImportBatch([vendorPath], "vendorRaw");
+            else if (tablePath && !runMapPath) void startImportBatch([tablePath], "exportedResults");
           }
         } else {
           dragOver = false;
@@ -727,7 +740,7 @@
       if (!path) return;
       const bytes = new TextEncoder().encode(JSON.stringify(experimentDocument));
       if (bytes.byteLength > 256 * 1024 * 1024) throw new Error(t("qpcr.experimentProjectTooLarge"));
-      await writeFileBytes(path, bytes.buffer, true);
+      await writeFileBytes(path, bytes.buffer);
       pushToast("success", t("qpcr.experimentProjectSaved"));
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : String(reason);
@@ -796,8 +809,15 @@
   }
 
   $effect(() => {
-    if (step !== 4 || activePlotSource() || qpcr.calcPhase === "running" || plotData.loading || plotData.calculationLoading) return;
     const path = qpcr.filePath;
+    void qpcr.workbookRevision;
+    if (lastAutoPlotPath && lastAutoPlotPath !== path) {
+      if (plotData.alternate?.path === lastAutoPlotPath) {
+        plotData.alternate = null;
+      }
+      lastAutoPlotPath = "";
+    }
+    if (step !== 4 || activePlotSource() || qpcr.calcPhase === "running" || plotData.loading || plotData.calculationLoading) return;
     if (!path || !qpcr.sheetNames.includes("Summary_All_Genes")) return;
     // Leave the previous source intact if reading a reopened workbook fails.
     if (lastAutoPlotPath === path) return;
@@ -838,43 +858,51 @@
   }
 
   function plotPreviewSrc(path: string): string {
-    return convertFileSrc(path);
+    const base = convertFileSrc(path);
+    return plotPreviewVersion > 0
+      ? `${base}${base.includes("?") ? "&" : "?"}v=${plotPreviewVersion}`
+      : base;
   }
 
   async function exportAnalysisRecord(): Promise<void> {
-    let record = qpcrAnalysisTemplate(app.language);
-    const audit = transformedAudit;
-    const zh = app.language === "zh";
-    const methodLabel = zh ? "分析方法（2^-ΔCt / 2^-ΔΔCt）" : "Analysis method (2^-ΔCt / 2^-ΔΔCt)";
-    const values: Array<[string, string]> = [
-      [zh ? "原始数据文件/工作表" : "Raw data file / worksheet", `${qpcr.filePath} / ${qpcr.selectedSheet}`],
-      [zh ? "参考基因" : "Reference gene", selectedRefGene()],
-      [methodLabel, qpcr.calcMethod === "control-relative" ? "2^-ΔΔCt" : "2^-ΔCt"],
-      [zh ? "对照组" : "Control group", selectedControlGroup()],
-      [
-        zh ? "重复数/最佳重复设置" : "Replicate / best-replicate setting",
-        `${
-          qpcr.repeatMode === "mixed"
-            ? `${t("qpcr.repeatModeMixed")} · ${mixedReplicateLabel}`
-            : qpcr.repeatCount
-        } / ${qpcr.selectNum || (zh ? "关闭" : "off")}`,
-      ],
-      [zh ? "离群值设置" : "Outlier setting", qpcr.outlierSd ? String(qpcr.outlierSd) : (zh ? "关闭" : "off")],
-      [zh ? "转换表中的黄色填补单元格数" : "Yellow imputed cells in transformed data", String(audit?.imputedCells ?? "")],
-      [zh ? "运行日期与输出文件" : "Run date and output files", `${new Date().toISOString()} · ${qpcr.calcMessage}`],
-    ];
-    for (const [label, value] of values) {
-      const delimiter = zh ? "：" : ":";
-      record = record.replace(`- ${label}${delimiter}`, `- ${label}${delimiter} ${value}`);
+    try {
+      let record = qpcrAnalysisTemplate(app.language);
+      const audit = transformedAudit;
+      const zh = app.language === "zh";
+      const methodLabel = zh ? "分析方法（2^-ΔCt / 2^-ΔΔCt）" : "Analysis method (2^-ΔCt / 2^-ΔΔCt)";
+      const values: Array<[string, string]> = [
+        [zh ? "原始数据文件/工作表" : "Raw data file / worksheet", `${qpcr.filePath} / ${qpcr.selectedSheet}`],
+        [zh ? "参考基因" : "Reference gene", selectedRefGene()],
+        [methodLabel, qpcr.calcMethod === "control-relative" ? "2^-ΔΔCt" : "2^-ΔCt"],
+        [zh ? "对照组" : "Control group", selectedControlGroup()],
+        [
+          zh ? "重复数/最佳重复设置" : "Replicate / best-replicate setting",
+          `${
+            qpcr.repeatMode === "mixed"
+              ? `${t("qpcr.repeatModeMixed")} · ${mixedReplicateLabel}`
+              : qpcr.repeatCount
+          } / ${qpcr.selectNum || (zh ? "关闭" : "off")}`,
+        ],
+        [zh ? "离群值设置" : "Outlier setting", qpcr.outlierSd ? String(qpcr.outlierSd) : (zh ? "关闭" : "off")],
+        [zh ? "转换表中的黄色填补单元格数" : "Yellow imputed cells in transformed data", String(audit?.imputedCells ?? "")],
+        [zh ? "运行日期与输出文件" : "Run date and output files", `${new Date().toISOString()} · ${qpcr.calcMessage}`],
+      ];
+      for (const [label, value] of values) {
+        const delimiter = zh ? "：" : ":";
+        record = record.replace(`- ${label}${delimiter}`, `- ${label}${delimiter} ${value}`);
+      }
+      const path = await saveDialog({
+        defaultPath: `${qpcr.fileName.replace(/\.[^.]+$/, "")}-qpcr-analysis.md`,
+        filters: [{ name: "Markdown", extensions: ["md"] }],
+      });
+      if (!path) return;
+      const encoded = new TextEncoder().encode(record);
+      await writeFileBytes(path, encoded.buffer);
+      pushToast("success", t("qpcr.recordExported"));
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : String(reason);
+      pushToast("error", localizeErrorMessage(message, app.language) || message);
     }
-    const path = await saveDialog({
-      defaultPath: `${qpcr.fileName.replace(/\.[^.]+$/, "")}-qpcr-analysis.md`,
-      filters: [{ name: "Markdown", extensions: ["md"] }],
-    });
-    if (!path) return;
-    const encoded = new TextEncoder().encode(record);
-    await writeFileBytes(path, encoded.buffer);
-    pushToast("success", t("qpcr.recordExported"));
   }
 </script>
 

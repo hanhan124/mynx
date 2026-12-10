@@ -24,8 +24,11 @@ pub mod package;
 pub mod run;
 
 pub use io::import_data;
-pub use manifest::{list_templates, read_manifest};
-pub use package::{export_zip, install_template_package};
+pub use manifest::{
+    list_templates, list_templates_with_user_dir, read_manifest, read_manifest_with_user_dir,
+    resolve_template_dir,
+};
+pub use package::{export_zip, export_zip_with_user_dir, install_template_package};
 pub use run::{
     chart_event_from_line, chart_run_config_from_value, list_output_files, output_file_path,
     write_sidecar,

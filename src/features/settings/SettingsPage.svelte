@@ -13,9 +13,11 @@
   import {
     app,
     applyTheme,
+    patchSettingsStrict,
     pushToast,
     setLanguage,
     setUiStyle,
+    toggleAlwaysOnTop,
     type Language,
   } from "../../app/state.svelte";
   import { type UiStyle } from "../../app/ui-style.svelte";
@@ -134,11 +136,10 @@
 
   load();
 
-  async function persist(next: SettingsDoc): Promise<void> {
-    doc = next;
+  async function persistPatch(patch: Partial<SettingsDoc>): Promise<void> {
     saving = true;
     try {
-      await client.settingsSave(next);
+      doc = await patchSettingsStrict(patch as Record<string, unknown>);
       pushToast("success", t("settings.saved"));
     } catch (err) {
       pushToast("error", t("settings.saveFailed", { detail: detailOf(err) }));
@@ -149,7 +150,7 @@
 
   function pickTheme(theme: ThemeId): void {
     applyTheme(theme);
-    if (doc) void persist({ ...doc, theme });
+    void persistPatch({ theme });
   }
 
   function pickUiStyle(style: UiStyle): void {
@@ -158,20 +159,24 @@
 
   function pickLanguage(language: Language): void {
     setLanguage(language);
-    if (doc) void persist({ ...doc, language });
+    void persistPatch({ language });
   }
 
-  function togglePin(): void {
-    const next = !app.alwaysOnTop;
-    app.alwaysOnTop = next;
-    void client
-      .setAlwaysOnTop(next)
-      .catch(() => (app.alwaysOnTop = !next));
-    if (doc) void persist({ ...doc, alwaysOnTop: next });
+  async function togglePin(): Promise<void> {
+    saving = true;
+    try {
+      const ok = await toggleAlwaysOnTop();
+      if (ok) {
+        if (doc) doc = { ...doc, alwaysOnTop: app.alwaysOnTop };
+        pushToast("success", t("settings.saved"));
+      }
+    } finally {
+      saving = false;
+    }
   }
 
   function pickChartColor(color: string): void {
-    if (doc) void persist({ ...doc, chartColor: color });
+    void persistPatch({ chartColor: color });
   }
 
   function openExternal(url: string): void {
@@ -383,7 +388,9 @@
         type="button"
         class="mynx-btn min-h-8 px-2.5 text-footnote"
         onclick={() => void checkForUpdates()}
-        disabled={app.update.status === "checking" || app.update.status === "downloading"}
+        disabled={app.update.status === "checking" ||
+          app.update.status === "downloading" ||
+          app.update.status === "ready"}
       >
         {t("about.checkUpdate")}
       </button>

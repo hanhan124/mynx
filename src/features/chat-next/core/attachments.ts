@@ -10,6 +10,8 @@ export const MAX_TEXT_CHARS = 200_000;
 export const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const MAX_IMAGE_EDGE = 1600;
 
+const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "webp", "gif", "bmp"]);
+
 const TEXT_EXTENSIONS = new Set([
   "txt", "md", "markdown", "csv", "tsv", "json", "jsonl", "yaml", "yml", "toml", "xml", "html", "htm", "css",
   "js", "mjs", "cjs", "ts", "tsx", "jsx", "svelte", "vue", "py", "r", "rmd", "ipynb", "rs", "go", "java", "kt",
@@ -25,7 +27,7 @@ export function extensionOf(name: string): string {
 export function classifyFile(name: string, mime: string): AttachmentRef["kind"] {
   const type = mime.toLowerCase();
   const ext = extensionOf(name);
-  if (type.startsWith("image/") && type !== "image/svg+xml") return "image";
+  if ((type.startsWith("image/") && type !== "image/svg+xml") || IMAGE_EXTENSIONS.has(ext)) return "image";
   if (type === "application/pdf" || ext === "pdf") return "pdf";
   if (type.startsWith("text/") || type === "application/json" || type === "image/svg+xml" || TEXT_EXTENSIONS.has(ext)) {
     return "text";

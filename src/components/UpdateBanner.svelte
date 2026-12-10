@@ -31,8 +31,9 @@
       app.update.speedBytesPerSecond = 2.1 * 1024 * 1024;
       return;
     }
-    // Defer the first update check so startup stays snappy.
-    const timer = setTimeout(() => void checkForUpdates(), 5000);
+    // Defer the first update check so startup stays snappy; silent so offline
+    // users don't get stuck with a red error banner on launch.
+    const timer = setTimeout(() => void checkForUpdates({ silent: true }), 5000);
     return () => clearTimeout(timer);
   });
 
@@ -115,6 +116,9 @@
     <button type="button" class="mynx-btn" onclick={retry}>
       <IconRefresh size={14} stroke={1.6} />
       {t("update.retry")}
+    </button>
+    <button type="button" class="mynx-btn" onclick={dismissUpdate}>
+      {t("common.close")}
     </button>
   </div>
 {/if}

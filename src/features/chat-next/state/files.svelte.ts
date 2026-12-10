@@ -5,7 +5,7 @@
  */
 import JSZip from "jszip";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { readFile, writeFile, writeTextFile } from "@tauri-apps/plugin-fs";
+import { readFile, writeFile } from "@tauri-apps/plugin-fs";
 import { pushToast } from "../../../app/state.svelte";
 import { t } from "../../../app/i18n.svelte";
 import { conversationMarkdown, exportBundle, fileNameFor, parseBundle } from "../core/exporting.js";
@@ -36,8 +36,8 @@ export async function saveFile(name: string, data: string | Uint8Array, extensio
   }
   const path = await saveDialog({ defaultPath: name, filters: [{ name: extension.toUpperCase(), extensions: [extension] }] });
   if (typeof path !== "string" || !path) return false;
-  if (typeof data === "string") await writeTextFile(path, data);
-  else await writeFile(path, data);
+  const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
+  await writeFile(path, bytes);
   return true;
 }
 

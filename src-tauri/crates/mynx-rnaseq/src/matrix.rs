@@ -131,12 +131,9 @@ pub(crate) fn to_csv_text(headers: &[String], body: &[Vec<String>]) -> String {
             .has_headers(false)
             .flexible(true)
             .from_writer(&mut buffer);
-        fn cells(row: &[String]) -> Vec<&str> {
-            row.iter().map(String::as_str).collect()
-        }
-        writer.write_record(cells(headers)).expect("in-memory csv write");
+        writer.write_record(headers).expect("in-memory csv write");
         for row in body {
-            writer.write_record(cells(row)).expect("in-memory csv write");
+            writer.write_record(row).expect("in-memory csv write");
         }
         writer.flush().expect("in-memory csv flush");
     }
@@ -244,6 +241,7 @@ pub(crate) struct NormalizedMatrix {
     pub(crate) body: Vec<Vec<String>>,
     pub(crate) applied: MatrixFormat,
     pub(crate) warnings: Vec<String>,
+    pub(crate) integer_ratio: f64,
 }
 
 /// Normalizes `[gene_id, sample1, sample2, …]` rows:
@@ -448,7 +446,51 @@ fn normalize_count_matrix(
         }
     }
 
-    Ok(NormalizedMatrix { headers, body, applied, warnings })
+    let integer_ratio = if checked > 0 {
+        (integerish as f64) / (checked as f64)
+    } else {
+        1.0
+    };
+
+    Ok(NormalizedMatrix { headers, body, applied, warnings, integer_ratio })
+}
+
+fn guess_gene_id_type(body: &[Vec<String>]) -> String {
+    let mut sampled = 0usize;
+    let mut ensembl = 0usize;
+    let mut entrez = 0usize;
+    for row in body.iter().take(200) {
+        let gene = row.first().map(|s| s.trim()).unwrap_or("");
+        if gene.is_empty() {
+            continue;
+        }
+        sampled += 1;
+        let base = gene.split('.').next().unwrap_or(gene);
+        let upper = base.to_ascii_uppercase();
+        if let Some(rest) = upper.strip_prefix("ENS") {
+            if let Some(pos) = rest.find('G') {
+                let prefix_ok = rest[..pos].chars().all(|c| c.is_ascii_alphabetic());
+                let digits = &rest[pos + 1..];
+                if prefix_ok && digits.len() >= 5 && digits.chars().all(|c| c.is_ascii_digit()) {
+                    ensembl += 1;
+                    continue;
+                }
+            }
+        }
+        if base.chars().all(|c| c.is_ascii_digit()) {
+            entrez += 1;
+        }
+    }
+    if sampled == 0 {
+        return "unknown".to_string();
+    }
+    if ensembl >= 3 && ensembl * 5 >= sampled * 2 {
+        "ensembl".to_string()
+    } else if entrez >= 3 && entrez * 5 >= sampled * 3 {
+        "entrez".to_string()
+    } else {
+        "symbol".to_string()
+    }
 }
 
 // ── input options (port of the R engine's clean_counts) ─────────────────────
@@ -519,8 +561,10 @@ fn apply_input_options(
     }
 
     // 2. Duplicate gene names, merged on the raw counts.
-    let mut seen = HashSet::new();
-    let duplicated = rows.iter().any(|row| !seen.insert(row[0].clone()));
+    let duplicated = {
+        let mut seen = HashSet::new();
+        rows.iter().any(|row| !seen.insert(row[0].as_str()))
+    };
     if duplicated {
         match duplicate_genes {
             DuplicateGenes::Sum => {
@@ -607,6 +651,18 @@ fn apply_input_options(
     //    "round half up", not banker's rounding).
     for row in rows.iter_mut() {
         for cell in row.iter_mut().skip(1) {
+            // Up to 15 decimal digits, both the integer and integer + 0.5
+            // are exact in f64. All rounding modes keep this canonical spelling.
+            let already_rounded = match cell.as_bytes() {
+                [b'0'] => true,
+                [b'1'..=b'9', rest @ ..] if rest.len() < 15 => {
+                    rest.iter().all(u8::is_ascii_digit)
+                }
+                _ => false,
+            };
+            if already_rounded {
+                continue;
+            }
             let trimmed = cell.trim();
             if trimmed.is_empty() || trimmed == "NA" {
                 continue;
@@ -722,7 +778,24 @@ pub fn import_counts(request: ImportRequest) -> Result<ImportData, MynxError> {
         rows
     };
 
-    let NormalizedMatrix { headers, body, applied, warnings } =
+    let all_columns: Vec<String> = rows
+        .first()
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .map(|(i, h)| {
+                    let s = if i == 0 {
+                        h.trim().trim_start_matches('\u{feff}')
+                    } else {
+                        h.trim()
+                    };
+                    s.to_string()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let NormalizedMatrix { headers, body, applied, warnings, integer_ratio } =
         normalize_count_matrix(&rows, applied, request.drop_empty_gene, request.gene_col)?;
     if headers.len() < 2 {
         return Err(MynxError::validation("至少需要 1 列基因 ID + 1 列样本计数"));
@@ -751,24 +824,43 @@ pub fn import_counts(request: ImportRequest) -> Result<ImportData, MynxError> {
         request.rounding,
     );
 
-    // Per-sample nonzero gene counts, keyed by sample column name in column
-    // order (legacy key semantics: finite values > 0 counted per column).
-    let mut nonzero_counts: Map<String, Value> = Map::new();
-    for header in headers.iter().skip(1) {
-        nonzero_counts
-            .entry(header.clone())
-            .or_insert_with(|| Value::Number(Number::from(0)));
-    }
+    // Per-sample nonzero gene counts and total library sizes, keyed by sample
+    // column name in column order.
+    let mut sample_counts = vec![0u64; headers.len() - 1];
+    let mut sample_sums = vec![0f64; headers.len() - 1];
     for row in &body {
-        for (header, cell) in headers.iter().skip(1).zip(row.iter().skip(1)) {
-            if parse_number_lenient(cell).is_some_and(|number| number > 0.0) {
-                if let Some(slot) = nonzero_counts.get_mut(header) {
-                    let next = slot.as_u64().unwrap_or(0) + 1;
-                    *slot = Value::Number(Number::from(next));
+        for ((count, sum), cell) in sample_counts
+            .iter_mut()
+            .zip(sample_sums.iter_mut())
+            .zip(row.iter().skip(1))
+        {
+            if let Some(number) = parse_number_lenient(cell) {
+                if number > 0.0 {
+                    *count += 1;
+                    *sum += number;
                 }
             }
         }
     }
+    let nonzero_counts = headers
+        .iter()
+        .skip(1)
+        .cloned()
+        .zip(sample_counts.into_iter().map(Value::from))
+        .collect();
+    let library_sizes = headers
+        .iter()
+        .skip(1)
+        .cloned()
+        .zip(sample_sums.into_iter().map(|s| {
+            if s.fract() == 0.0 && s.abs() < 9.0e15 {
+                Value::from(s as u64)
+            } else {
+                Value::from(s.round() as u64)
+            }
+        }))
+        .collect();
+    let id_type_guess = guess_gene_id_type(&body);
 
     // Preview rows (first PREVIEW_ROWS, column order kept, numeric cells as
     // JSON numbers).
@@ -816,6 +908,10 @@ pub fn import_counts(request: ImportRequest) -> Result<ImportData, MynxError> {
         gene_col: headers[0].clone(),
         sample_cols: headers[1..].to_vec(),
         nonzero_counts,
+        library_sizes,
+        integer_ratio,
+        id_type_guess,
+        all_columns,
         total_genes: body.len() as u64,
         preview,
         preview_columns: headers,
@@ -1144,6 +1240,26 @@ mod tests {
             apply_input_options(data, true, DuplicateGenes::Sum, CountRounding::Round);
         assert!(!transformed);
         assert_eq!(body[0][1], "5");
+    }
+
+    #[test]
+    fn canonical_integer_fast_path_keeps_legacy_rounding_on_other_values() {
+        let data = rows(&[&[
+            "gene", "0", "999999999999999", "0012", "+2", "-0", "4503599627370497", "1.5", "NA",
+        ]]);
+        for (mode, large, fraction) in [
+            (CountRounding::Round, "4503599627370498", "2"),
+            (CountRounding::Floor, "4503599627370497", "1"),
+            (CountRounding::Ceiling, "4503599627370497", "2"),
+        ] {
+            let (actual, transformed) =
+                apply_input_options(data.clone(), true, DuplicateGenes::Sum, mode);
+            assert!(transformed);
+            assert_eq!(
+                actual[0],
+                ["gene", "0", "999999999999999", "12", "2", "0", large, fraction, "NA"]
+            );
+        }
     }
 
     #[test]

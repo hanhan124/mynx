@@ -222,7 +222,10 @@
     if (!result?.outputPath) return "";
     const lower = result.outputPath.toLowerCase();
     if (!lower.endsWith(".png") && !lower.endsWith(".svg")) return "";
-    return convertFileSrc(result.outputPath);
+    const base = convertFileSrc(result.outputPath);
+    return chartState.resultRevision > 0
+      ? `${base}${base.includes("?") ? "&" : "?"}v=${chartState.resultRevision}`
+      : base;
   });
   const isSvgResult = $derived(
     (chartState.lastResult?.outputPath ?? "").toLowerCase().endsWith(".svg"),
@@ -331,7 +334,12 @@
   async function pickData(): Promise<void> {
     const picked = await openDialog({
       multiple: false,
-      filters: [{ name: "数据文件", extensions: ["csv", "tsv", "txt", "xlsx", "xls"] }],
+      filters: [
+        {
+          name: app.language === "zh" ? "数据文件" : "Data files",
+          extensions: ["csv", "tsv", "txt", "xlsx", "xls"],
+        },
+      ],
     });
     if (typeof picked === "string") {
       runValidation = null;
@@ -350,20 +358,29 @@
       pushToast("info", t("charts.noSample"));
       return;
     }
-    const path = await saveDialog({
-      defaultPath: `${cfg.template}-sample.csv`,
-      filters: [{ name: "CSV 数据", extensions: ["csv"] }],
-    });
-    if (!path) return;
-    const { writeFile } = await import("@tauri-apps/plugin-fs");
-    await writeFile(path, new TextEncoder().encode(text));
-    pushToast("success", t("charts.sampleLoaded"));
+    try {
+      const path = await saveDialog({
+        defaultPath: `${cfg.template}-sample.csv`,
+        filters: [{ name: app.language === "zh" ? "CSV 数据" : "CSV Data", extensions: ["csv"] }],
+      });
+      if (!path) return;
+      const { writeFile } = await import("@tauri-apps/plugin-fs");
+      await writeFile(path, new TextEncoder().encode(text));
+      pushToast("success", t("charts.sampleLoaded"));
+    } catch (error) {
+      pushToast("error", error instanceof Error ? error.message : String(error));
+    }
   }
 
   async function downloadTemplateZip(): Promise<void> {
     const path = await saveDialog({
       defaultPath: `${cfg.template}-template.zip`,
-      filters: [{ name: "模板压缩包", extensions: ["zip"] }],
+      filters: [
+        {
+          name: app.language === "zh" ? "模板压缩包" : "Template Archive",
+          extensions: ["zip"],
+        },
+      ],
     });
     if (path) await exportTemplatePackage(template, path);
   }
@@ -381,7 +398,12 @@
   async function pickPresetsImport(): Promise<void> {
     const picked = await openDialog({
       multiple: false,
-      filters: [{ name: "参数文件", extensions: ["json"] }],
+      filters: [
+        {
+          name: app.language === "zh" ? "参数文件" : "Preset File",
+          extensions: ["json"],
+        },
+      ],
     });
     if (typeof picked === "string") await importPresetsFile(picked);
   }
@@ -389,7 +411,12 @@
   async function pickPresetsExport(): Promise<void> {
     const path = await saveDialog({
       defaultPath: "mynx-chart-presets.json",
-      filters: [{ name: "参数文件", extensions: ["json"] }],
+      filters: [
+        {
+          name: app.language === "zh" ? "参数文件" : "Preset File",
+          extensions: ["json"],
+        },
+      ],
     });
     if (path) await exportPresetsFile(path);
   }
@@ -397,7 +424,12 @@
   async function pickZipPackage(): Promise<void> {
     const picked = await openDialog({
       multiple: false,
-      filters: [{ name: "模板压缩包", extensions: ["zip"] }],
+      filters: [
+        {
+          name: app.language === "zh" ? "模板压缩包" : "Template Archive",
+          extensions: ["zip"],
+        },
+      ],
     });
     if (typeof picked === "string") await importTemplatePackage(picked);
   }
@@ -405,7 +437,12 @@
   async function pickZipExport(): Promise<void> {
     const path = await saveDialog({
       defaultPath: "mynx-figure-package.zip",
-      filters: [{ name: "ZIP 结果包", extensions: ["zip"] }],
+      filters: [
+        {
+          name: app.language === "zh" ? "ZIP 结果包" : "ZIP Package",
+          extensions: ["zip"],
+        },
+      ],
     });
     if (path) await exportResultPackage(path);
   }
@@ -502,7 +539,7 @@
   }
 
   function roleOptions(column: string | null): string[] {
-    const columns = imported?.columns ?? [];
+    const columns = Array.from(new Set((imported?.columns ?? []).filter((col) => col.length > 0)));
     const current = column ?? "";
     if (current && !columns.includes(current)) return [current, ...columns];
     return columns;
@@ -755,7 +792,7 @@
                 <table class="w-full border-collapse text-footnote">
                   <thead>
                     <tr class="sticky top-0 bg-surface-2 text-left text-text-secondary">
-                      {#each imported.columns as column (column)}
+                      {#each imported.columns as column, columnIndex (columnIndex)}
                         <th class="max-w-[160px] truncate px-2 py-1.5 font-medium" title={column}>
                           {column}
                         </th>
@@ -1083,6 +1120,9 @@
                             onPresetSelect(value);
                           } else if (field.key === "legendPosition") {
                             updateConfig({ legendPosition: value as ChartConfigDraft["legendPosition"] });
+                          } else if (field.key === "titleHjust") {
+                            const parsed = Number(value);
+                            if (Number.isFinite(parsed)) updateConfig({ titleHjust: parsed });
                           } else {
                             onTextInput(field.key, value);
                           }
@@ -1247,7 +1287,15 @@
   </div>
 </Modal>
 
-<Modal open={deleteTarget !== null} title={t("charts.deletePreset")}>
+<Modal
+  bind:open={
+    () => deleteTarget !== null,
+    (open) => {
+      if (!open) deleteTarget = null;
+    }
+  }
+  title={t("charts.deletePreset")}
+>
   <div class="flex flex-col gap-3">
     <p class="text-callout">
       {t("charts.deletePresetConfirm", { name: deleteTarget?.name ?? "" })}

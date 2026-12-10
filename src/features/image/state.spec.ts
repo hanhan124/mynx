@@ -3,13 +3,18 @@ import type { SettingsDoc } from "../../lib/contracts/generated/settings/Setting
 import type { ConvertEvent } from "../../lib/contracts/generated/image/ConvertEvent.js";
 import { app } from "../../app/state.svelte";
 import {
+  BUILT_IN_PRESETS,
   DEFAULT_SETTINGS,
+  addPastedImageBlobs,
   addPaths,
   appendFiles,
+  applyPreset,
   baseName,
   buildConvertOptions,
   cancelConversion,
   clearAll,
+  cloneDefaultSettings,
+  deleteCustomPreset,
   filterImageDropPaths,
   formatBytes,
   handleConvertEvent,
@@ -18,9 +23,12 @@ import {
   loadImageSettings,
   mergeSettings,
   removeItem,
+  retryFailedConversion,
   runConversion,
+  saveCustomPreset,
   saveImageSettingsNow,
   updateSettings,
+  updateTransform,
 } from "./state.svelte";
 
 const mocks = vi.hoisted(() => ({
@@ -30,6 +38,8 @@ const mocks = vi.hoisted(() => ({
   startImageConvert: vi.fn(),
   cancelImageConvert: vi.fn(),
   fetchImageThumbnail: vi.fn(),
+  fetchImagePreview: vi.fn(),
+  stageClipboardImage: vi.fn(),
 }));
 
 function deferred<T>(): {
@@ -59,6 +69,8 @@ vi.mock("./client.js", () => ({
   startImageConvert: mocks.startImageConvert,
   cancelImageConvert: mocks.cancelImageConvert,
   fetchImageThumbnail: mocks.fetchImageThumbnail,
+  fetchImagePreview: mocks.fetchImagePreview,
+  stageClipboardImage: mocks.stageClipboardImage,
 }));
 
 function makeDoc(overrides: Partial<SettingsDoc> = {}): SettingsDoc {
@@ -81,7 +93,12 @@ function makeDoc(overrides: Partial<SettingsDoc> = {}): SettingsDoc {
 
 function resetState(): void {
   imageState.files = [];
-  imageState.settings = { ...DEFAULT_SETTINGS, watermark: { ...DEFAULT_SETTINGS.watermark } };
+  imageState.selectedPath = null;
+  imageState.previewOpen = false;
+  imageState.preview = null;
+  imageState.previewLoading = false;
+  imageState.previewError = null;
+  imageState.settings = cloneDefaultSettings();
   imageState.results = [];
   imageState.summary = null;
   imageState.collectingFiles = false;
@@ -137,7 +154,7 @@ describe("mergeSettings (legacy parity)", () => {
     expect(merged.watermarkOn).toBe(false);
   });
 
-  it("restores a full legacy blob verbatim", () => {
+  it("restores a full legacy blob verbatim with safe universal defaults", () => {
     const blob = {
       mode: "lossy",
       optimizeLevel: 3,
@@ -160,36 +177,55 @@ describe("mergeSettings (legacy parity)", () => {
         scale: 0.4,
       },
     };
-    expect(mergeSettings(blob)).toEqual(blob);
+    const merged = mergeSettings(blob);
+    expect(merged).toMatchObject(blob);
+    expect(merged.outputFormat).toBe("png");
+    expect(merged.quality).toBe(85);
+    expect(merged.watermark.angle).toBe(0);
+    expect(merged.transform.resizeMode).toBe("none");
   });
 });
 
 describe("buildConvertOptions (command payload)", () => {
-  it("maps lossless settings with watermark off", () => {
-    const options = buildConvertOptions({ ...DEFAULT_SETTINGS, customDir: "" }, ["C:/a.png"]);
+  it("maps lossless settings with watermark and transform off", () => {
+    const options = buildConvertOptions({ ...cloneDefaultSettings(), customDir: "" }, ["C:/a.png"]);
     expect(options).toEqual({
       files: ["C:/a.png"],
+      outputFormat: "png",
       mode: "lossless",
       optimizeLevel: 2,
       colors: 256,
       dither: true,
+      quality: 85,
+      avifSpeed: 6,
+      tiffCompression: "lzw",
+      pdfMerge: false,
+      icoSizes: [16, 32, 48, 256],
+      backgroundColor: "#FFFFFF",
+      svgWidth: null,
+      svgScale: 0,
+      dpi: null,
+      stripMetadata: true,
       outputMode: "subfolder",
       customDir: null,
+      preserveTree: false,
+      namingTemplate: null,
+      transform: null,
       watermark: null,
     });
   });
 
   it("keeps a non-empty custom dir", () => {
     const options = buildConvertOptions(
-      { ...DEFAULT_SETTINGS, outputMode: "custom", customDir: "D:/out" },
+      { ...cloneDefaultSettings(), outputMode: "custom", customDir: "D:/out" },
       [],
     );
     expect(options.customDir).toBe("D:/out");
   });
 
-  it("maps the watermark and nulls empty strings", () => {
+  it("maps the watermark (including angle, tileGap, and custom hex color) and nulls empty strings", () => {
     const settings = {
-      ...DEFAULT_SETTINGS,
+      ...cloneDefaultSettings(),
       watermarkOn: true,
       watermark: {
         ...DEFAULT_SETTINGS.watermark,
@@ -199,8 +235,10 @@ describe("buildConvertOptions (command payload)", () => {
         opacity: 0.7,
         fontSize: 36,
         bold: false,
-        color: "black" as const,
+        color: "#FF5500",
         position: "tile" as const,
+        angle: -30,
+        tileGap: 40,
       },
     };
     const options = buildConvertOptions(settings, []);
@@ -210,13 +248,68 @@ describe("buildConvertOptions (command payload)", () => {
       font: "Arial",
       fontSize: 36,
       bold: false,
-      color: "black",
+      color: "#FF5500",
       opacity: 0.7,
       position: "tile",
       background: "none",
       imagePath: null,
       scale: 0.25,
+      angle: -30,
+      tileGap: 40,
     });
+  });
+
+  it("emits transform options only when active", () => {
+    updateTransform({ resizeMode: "longest", resizeWidth: 1200, autoTrim: true, rotate: 90 });
+    const options = buildConvertOptions(imageState.settings, ["C:/fig.tif"]);
+    expect(options.transform).toMatchObject({
+      resizeMode: "longest",
+      resizeWidth: 1200,
+      autoTrim: true,
+      rotate: 90,
+      noUpscale: true,
+    });
+  });
+
+  it("applies built-in and custom presets and retries only failed items", async () => {
+    applyPreset(BUILT_IN_PRESETS[1].patch);
+    expect(imageState.settings.outputFormat).toBe("tiff");
+    expect(imageState.settings.dpi).toBe(300);
+
+    expect(saveCustomPreset("Lab 300DPI")).toBe(true);
+    expect(imageState.settings.customPresets).toHaveLength(1);
+    const id = imageState.settings.customPresets[0].id;
+    deleteCustomPreset(id);
+    expect(imageState.settings.customPresets).toHaveLength(0);
+
+    mocks.startImageConvert.mockResolvedValue(99);
+    imageState.results = [
+      {
+        kind: "item",
+        index: 0,
+        total: 2,
+        source: "C:/ok.png",
+        status: "ok",
+        outputs: ["C:/out/ok.tif"],
+        error: null,
+        originalBytes: 10,
+        outputBytes: 8,
+      },
+      {
+        kind: "item",
+        index: 1,
+        total: 2,
+        source: "C:/bad.png",
+        status: "failed",
+        outputs: [],
+        error: "io",
+        originalBytes: 10,
+        outputBytes: 0,
+      },
+    ];
+    await retryFailedConversion();
+    expect(mocks.startImageConvert).toHaveBeenCalledTimes(1);
+    expect(mocks.startImageConvert.mock.calls[0][0].files).toEqual(["C:/bad.png"]);
   });
 });
 
@@ -558,11 +651,22 @@ describe("conversion run and events", () => {
 });
 
 describe("path and size helpers", () => {
-  it("detects backend-supported image extensions", () => {
+  it("detects backend-supported image extensions including AVIF and HEIC/HEIF", () => {
     expect(isImagePath("C:/a.PNG")).toBe(true);
     expect(isImagePath("C:/a.svg")).toBe(true);
+    expect(isImagePath("C:/a.avif")).toBe(true);
+    expect(isImagePath("C:/photo.HEIC")).toBe(true);
+    expect(isImagePath("C:/photo.heif")).toBe(true);
     expect(isImagePath("C:/a.txt")).toBe(false);
     expect(isImagePath("C:/folder")).toBe(false);
+  });
+
+  it("stages pasted clipboard image blobs and selects the newly added file", async () => {
+    mocks.stageClipboardImage.mockResolvedValue("C:/Temp/mynx_clipboard/clip_1.png");
+    await addPastedImageBlobs([{ bytes: new Uint8Array([1, 2, 3]), name: "clip.png" }]);
+    expect(mocks.stageClipboardImage).toHaveBeenCalledTimes(1);
+    expect(imageState.files.map((f) => f.path)).toEqual(["C:/Temp/mynx_clipboard/clip_1.png"]);
+    expect(imageState.selectedPath).toBe("C:/Temp/mynx_clipboard/clip_1.png");
   });
 
   it("keeps image files and probable folders from a drop payload", () => {

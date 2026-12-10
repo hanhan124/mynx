@@ -14,6 +14,8 @@
 //! byte-identical to the legacy layer; the assertions from
 //! `scripts/rnaseq-matrix-smoke.ts` run as Rust unit tests in [`matrix`].
 
+pub mod enrichr;
+pub mod enrichr_xlsx;
 pub mod io;
 pub mod matrix;
 pub mod results;
@@ -21,5 +23,6 @@ pub mod results;
 pub use matrix::import_counts;
 pub use results::{
     has_de_result, is_run_dir, list_result_files, list_run_dirs, load_run_params,
-    merge_params, merge_run_params, read_de_summary, RESULT_IMAGE_DIRS,
+    merge_params, merge_run_params, read_de_summary, read_de_table, read_gene_expression,
+    RESULT_IMAGE_DIRS,
 };

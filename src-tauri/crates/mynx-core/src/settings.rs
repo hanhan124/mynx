@@ -73,12 +73,18 @@ impl SettingsStore {
             .flatten()
     }
 
-    fn set_raw(&self, key: &str, value: &str) {
-        let _ = self.conn.lock().unwrap().execute(
+    fn set_raw_on(conn: &Connection, key: &str, value: &str) -> Result<(), rusqlite::Error> {
+        conn.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
-        );
+        )?;
+        Ok(())
+    }
+
+    fn set_raw(&self, key: &str, value: &str) {
+        let conn = self.conn.lock().unwrap();
+        let _ = Self::set_raw_on(&conn, key, value);
     }
 
     fn get_bool(&self, key: &str, default: bool) -> bool {
@@ -144,64 +150,107 @@ impl SettingsStore {
         }
     }
 
-    /// Persist the full settings document under the legacy key names.
-    pub fn save(&self, doc: &SettingsDoc) {
-        self.set_raw("theme", &serde_json::to_string(&doc.theme).unwrap());
-        self.set_raw("alwaysOnTop", &serde_json::to_string(&doc.always_on_top).unwrap());
-        self.set_raw("chartColor", &serde_json::to_string(&doc.chart_color).unwrap());
-        self.set_raw("language", &serde_json::to_string(&doc.language).unwrap());
-        self.set_raw("searchEngine", &serde_json::to_string(&doc.search_engine).unwrap());
-        self.set_raw(
+    /// Persist the full settings document under the legacy key names in one transaction.
+    pub fn save_checked(&self, doc: &SettingsDoc) -> Result<(), rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        Self::set_raw_on(&tx, "theme", &serde_json::to_string(&doc.theme).unwrap())?;
+        Self::set_raw_on(&tx, "alwaysOnTop", &serde_json::to_string(&doc.always_on_top).unwrap())?;
+        Self::set_raw_on(&tx, "chartColor", &serde_json::to_string(&doc.chart_color).unwrap())?;
+        Self::set_raw_on(&tx, "language", &serde_json::to_string(&doc.language).unwrap())?;
+        Self::set_raw_on(&tx, "searchEngine", &serde_json::to_string(&doc.search_engine).unwrap())?;
+        Self::set_raw_on(
+            &tx,
             "homeHeaderHeight",
             &serde_json::to_string(&doc.home_header_height).unwrap(),
-        );
-        self.set_raw("panelWidths", &serde_json::to_string(&doc.panel_widths).unwrap());
+        )?;
+        Self::set_raw_on(&tx, "panelWidths", &serde_json::to_string(&doc.panel_widths).unwrap())?;
         if let Some(opts) = &doc.image_converter_options {
-            self.set_raw("imageConverterOptions", &serde_json::to_string(opts).unwrap());
+            Self::set_raw_on(&tx, "imageConverterOptions", &serde_json::to_string(opts).unwrap())?;
         }
-        self.set_raw(
+        Self::set_raw_on(
+            &tx,
             "chartStudioPresets",
             &serde_json::to_string(&doc.chart_studio_presets).unwrap(),
-        );
-        self.set_raw("weatherEnabled", &serde_json::to_string(&doc.weather_enabled).unwrap());
-        self.set_raw("weatherConfigured", &serde_json::to_string(&doc.weather_configured).unwrap());
-        self.set_raw("weatherCity", &serde_json::to_string(&doc.weather_city).unwrap());
+        )?;
+        Self::set_raw_on(
+            &tx,
+            "weatherEnabled",
+            &serde_json::to_string(&doc.weather_enabled).unwrap(),
+        )?;
+        Self::set_raw_on(
+            &tx,
+            "weatherConfigured",
+            &serde_json::to_string(&doc.weather_configured).unwrap(),
+        )?;
+        Self::set_raw_on(&tx, "weatherCity", &serde_json::to_string(&doc.weather_city).unwrap())?;
+        tx.commit()
+    }
+
+    /// Persist the full settings document under the legacy key names.
+    pub fn save(&self, doc: &SettingsDoc) {
+        let _ = self.save_checked(doc);
     }
 
     /// One-time migration: legacy store/localStorage values forwarded by the
-    /// frontend. Only fills keys the user actually had; explicit stored
-    /// values win, so this is idempotent.
+    /// frontend or config.json. Only fills keys that are not yet stored in
+    /// SQLite, so explicit stored values always win and restarts never clobber
+    /// user settings.
     pub fn migrate_legacy(&self, legacy: &LegacySettings) {
-        let mut doc = self.load();
         if let Some(theme) = &legacy.theme {
-            doc.theme = Self::normalize_theme(Some(theme.clone()));
+            if self.get_raw("theme").is_none() {
+                let normalized = Self::normalize_theme(Some(theme.clone()));
+                self.set_raw("theme", &serde_json::to_string(&normalized).unwrap());
+            }
         }
         if let Some(top) = legacy.always_on_top {
-            doc.always_on_top = top;
+            if self.get_raw("alwaysOnTop").is_none() {
+                self.set_raw("alwaysOnTop", &serde_json::to_string(&top).unwrap());
+            }
         }
         if let Some(color) = &legacy.chart_color {
-            if is_valid_chart_color(color) {
-                doc.chart_color = normalize_chart_color(color);
+            if self.get_raw("chartColor").is_none() && is_valid_chart_color(color) {
+                let normalized = normalize_chart_color(color);
+                self.set_raw("chartColor", &serde_json::to_string(&normalized).unwrap());
             }
         }
         if let Some(lang) = &legacy.language {
-            doc.language = lang.clone();
-        }
-        if let Some(engine) = &legacy.search_engine {
-            doc.search_engine = engine.clone();
-        }
-        if let Some(height) = legacy.home_header_height {
-            doc.home_header_height = height;
-        }
-        if let Some(opts) = &legacy.image_converter_options {
-            doc.image_converter_options = Some(opts.clone());
-        }
-        if let Some(presets) = &legacy.chart_studio_presets {
-            if let Ok(list) = serde_json::from_value::<Vec<ChartPreset>>(presets.clone()) {
-                doc.chart_studio_presets = list;
+            if self.get_raw("language").is_none() {
+                self.set_raw("language", &serde_json::to_string(lang).unwrap());
             }
         }
-        self.save(&doc);
+        if let Some(engine) = &legacy.search_engine {
+            if self.get_raw("searchEngine").is_none() {
+                self.set_raw("searchEngine", &serde_json::to_string(engine).unwrap());
+            }
+        }
+        if let Some(height) = legacy.home_header_height {
+            if self.get_raw("homeHeaderHeight").is_none() {
+                self.set_raw("homeHeaderHeight", &serde_json::to_string(&height).unwrap());
+            }
+        }
+        if let Some(opts) = &legacy.image_converter_options {
+            if self.get_raw("imageConverterOptions").is_none() {
+                self.set_raw("imageConverterOptions", &serde_json::to_string(opts).unwrap());
+            }
+        }
+        if let Some(presets) = &legacy.chart_studio_presets {
+            if self.get_raw("chartStudioPresets").is_none() {
+                if let Ok(list) = serde_json::from_value::<Vec<ChartPreset>>(presets.clone()) {
+                    self.set_raw("chartStudioPresets", &serde_json::to_string(&list).unwrap());
+                }
+            }
+        }
+    }
+
+    /// Highest recorded task ID in `task_history` (0 when empty), used to seed
+    /// `JobManager` across restarts so new runs never overwrite prior sessions.
+    pub fn max_task_id(&self) -> u64 {
+        let conn = self.conn.lock().unwrap();
+        let max_id: i64 = conn
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM task_history", [], |row| row.get(0))
+            .unwrap_or(0);
+        max_id.max(0) as u64
     }
 
     /// Append a terminal task record to history (recent runs on the home page).

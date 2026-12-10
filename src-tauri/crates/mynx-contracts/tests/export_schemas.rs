@@ -3,7 +3,8 @@
 //! not isolated); the TypeScript binding remains authoritative there.
 
 use mynx_contracts::charts::ChartRunEvent;
-use mynx_contracts::image::ConvertEvent;
+use mynx_contracts::enrichr::{EnrichrPlotExportRequest, EnrichrRunRequest, EnrichrRunResult};
+use mynx_contracts::image::{ConvertEvent, ConvertOptions, ImagePreview};
 use mynx_contracts::qpcr::{
     PlotExpressionData, QpcrAdjustmentScope, QpcrBarOptions, QpcrPlotRunResult, QpcrStatScale,
 };
@@ -68,6 +69,7 @@ fn export_json_schemas() {
                 vec![
                     ("rnaseqConfig", schema_value::<RnaSeqConfig>()),
                     ("settingsDoc", schema_value::<SettingsDoc>()),
+                    ("imageConvertOptions", schema_value::<ConvertOptions>()),
                     (
                         "qpcrExperimentDocument",
                         schema_value::<QpcrExperimentDocument>(),
@@ -89,6 +91,13 @@ fn export_json_schemas() {
                     ("qpcrStatScale", schema_value::<QpcrStatScale>()),
                     ("qpcrAdjustmentScope", schema_value::<QpcrAdjustmentScope>()),
                     ("qpcrPlotRunResult", schema_value::<QpcrPlotRunResult>()),
+                    ("enrichrRunRequest", schema_value::<EnrichrRunRequest>()),
+                    ("enrichrRunResult", schema_value::<EnrichrRunResult>()),
+                    (
+                        "enrichrPlotExportRequest",
+                        schema_value::<EnrichrPlotExportRequest>(),
+                    ),
+                    ("imagePreview", schema_value::<ImagePreview>()),
                 ],
             );
         })

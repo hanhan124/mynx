@@ -66,7 +66,8 @@ pub(crate) fn clean_import_path(path: &str) -> &str {
 pub(crate) fn read_text_file(path: &str) -> Result<String, MynxError> {
     let bytes = fs::read(path)
         .map_err(|error| MynxError::io(format!("无法读取文件 {}: {}", path, error)))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
 }
 
 /// Reads the first worksheet of an Excel workbook (.xlsx/.xls) as a string

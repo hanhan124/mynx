@@ -809,14 +809,7 @@ pub fn inject_charts(request: &ChartInjectionRequest) -> Result<bool, MynxError>
 
         let mut updated_sheet_xml = sheet_xml.clone();
         if !sheet_xml.contains("<drawing") {
-            let drawing_rel_id = format!("rId{}", chart_index + 100);
-            updated_sheet_xml = sheet_xml.replacen(
-                "</worksheet>",
-                &format!("  <drawing r:id=\"{drawing_rel_id}\"/>\n</worksheet>"),
-                1,
-            );
-
-            if let Some(rels_xml) = zip.get_text(&sheet_rels_path) {
+            let drawing_rel_id = if let Some(rels_xml) = zip.get_text(&sheet_rels_path) {
                 if !rels_xml.contains(NS_DRAWING_REL) {
                     let next_r_id = max_r_id(&rels_xml) + 1;
                     let new_r_id = format!("rId{next_r_id}");
@@ -828,15 +821,25 @@ pub fn inject_charts(request: &ChartInjectionRequest) -> Result<bool, MynxError>
                         1,
                     );
                     zip.set(&sheet_rels_path, patched);
+                    new_r_id
+                } else {
+                    format!("rId{}", chart_index + 100)
                 }
             } else {
+                let new_r_id = format!("rId{}", chart_index + 100);
                 let rels_xml = build_rels_xml(&[RelsItem {
-                    id: drawing_rel_id,
+                    id: new_r_id.clone(),
                     ty: NS_DRAWING_REL,
                     target: format!("../drawings/drawing{chart_index}.xml"),
                 }]);
                 zip.set(&sheet_rels_path, rels_xml);
-            }
+                new_r_id
+            };
+            updated_sheet_xml = sheet_xml.replacen(
+                "</worksheet>",
+                &format!("  <drawing r:id=\"{drawing_rel_id}\"/>\n</worksheet>"),
+                1,
+            );
         }
 
         zip.set(&sheet_path, updated_sheet_xml);

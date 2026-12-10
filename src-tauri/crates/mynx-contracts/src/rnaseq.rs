@@ -325,7 +325,7 @@ impl Default for OverallHeatmap {
             expressed_only: true,
             comparisons: None,
             max_genes: 2000,
-            marker_genes: default_marker_genes(),
+            marker_genes: Vec::new(),
             marker_add_missing: true,
             n_clusters: Some(3),
             sample_correlation: true,
@@ -467,6 +467,9 @@ pub struct AdditionalPlotsOptions {
     pub gene_expression: bool,
     pub upset: bool,
     pub deg_matrix: bool,
+    pub pca_scree: bool,
+    pub dispersion: bool,
+    pub pvalue_histogram: bool,
     pub inferential_annotations: bool,
     pub top_n: u32,
     pub label_top: u32,
@@ -489,10 +492,13 @@ impl Default for AdditionalPlotsOptions {
             gene_expression: true,
             upset: true,
             deg_matrix: true,
+            pca_scree: true,
+            dispersion: true,
+            pvalue_histogram: true,
             inferential_annotations: false,
             top_n: 15,
             label_top: 10,
-            genes: default_marker_genes(),
+            genes: Vec::new(),
             width_mm: 89.0,
             height_mm: 70.0,
         }
@@ -578,31 +584,15 @@ impl Default for RnaSeqConfig {
             run_name: "auto".into(),
             sample_labels: serde_json::Map::new(),
             batch: serde_json::Map::new(),
-            overall_genes: default_marker_genes(),
-            gene_clusters: default_gene_clusters(),
+            overall_genes: Vec::new(),
+            gene_clusters: serde_json::Map::new(),
             input: InputOptions::default(),
             groups: serde_json::Map::new(),
             de: DeOptions::default(),
             comparisons: Vec::new(),
             heatmap: HeatmapStyle::default(),
             overall_heatmap: OverallHeatmap::default(),
-            selected_heatmaps: vec![SelectedHeatmapJob {
-                name: "gene_clusters".into(),
-                title: "RPE gene clusters".into(),
-                enabled: None,
-                samples: None,
-                gene_groups: None,
-                n_clusters: None,
-                options: SelectedHeatmapOptions {
-                    cluster_rows: Some(false),
-                    cluster_columns: Some(false),
-                    show_row_dend: Some(true),
-                    show_column_dend: Some(true),
-                    border: Some(false),
-                    show_row_title: Some(false),
-                    width: Some(4.5),
-                },
-            }],
+            selected_heatmaps: Vec::new(),
             plots: PlotsConfig::default(),
             steps: None,
         }
@@ -656,6 +646,20 @@ pub struct ImportData {
     #[ts(type = "Record<string, number>")]
     #[schemars(schema_with = "crate::json_any_schema")]
     pub nonzero_counts: serde_json::Map<String, serde_json::Value>,
+    /// Per-sample total raw counts (library size).
+    #[serde(default)]
+    #[ts(type = "Record<string, number>")]
+    #[schemars(schema_with = "crate::json_any_schema")]
+    pub library_sizes: serde_json::Map<String, serde_json::Value>,
+    /// Fraction of sampled numeric cells that are integer-like (0.0..=1.0).
+    #[serde(default)]
+    pub integer_ratio: f64,
+    /// Heuristic gene identifier type ("symbol" | "ensembl" | "entrez" | "unknown").
+    #[serde(default)]
+    pub id_type_guess: String,
+    /// Original source header columns (1-based index matches `input.gene_col`).
+    #[serde(default)]
+    pub all_columns: Vec<String>,
     #[ts(type = "number")]
     pub total_genes: u64,
     /// First rows of the normalized matrix for preview (column order kept).
@@ -761,4 +765,124 @@ pub struct RunResult {
     pub exit_code: i32,
     pub output_dir: String,
     pub run_name: String,
+}
+
+// ── Interactive DE Explorer & Local Enrichment types ────────────────────────
+
+/// One gene row parsed from `DE/DE_<comparison>.csv`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "rnaseq/")]
+#[serde(rename_all = "camelCase")]
+pub struct DeGeneRow {
+    pub gene: String,
+    pub ave_expr: f64,
+    pub log2_fc: f64,
+    pub log2_fc_unshrunk: Option<f64>,
+    pub pvalue: Option<f64>,
+    pub padj: Option<f64>,
+    pub regulation: String,
+    pub mean_control: Option<f64>,
+    pub mean_case: Option<f64>,
+}
+
+/// Full DE table for one comparison (for interactive explorer / volcano / MA).
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "rnaseq/")]
+#[serde(rename_all = "camelCase")]
+pub struct DeTableData {
+    pub v: u32,
+    pub comparison: String,
+    pub total_rows: u32,
+    pub padj_cutoff: f64,
+    pub log2fc_cutoff: f64,
+    pub control_label: String,
+    pub case_label: String,
+    pub rows: Vec<DeGeneRow>,
+}
+
+/// One sample's expression value for a gene from `data/counts_clean_integer.csv`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "rnaseq/")]
+#[serde(rename_all = "camelCase")]
+pub struct GeneExpressionSample {
+    pub sample: String,
+    pub group: String,
+    pub count: f64,
+    pub cpm: f64,
+    pub log2_cpm: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "rnaseq/")]
+#[serde(rename_all = "camelCase")]
+pub struct GeneExpressionSeries {
+    pub gene: String,
+    pub samples: Vec<GeneExpressionSample>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "rnaseq/")]
+#[serde(rename_all = "camelCase")]
+pub struct GeneExpressionData {
+    pub v: u32,
+    pub series: Vec<GeneExpressionSeries>,
+}
+
+/// Local offline enrichment engine mode (clusterProfiler ORA vs GSEA).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "rnaseq/")]
+#[serde(rename_all = "snake_case")]
+pub enum LocalEnrichMode {
+    Ora,
+    Gsea,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "rnaseq/")]
+#[serde(rename_all = "camelCase")]
+pub struct LocalEnrichRequest {
+    pub v: u32,
+    pub run_dir: String,
+    pub mode: LocalEnrichMode,
+    pub comparison: String,
+    pub organism: String,
+    pub databases: Vec<String>,
+    pub direction: String,
+    pub pvalue_cutoff: f64,
+    pub qvalue_cutoff: f64,
+    pub top_n: u32,
+    pub gene_id_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "rnaseq/")]
+#[serde(rename_all = "camelCase")]
+pub struct LocalEnrichTerm {
+    pub database: String,
+    pub id: String,
+    pub description: String,
+    pub gene_ratio: String,
+    pub pvalue: f64,
+    pub padj: f64,
+    pub count: u32,
+    pub nes: Option<f64>,
+    pub direction: String,
+    pub genes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "rnaseq/")]
+#[serde(rename_all = "camelCase")]
+pub struct LocalEnrichResult {
+    pub v: u32,
+    #[ts(type = "number")]
+    pub task_id: u64,
+    pub status: RunStatus,
+    pub mode: LocalEnrichMode,
+    pub comparison: String,
+    pub organism: String,
+    pub saved_dir: Option<String>,
+    pub terms: Vec<LocalEnrichTerm>,
+    pub plot_files: Vec<String>,
+    pub error: Option<String>,
 }

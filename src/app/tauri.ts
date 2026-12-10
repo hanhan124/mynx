@@ -7,6 +7,8 @@ import type { ToastPayload } from "../lib/contracts/generated/task/ToastPayload.
 import type { ErrorCode } from "../lib/contracts/generated/task/ErrorCode.js";
 import type { SettingsDoc } from "../lib/contracts/generated/settings/SettingsDoc.js";
 import type { LegacySettings } from "../lib/contracts/generated/settings/LegacySettings.js";
+import type { WeatherCity } from "../lib/contracts/generated/settings/WeatherCity.js";
+import type { WeatherSnapshot } from "../lib/contracts/generated/settings/WeatherSnapshot.js";
 import type { RScriptStatus } from "../lib/contracts/generated/r/RScriptStatus.js";
 import type { RDependencyStatus } from "../lib/contracts/generated/r/RDependencyStatus.js";
 
@@ -128,6 +130,16 @@ export function openPath(path: string): Promise<boolean> {
 /** Home-page aggregate: recent tasks, failure alerts, recent outputs. */
 export function homeData(): Promise<Record<string, unknown>> {
   return call("home_data", {});
+}
+
+/** Auto-locate by IP (when `city` is null) and fetch current weather snapshot. */
+export function weatherFetch(city: WeatherCity | null, lang: string): Promise<WeatherSnapshot> {
+  return call("weather_fetch", { city, lang });
+}
+
+/** Search cities worldwide via Open-Meteo Geocoding. */
+export function weatherSearchCities(query: string, lang: string): Promise<WeatherCity[]> {
+  return call("weather_search_cities", { query, lang });
 }
 
 /* ---------------------------------------------------------------------------

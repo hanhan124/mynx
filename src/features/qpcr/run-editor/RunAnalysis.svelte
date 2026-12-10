@@ -27,8 +27,12 @@
 
   const documents = $derived(experiment?.plates.map((plate) => plate.document) ?? (document ? [document] : []));
   const channels = $derived([...new Set(documents.flatMap((item) => item.wells.flatMap((well) => Object.keys(well.cqChannels))))]);
-  const channel = $derived(channels.length === 1 ? channels[0] : channelChoice);
-  const referenceChannel = $derived(referenceChannelChoice || channel);
+  const channel = $derived(
+    channels.length === 1 ? channels[0] : (channels.includes(channelChoice) ? channelChoice : ""),
+  );
+  const referenceChannel = $derived(
+    channels.length > 1 && channels.includes(referenceChannelChoice) ? referenceChannelChoice : channel,
+  );
   const assignments = $derived(documents.flatMap((item) => item.wells.flatMap((well) => {
     const assignment = item.assignments.wells[wellLabel(well.position)];
     return assignment?.taskType === "unknown"
@@ -49,8 +53,16 @@
   const markedControls = $derived([...new Set(assignments
     .filter((item) => item.channel === channel && item.calibrator && item.sample.trim())
     .map((item) => item.sample))]);
-  const referenceGene = $derived(referenceChoice || (markedReferences.length === 1 ? markedReferences[0] : ""));
-  const controlGroup = $derived(controlChoice || (markedControls.length === 1 ? markedControls[0] : ""));
+  const referenceGene = $derived(
+    references.includes(referenceChoice)
+      ? referenceChoice
+      : (markedReferences.length === 1 ? markedReferences[0] : ""),
+  );
+  const controlGroup = $derived(
+    controls.includes(controlChoice)
+      ? controlChoice
+      : (markedControls.length === 1 ? markedControls[0] : ""),
+  );
   const input = $derived(
     channels.includes(channel) && references.includes(referenceGene) && controls.includes(controlGroup)
       ? { document, experiment, documents, channel, referenceChannel, referenceGene, controlGroup }
@@ -123,13 +135,13 @@
       if (!path) return;
       if (kind === "record") {
         const record = qpcrRunAnalysisRecord(app.language, request, calculation.calculatedAt, currentWorkbookPath);
-        await writeFileBytes(path, new TextEncoder().encode(record).buffer, true);
+        await writeFileBytes(path, new TextEncoder().encode(record).buffer);
         pushToast("success", t("qpcr.recordExported"));
         return;
       }
       const { result, repeatCount } = calculation.value;
       const { bytes } = await workerRenderWorkbook(result.patch);
-      await writeFileBytes(path, bytes, true);
+      await writeFileBytes(path, bytes);
       writtenPath = path;
       saved = { calculation: calculation.value, path };
       await qpcrInjectCharts({

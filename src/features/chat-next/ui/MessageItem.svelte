@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { DropdownMenu } from "bits-ui";
   import IconChevronDown from "@tabler/icons-svelte/icons/chevron-down";
   import IconPlayerPlay from "@tabler/icons-svelte/icons/player-play";
@@ -109,6 +109,13 @@
       /* clipboard unavailable */
     }
   }
+
+  onDestroy(() => {
+    if (speaking && typeof speechSynthesis !== "undefined") {
+      speechSynthesis.cancel();
+      speaking = false;
+    }
+  });
 
   function speak(): void {
     if (typeof speechSynthesis === "undefined") return;

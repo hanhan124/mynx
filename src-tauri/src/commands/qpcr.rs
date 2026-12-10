@@ -112,7 +112,7 @@ pub async fn qpcr_plot_run(
         .resource_dir()
         .map_err(|e| MynxError::io(e.to_string()))?;
     let script_path = resource_dir.join("r").join("qpcr_plot_runner.R");
-    let script_path = script_path.to_string_lossy().into_owned();
+    let script_path = dunce::simplified(&script_path).to_string_lossy().into_owned();
 
     let job = app_state.jobs.start(TaskKind::QpcrPlot, "qPCR 绘图");
     let token = job.token.clone();

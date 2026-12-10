@@ -48,25 +48,7 @@
         "items": {
           "type": "string"
         },
-        "default": [
-          "RPE65",
-          "MITF",
-          "BEST1",
-          "NANOG",
-          "SOX2",
-          "POU5F1",
-          "PAX6",
-          "PMEL",
-          "RAX",
-          "TYR",
-          "OTX2",
-          "TYRP1",
-          "MERTK",
-          "LHX2",
-          "VSX2",
-          "DCT",
-          "RLBP1"
-        ]
+        "default": []
       },
       "gene_clusters": {
         "type": [
@@ -77,44 +59,7 @@
           "boolean",
           "null"
         ],
-        "default": {
-          "Transcription": [
-            "MITF",
-            "OTX2",
-            "PAX6",
-            "RAX"
-          ],
-          "Melanogenesis": [
-            "TYR",
-            "TYRP1",
-            "PMEL",
-            "MLANA"
-          ],
-          "Visual_Cycle": [
-            "RPE65",
-            "RDH5",
-            "RLBP1"
-          ],
-          "Phagocytosis": [
-            "MERTK",
-            "ITGAV"
-          ],
-          "Ion_Transport": [
-            "BEST1",
-            "ATP1A1"
-          ],
-          "Tight_Junctions": [
-            "TJP1",
-            "AQP1"
-          ],
-          "Cytoskeleton": [
-            "EZR"
-          ],
-          "Secreted": [
-            "SERPINF1",
-            "VEGFA"
-          ]
-        }
+        "default": {}
       },
       "input": {
         "$ref": "#/$defs/InputOptions",
@@ -208,25 +153,7 @@
           "top_n": "all",
           "expressed_only": true,
           "max_genes": 2000,
-          "marker_genes": [
-            "RPE65",
-            "MITF",
-            "BEST1",
-            "NANOG",
-            "SOX2",
-            "POU5F1",
-            "PAX6",
-            "PMEL",
-            "RAX",
-            "TYR",
-            "OTX2",
-            "TYRP1",
-            "MERTK",
-            "LHX2",
-            "VSX2",
-            "DCT",
-            "RLBP1"
-          ],
+          "marker_genes": [],
           "marker_add_missing": true,
           "n_clusters": 3,
           "sample_correlation": true,
@@ -239,21 +166,7 @@
         "items": {
           "$ref": "#/$defs/SelectedHeatmapJob"
         },
-        "default": [
-          {
-            "name": "gene_clusters",
-            "title": "RPE gene clusters",
-            "options": {
-              "cluster_rows": false,
-              "cluster_columns": false,
-              "show_row_dend": true,
-              "show_column_dend": true,
-              "border": false,
-              "show_row_title": false,
-              "width": 4.5
-            }
-          }
-        ]
+        "default": []
       },
       "plots": {
         "$ref": "#/$defs/PlotsConfig",
@@ -305,28 +218,13 @@
             "gene_expression": true,
             "upset": true,
             "deg_matrix": true,
+            "pca_scree": true,
+            "dispersion": true,
+            "pvalue_histogram": true,
             "inferential_annotations": false,
             "top_n": 15,
             "label_top": 10,
-            "genes": [
-              "RPE65",
-              "MITF",
-              "BEST1",
-              "NANOG",
-              "SOX2",
-              "POU5F1",
-              "PAX6",
-              "PMEL",
-              "RAX",
-              "TYR",
-              "OTX2",
-              "TYRP1",
-              "MERTK",
-              "LHX2",
-              "VSX2",
-              "DCT",
-              "RLBP1"
-            ],
+            "genes": [],
             "width_mm": 89.0,
             "height_mm": 70.0
           }
@@ -740,25 +638,7 @@
             "items": {
               "type": "string"
             },
-            "default": [
-              "RPE65",
-              "MITF",
-              "BEST1",
-              "NANOG",
-              "SOX2",
-              "POU5F1",
-              "PAX6",
-              "PMEL",
-              "RAX",
-              "TYR",
-              "OTX2",
-              "TYRP1",
-              "MERTK",
-              "LHX2",
-              "VSX2",
-              "DCT",
-              "RLBP1"
-            ]
+            "default": []
           },
           "marker_add_missing": {
             "type": "boolean",
@@ -998,28 +878,13 @@
               "gene_expression": true,
               "upset": true,
               "deg_matrix": true,
+              "pca_scree": true,
+              "dispersion": true,
+              "pvalue_histogram": true,
               "inferential_annotations": false,
               "top_n": 15,
               "label_top": 10,
-              "genes": [
-                "RPE65",
-                "MITF",
-                "BEST1",
-                "NANOG",
-                "SOX2",
-                "POU5F1",
-                "PAX6",
-                "PMEL",
-                "RAX",
-                "TYR",
-                "OTX2",
-                "TYRP1",
-                "MERTK",
-                "LHX2",
-                "VSX2",
-                "DCT",
-                "RLBP1"
-              ],
+              "genes": [],
               "width_mm": 89.0,
               "height_mm": 70.0
             }
@@ -1215,6 +1080,18 @@
             "type": "boolean",
             "default": true
           },
+          "pca_scree": {
+            "type": "boolean",
+            "default": true
+          },
+          "dispersion": {
+            "type": "boolean",
+            "default": true
+          },
+          "pvalue_histogram": {
+            "type": "boolean",
+            "default": true
+          },
           "inferential_annotations": {
             "type": "boolean",
             "default": false
@@ -1236,25 +1113,7 @@
             "items": {
               "type": "string"
             },
-            "default": [
-              "RPE65",
-              "MITF",
-              "BEST1",
-              "NANOG",
-              "SOX2",
-              "POU5F1",
-              "PAX6",
-              "PMEL",
-              "RAX",
-              "TYR",
-              "OTX2",
-              "TYRP1",
-              "MERTK",
-              "LHX2",
-              "VSX2",
-              "DCT",
-              "RLBP1"
-            ]
+            "default": []
           },
           "width_mm": {
             "type": "number",
@@ -1438,6 +1297,335 @@
           "country",
           "latitude",
           "longitude"
+        ]
+      }
+    }
+  },
+  "imageConvertOptions": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "ConvertOptions",
+    "type": "object",
+    "properties": {
+      "files": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": []
+      },
+      "outputFormat": {
+        "description": "Target format: `\"\"`/`\"png\"` (default), `\"jpeg\"`, `\"webp\"`, `\"avif\"`, `\"tiff\"`,\n`\"ico\"`, `\"bmp\"`, `\"gif\"`, `\"qoi\"`, `\"pdf\"`, or `\"original\"`.",
+        "type": "string",
+        "default": ""
+      },
+      "mode": {
+        "description": "`\"lossless\"` or `\"lossy\"` (used by PNG, WebP).",
+        "type": "string",
+        "default": ""
+      },
+      "optimizeLevel": {
+        "description": "`1..=3` lossless PNG optimization level.",
+        "type": "integer",
+        "format": "uint8",
+        "minimum": 0,
+        "maximum": 255,
+        "default": 0
+      },
+      "colors": {
+        "description": "Palette size `8..=256` for lossy indexed PNG.",
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0,
+        "default": 0
+      },
+      "dither": {
+        "type": "boolean",
+        "default": false
+      },
+      "quality": {
+        "description": "Lossy quality `1..=100` for JPEG, WebP (lossy), and AVIF (0 falls back to 85).",
+        "type": "integer",
+        "format": "uint8",
+        "minimum": 0,
+        "maximum": 255,
+        "default": 0
+      },
+      "avifSpeed": {
+        "description": "AVIF encoder speed `1..=10` (1 slowest/smallest, 10 fastest; 0 falls back to 6).",
+        "type": "integer",
+        "format": "uint8",
+        "minimum": 0,
+        "maximum": 255,
+        "default": 0
+      },
+      "tiffCompression": {
+        "description": "TIFF compression: `\"lzw\"` (default), `\"deflate\"`, or `\"none\"`.",
+        "type": "string",
+        "default": ""
+      },
+      "pdfMerge": {
+        "description": "Merge all converted images into a single multi-page PDF when `outputFormat == \"pdf\"`.",
+        "type": "boolean",
+        "default": false
+      },
+      "icoSizes": {
+        "description": "Target icon sizes when `outputFormat == \"ico\"` (empty defaults to `[16, 32, 48, 256]`).",
+        "type": "array",
+        "items": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "default": []
+      },
+      "backgroundColor": {
+        "description": "Matte color (`\"#RRGGBB\"`) used when flattening alpha (JPEG/BMP/PDF or `flattenAlpha`).",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "svgWidth": {
+        "description": "Optional SVG rasterization width override in pixels (0/None uses auto/scale).",
+        "type": [
+          "integer",
+          "null"
+        ],
+        "format": "uint32",
+        "minimum": 0
+      },
+      "svgScale": {
+        "description": "Optional SVG scale multiplier (`0.0` = auto upscale to >=1024px).",
+        "type": "number",
+        "format": "double",
+        "default": 0.0
+      },
+      "dpi": {
+        "description": "Physical resolution in DPI (e.g. `72`, `150`, `300`, `600`) written into PNG/JPEG/TIFF/PDF.",
+        "type": [
+          "integer",
+          "null"
+        ],
+        "format": "uint32",
+        "minimum": 0
+      },
+      "stripMetadata": {
+        "description": "Strip non-essential EXIF/metadata (orientation is applied before stripping).",
+        "type": "boolean",
+        "default": false
+      },
+      "outputMode": {
+        "type": "string",
+        "default": ""
+      },
+      "customDir": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "preserveTree": {
+        "description": "Preserve relative nested directory structure when converting folder trees.",
+        "type": "boolean",
+        "default": false
+      },
+      "namingTemplate": {
+        "description": "Optional filename stem template supporting `{name}`, `{index}`, `{width}`, `{height}`, `{format}`, `{date}`.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "transform": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ImageTransformOptions"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "watermark": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WatermarkOptions"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "$defs": {
+      "ImageTransformOptions": {
+        "description": "Geometry, cropping, and color pipeline applied before encoding.",
+        "type": "object",
+        "properties": {
+          "resizeMode": {
+            "description": "`\"none\"` | `\"longest\"` | `\"width\"` | `\"height\"` | `\"fit\"` | `\"fill\"` | `\"exact\"` | `\"percent\"`",
+            "type": "string",
+            "default": ""
+          },
+          "resizeWidth": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "resizeHeight": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "resizePercent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "noUpscale": {
+            "description": "When true, images smaller than target dimensions are never enlarged.",
+            "type": "boolean",
+            "default": false
+          },
+          "resizeFilter": {
+            "description": "`\"lanczos3\"` (default) | `\"catmull-rom\"` | `\"bilinear\"` | `\"nearest\"`",
+            "type": "string",
+            "default": ""
+          },
+          "rotate": {
+            "description": "Clockwise rotation in degrees: `0`, `90`, `180`, or `270`.",
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535,
+            "default": 0
+          },
+          "flipHorizontal": {
+            "type": "boolean",
+            "default": false
+          },
+          "flipVertical": {
+            "type": "boolean",
+            "default": false
+          },
+          "autoTrim": {
+            "description": "Auto-crop uniform solid/transparent outer margins (e.g. figure whitespace).",
+            "type": "boolean",
+            "default": false
+          },
+          "trimTolerance": {
+            "description": "Per-channel tolerance (`0..=64`) when matching border pixels in `auto_trim`.",
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255,
+            "default": 0
+          },
+          "trimPadding": {
+            "description": "Extra pixel margin retained around trimmed content.",
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0,
+            "default": 0
+          },
+          "grayscale": {
+            "type": "boolean",
+            "default": false
+          },
+          "invert": {
+            "type": "boolean",
+            "default": false
+          },
+          "flattenAlpha": {
+            "description": "Composite alpha onto `backgroundColor` even for alpha-capable formats.",
+            "type": "boolean",
+            "default": false
+          }
+        }
+      },
+      "WatermarkOptions": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "content": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "font": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fontSize": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0,
+            "default": 0
+          },
+          "bold": {
+            "type": "boolean",
+            "default": false
+          },
+          "color": {
+            "description": "`\"white\"`, `\"black\"`, or `\"#RRGGBB\"` hex color.",
+            "type": "string",
+            "default": ""
+          },
+          "opacity": {
+            "type": "number",
+            "format": "double",
+            "default": 0.0
+          },
+          "position": {
+            "type": "string",
+            "default": ""
+          },
+          "background": {
+            "type": "string",
+            "default": ""
+          },
+          "imagePath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scale": {
+            "type": "number",
+            "format": "double",
+            "default": 0.0
+          },
+          "angle": {
+            "description": "Rotation angle in degrees (clockwise; e.g. `-30.0` for diagonal watermarks).",
+            "type": "number",
+            "format": "double",
+            "default": 0.0
+          },
+          "tileGap": {
+            "description": "Extra pixel spacing added between repeated stamps in `\"tile\"` mode.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "kind"
         ]
       }
     }

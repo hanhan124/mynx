@@ -73,10 +73,10 @@
 
 | Legacy | New | 状态 |
 | --- | --- | --- |
-| Rust 管线（编解码、压缩、水印、多页 TIFF、EXIF、SVG 栅格化） | mynx-image 1:1 移植（同 crate 依赖同 feature） | 兼容（legacy 测试全移植） |
+| Rust 管线（编解码、压缩、水印、多页 TIFF、EXIF、SVG 栅格化） | mynx-image 扩展支持 PNG/JPEG/WebP/AVIF/TIFF/PDF/ICO/BMP/GIF/QOI 互转、系统原生 HEIC/HEIF 解码、DPI 写入、几何/色彩变换、斜向自定义色水印与内存级分屏预览；未指定 `outputFormat` 时默认 PNG | 兼容（旧 `imageConverterOptions` 100% 向后兼容） |
 | ConvertEvent 结构 | 同（contracts 同型） | 兼容 |
-| SUPPORTED_EXTENSIONS | 同列表（测试锁定） | 兼容 |
-| 输出目录策略 subfolder/alongside/custom、重名变体 | 同 | 兼容 |
+| SUPPORTED_EXTENSIONS | 原 19 种格式 + `avif`/`heic`/`heif`（前后端同步锁定） | 兼容扩展 |
+| 输出目录策略 subfolder/alongside/custom、重名变体 | 同，并可选保持子目录层级与文件名模板 | 兼容扩展 |
 
 ## 退役项
 

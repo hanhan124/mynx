@@ -9,6 +9,7 @@
 #![recursion_limit = "512"]
 
 pub mod charts;
+pub mod enrichr;
 pub mod image;
 pub mod qpcr;
 pub mod qpcr_run;

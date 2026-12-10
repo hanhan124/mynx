@@ -69,7 +69,8 @@ pub async fn resource_r_path(
         .path()
         .resource_dir()
         .map_err(|e| CommandError::io(e.to_string()))?;
-    Ok(dir.join("r").join(script).to_string_lossy().into_owned())
+    let path = dir.join("r").join(script);
+    Ok(dunce::simplified(&path).to_string_lossy().into_owned())
 }
 
 /// Current window always-on-top state.

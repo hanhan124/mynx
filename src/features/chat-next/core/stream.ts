@@ -58,7 +58,13 @@ export function errorMessage(error: unknown): string {
 }
 
 function isAbort(error: unknown): boolean {
-  return error instanceof Error && (error.name === "AbortError" || /aborted/i.test(error.message));
+  if (error instanceof Error) {
+    return error.name === "AbortError" || /aborted|cancel(?:l)?ed/i.test(error.message);
+  }
+  if (typeof error === "string") {
+    return /aborted|cancel(?:l)?ed/i.test(error);
+  }
+  return false;
 }
 
 export async function consumeStream(

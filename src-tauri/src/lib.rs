@@ -37,6 +37,8 @@ pub fn run() {
             commands::settings::home_data,
             commands::settings::projects_touch,
             commands::settings::projects_remove,
+            commands::weather::weather_fetch,
+            commands::weather::weather_search_cities,
             commands::r_runtime::r_status,
             commands::r_runtime::r_check_dependencies,
             commands::r_runtime::r_install_runtime,
@@ -45,6 +47,8 @@ pub fn run() {
             commands::image::image_convert_start,
             commands::image::image_convert_cancel,
             commands::image::image_thumbnail,
+            commands::image::image_preview,
+            commands::image::image_stage_clipboard,
             commands::qpcr::qpcr_transform,
             commands::qpcr::qpcr_audit,
             commands::qpcr::qpcr_calculate,
@@ -72,7 +76,22 @@ pub fn run() {
             commands::rnaseq::rnaseq_list_runs,
             commands::rnaseq::rnaseq_load_params,
             commands::rnaseq::rnaseq_read_de_summary,
+            commands::rnaseq::rnaseq_read_de_table,
+            commands::rnaseq::rnaseq_read_gene_expression,
             commands::rnaseq::rnaseq_list_result_files,
+            commands::rnaseq::rnaseq_local_enrich_run,
+            commands::rnaseq::rnaseq_enrichr_libraries,
+            commands::rnaseq::rnaseq_enrichr_inspect_list,
+            commands::rnaseq::rnaseq_enrichr_genemap,
+            commands::rnaseq::rnaseq_enrichr_export_official_tsv,
+            commands::rnaseq::rnaseq_enrichr_extract_de_clusters,
+            commands::rnaseq::rnaseq_enrichr_run,
+            commands::rnaseq::rnaseq_enrichr_load_latest,
+            commands::rnaseq::rnaseq_enrichr_export_table,
+            commands::rnaseq::rnaseq_enrichr_list_matrix_files,
+            commands::rnaseq::rnaseq_enrichr_import_matrix_csv,
+            commands::rnaseq::rnaseq_enrichr_export_xlsx,
+            commands::rnaseq::rnaseq_enrichr_plot_r,
             commands::charts::charts_import_data,
             commands::charts::charts_read_manifest,
             commands::charts::charts_list_templates,
@@ -116,10 +135,11 @@ pub fn run() {
             // keys are identical so this is lossless.
             migrate_legacy_store(&store, &config_dir);
 
+            let next_job_id = store.max_task_id().saturating_add(1);
             let app_state = Arc::new(AppState {
                 settings: store,
                 chat: chat_store,
-                jobs: Arc::new(mynx_jobs::JobManager::new()),
+                jobs: Arc::new(mynx_jobs::JobManager::with_start_id(next_job_id)),
                 r: mynx_core::r::RRuntime::new(),
             });
             app.manage(app_state.clone());
@@ -191,6 +211,11 @@ pub fn run() {
                         } else {
                             let _ = scope.allow_directory(path, true);
                         }
+                    }
+                }
+                RunEvent::Exit => {
+                    if let Some(state) = app.try_state::<state::SharedState>() {
+                        state.jobs.cancel_all();
                     }
                 }
                 _ => {}

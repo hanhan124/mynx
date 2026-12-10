@@ -1,5 +1,7 @@
 import type { Comparison } from "../../lib/contracts/generated/rnaseq/Comparison.js";
 import type { DeSummaryRow } from "../../lib/contracts/generated/rnaseq/DeSummaryRow.js";
+import type { DeTableData } from "../../lib/contracts/generated/rnaseq/DeTableData.js";
+import type { GeneExpressionData } from "../../lib/contracts/generated/rnaseq/GeneExpressionData.js";
 import type { ImportData } from "../../lib/contracts/generated/rnaseq/ImportData.js";
 import type { ImportRequest } from "../../lib/contracts/generated/rnaseq/ImportRequest.js";
 import type { MatrixFormat } from "../../lib/contracts/generated/rnaseq/MatrixFormat.js";
@@ -31,17 +33,24 @@ import {
   rnaseqLoadParams,
   rnaseqMergeConfig,
   rnaseqReadDeSummary,
+  rnaseqReadDeTable,
+  rnaseqReadGeneExpression,
   rnaseqRun,
   writeTextFileAt,
 } from "./client.js";
 import {
-  RNA_SEQ_REQUIRED_PACKAGES,
+  DEMO_GENE_CLUSTERS,
+  DEMO_MARKER_GENES,
   autoComparisonName,
   baseName,
+  buildMethodsMarkdown,
+  buildSampleSheetCsv,
   cleanGeneClusters,
   cleanGeneList,
   joinPath,
   parentDir,
+  parseSampleSheetCsv,
+  requiredPackagesForConfig,
   validComparisonsOf,
 } from "./model.js";
 
@@ -58,7 +67,7 @@ import {
 
 export type PhaseState = "idle" | "running" | "success" | "error" | "cancelled";
 
-export type StepId = "import" | "design" | "plots" | "results" | "history";
+export type StepId = "import" | "design" | "plots" | "enrich" | "results" | "history";
 
 /** Run lifecycle mirror of the legacy state machine (RunStatus). */
 export type RunPhase = "idle" | "running" | "done" | "failed" | "cancelled";
@@ -82,8 +91,17 @@ export interface RnaSeqState {
   // Results
   resultDir: string;
   hasResult: boolean;
+  /** Monotonic revision incremented on each result reload to bust WebView2 image cache. */
+  resultRevision: number;
   deSummary: DeSummaryRow[];
   resultFiles: ResultFileItem[];
+  // Interactive DEG Explorer
+  activeComparison: string;
+  deTable: DeTableData | null;
+  deTablePhase: PhaseState;
+  inspectedGene: string;
+  geneExpr: GeneExpressionData | null;
+  geneExprPhase: PhaseState;
   // History
   history: RunDirEntry[];
   historyPhase: PhaseState;
@@ -98,6 +116,8 @@ export interface RnaSeqState {
   /** Sample selected for the click-to-assign alternative. */
   selectedSample: string;
   dragOver: boolean;
+  /** True once the user explicitly picked or loaded a custom output directory. */
+  outputDirIsCustom: boolean;
 }
 
 /** Placeholder config before the Rust default arrives (never rendered). */
@@ -212,6 +232,9 @@ function placeholderConfig(): RnaSeqConfig {
         gene_expression: true,
         upset: true,
         deg_matrix: true,
+        pca_scree: true,
+        dispersion: true,
+        pvalue_histogram: true,
         inferential_annotations: false,
         top_n: 15,
         label_top: 10,
@@ -237,8 +260,15 @@ export const rnaseq = $state<RnaSeqState>({
   jobId: null,
   resultDir: "",
   hasResult: false,
+  resultRevision: 0,
   deSummary: [],
   resultFiles: [],
+  activeComparison: "",
+  deTable: null,
+  deTablePhase: "idle",
+  inspectedGene: "",
+  geneExpr: null,
+  geneExprPhase: "idle",
   history: [],
   historyPhase: "idle",
   rDeps: null,
@@ -249,6 +279,7 @@ export const rnaseq = $state<RnaSeqState>({
   tutorialOpen: false,
   selectedSample: "",
   dragOver: false,
+  outputDirIsCustom: false,
 });
 
 /* ---------------------------------------------------------------------------
@@ -271,9 +302,6 @@ export function updateConfig(mutator: (draft: RnaSeqConfig) => void): void {
   mutator(rnaseq.config);
 }
 
-/** Rust default config snapshot, captured on init for restore fallbacks. */
-let defaultConfigSnapshot: RnaSeqConfig | null = null;
-
 let initialized = false;
 
 /** Idempotent init: fetch the Rust default config and check R packages. */
@@ -282,7 +310,6 @@ export async function initRnaseq(): Promise<void> {
   initialized = true;
   try {
     const config = await rnaseqDefaultConfig();
-    defaultConfigSnapshot = $state.snapshot(config);
     rnaseq.config = config;
     rnaseq.configReady = true;
     void checkRDependencies();
@@ -355,6 +382,11 @@ export async function importCounts(path: string, fmt?: MatrixFormat): Promise<Im
     rnaseq.config.data_file = actual;
     rnaseq.config.input.count_file = actual;
     rnaseq.importSourcePath = data.sourceFile || path;
+    const inputFolder = parentDir(rnaseq.importSourcePath);
+    if (inputFolder && (!rnaseq.config.output_dir.trim() || !rnaseq.outputDirIsCustom)) {
+      rnaseq.config.output_dir = inputFolder;
+      rnaseq.outputDirIsCustom = false;
+    }
     if (data.matrixFormatApplied) rnaseq.matrixFormat = data.matrixFormatApplied;
     rnaseq.importPhase = "success";
     rnaseq.importMessage = "";
@@ -449,6 +481,207 @@ export function unassignSample(sample: string): void {
   }
 }
 
+/** Moves a group left/right in insertion order (controls heatmap & plot order). */
+export function moveGroupOrder(name: string, delta: -1 | 1): void {
+  const entries = Object.entries(rnaseq.config.groups);
+  const idx = entries.findIndex(([k]) => k === name);
+  const nextIdx = idx + delta;
+  if (idx < 0 || nextIdx < 0 || nextIdx >= entries.length) return;
+  const [item] = entries.splice(idx, 1);
+  entries.splice(nextIdx, 0, item);
+  const reordered: Record<string, string[]> = {};
+  for (const [k, v] of entries) reordered[k] = v;
+  rnaseq.config.groups = reordered;
+}
+
+/** Drag-and-drop reorder of a group relative to another group (`before` or `after`). */
+export function reorderGroup(
+  fromName: string,
+  toName: string,
+  position: "before" | "after" = "before",
+): void {
+  if (!fromName || !toName || fromName === toName) return;
+  const entries = Object.entries(rnaseq.config.groups);
+  const fromIdx = entries.findIndex(([k]) => k === fromName);
+  const toIdx = entries.findIndex(([k]) => k === toName);
+  if (fromIdx < 0 || toIdx < 0) return;
+  const [moved] = entries.splice(fromIdx, 1);
+  const adjustedTarget = entries.findIndex(([k]) => k === toName);
+  const insertAt = position === "after" ? adjustedTarget + 1 : adjustedTarget;
+  entries.splice(insertAt, 0, moved);
+  const reordered: Record<string, string[]> = {};
+  for (const [k, v] of entries) reordered[k] = v;
+  rnaseq.config.groups = reordered;
+}
+
+/** Reorders a sample before another sample inside the same group (or moves it there). */
+export function reorderSampleInGroup(
+  groupName: string,
+  sample: string,
+  beforeSample: string,
+): void {
+  const groups = rnaseq.config.groups;
+  if (!(groupName in groups) || !sample || sample === beforeSample) return;
+  for (const key of Object.keys(groups)) {
+    groups[key] = groups[key].filter((s) => s !== sample);
+  }
+  const list = [...(groups[groupName] ?? [])];
+  const idx = list.indexOf(beforeSample);
+  if (idx < 0) list.push(sample);
+  else list.splice(idx, 0, sample);
+  groups[groupName] = list;
+}
+
+/** Bulk-assign multiple samples into a group in one transaction. */
+export function batchAssignSamples(samples: readonly string[], target: string): void {
+  if (!target || !(target in rnaseq.config.groups)) return;
+  for (const sample of samples) assignSample(sample, target);
+}
+
+/** Bulk-unassign multiple samples back to the unassigned pool. */
+export function batchUnassignSamples(samples: readonly string[]): void {
+  for (const sample of samples) unassignSample(sample);
+}
+
+/** Creates (or reuses) a group by name and moves all given samples into it in one step. */
+export function createGroupWithSamples(rawName: string, samples: readonly string[]): string | null {
+  const name = rawName.trim();
+  if (!name) return null;
+  if (!(name in rnaseq.config.groups)) {
+    rnaseq.config.groups[name] = [];
+  }
+  for (const sample of samples) assignSample(sample, name);
+  return name;
+}
+
+/**
+ * Turns each selected sample into its own single-replicate group (n=1), using
+ * its display label if set or raw column name otherwise.
+ */
+export function createIndividualGroups(samples: readonly string[]): number {
+  let count = 0;
+  for (const sample of samples) {
+    const base = rnaseq.config.sample_labels[sample]?.trim() || sample;
+    let name = base;
+    let suffix = 2;
+    while (
+      name in rnaseq.config.groups &&
+      !(rnaseq.config.groups[name].length === 1 && rnaseq.config.groups[name][0] === sample)
+    ) {
+      name = `${base}_${suffix}`;
+      suffix += 1;
+    }
+    if (!(name in rnaseq.config.groups)) {
+      rnaseq.config.groups[name] = [];
+    }
+    assignSample(sample, name);
+    count += 1;
+  }
+  return count;
+}
+
+/** Moves every member of a group back to the unassigned pool while keeping the group. */
+export function clearGroupSamples(name: string): void {
+  if (name in rnaseq.config.groups) {
+    rnaseq.config.groups[name] = [];
+  }
+}
+
+/** Batch-applies display labels (clears entries identical to the raw sample column name). */
+export function applySampleLabels(updates: Record<string, string>): void {
+  for (const [sample, rawLabel] of Object.entries(updates)) {
+    const label = rawLabel.trim();
+    if (!label || label === sample) {
+      delete rnaseq.config.sample_labels[sample];
+    } else {
+      rnaseq.config.sample_labels[sample] = label;
+    }
+  }
+}
+
+/** Resets custom display labels for the given samples (or all samples when omitted). */
+export function clearSampleLabels(samples?: readonly string[]): void {
+  if (!samples) {
+    rnaseq.config.sample_labels = {};
+    return;
+  }
+  for (const s of samples) {
+    delete rnaseq.config.sample_labels[s];
+  }
+}
+
+/** Apply heuristically inferred groups (replaces current grouping, syncs comparisons). */
+export function applyAutoGroups(inferred: Record<string, string[]>): void {
+  const next: Record<string, string[]> = {};
+  for (const [name, list] of Object.entries(inferred)) {
+    const trimmed = name.trim();
+    if (trimmed && list.length > 0) next[trimmed] = [...list];
+  }
+  rnaseq.config.groups = next;
+  const validSet = new SvelteSet(Object.keys(next));
+  rnaseq.config.comparisons = rnaseq.config.comparisons.filter(
+    (c) => validSet.has(c.case) && validSet.has(c.control),
+  );
+}
+
+/** Import `sample,group[,batch,label]` CSV/TSV sample metadata sheet. */
+export async function importSampleSheetFromDialog(): Promise<boolean> {
+  const picked = await pickOpenFile({
+    title: t("rnaseq.importSampleSheet"),
+    filters: [{ name: "CSV / TSV", extensions: ["csv", "tsv", "txt"] }],
+  });
+  if (!picked) return false;
+  try {
+    const text = await readTextFileAt(picked);
+    const parsed = parseSampleSheetCsv(text, allSamples());
+    if (parsed.matchedCount === 0) {
+      pushToast("error", t("rnaseq.sampleSheetNoMatch"));
+      return false;
+    }
+    if (Object.keys(parsed.groups).length > 0) {
+      rnaseq.config.groups = parsed.groups;
+      const validSet = new SvelteSet(Object.keys(parsed.groups));
+      rnaseq.config.comparisons = rnaseq.config.comparisons.filter(
+        (c) => validSet.has(c.case) && validSet.has(c.control),
+      );
+    }
+    if (Object.keys(parsed.batch).length > 0) {
+      rnaseq.config.batch = parsed.batch;
+    }
+    for (const [sample, label] of Object.entries(parsed.sampleLabels)) {
+      rnaseq.config.sample_labels[sample] = label;
+    }
+    pushToast(
+      "success",
+      t("rnaseq.sampleSheetImported", {
+        matched: parsed.matchedCount,
+        groups: Object.keys(parsed.groups).length,
+      }),
+    );
+    return true;
+  } catch (err) {
+    pushToast("error", localizedError(err));
+    return false;
+  }
+}
+
+/** Export current sample metadata (`colData.csv`). */
+export async function exportSampleSheetToDialog(): Promise<void> {
+  const samples = allSamples();
+  if (samples.length === 0) return;
+  const target = await pickSaveFile({
+    defaultPath: "rnaseq_sample_sheet.csv",
+    filters: [{ name: "CSV", extensions: ["csv"] }],
+  });
+  if (!target) return;
+  try {
+    await writeTextFileAt(target, buildSampleSheetCsv(rnaseq.config, samples));
+    pushToast("success", t("rnaseq.sampleSheetExported", { path: target }));
+  } catch (err) {
+    pushToast("error", localizedError(err));
+  }
+}
+
 /* ---------------------------------------------------------------------------
  * Batch covariate editor (step 2)
  * ------------------------------------------------------------------------- */
@@ -479,16 +712,36 @@ export function removeBatch(name: string): void {
   rnaseq.config.batch = next;
 }
 
-/** Exclusive sample membership: toggling a batch pulls the sample from others. */
+/** Exclusive sample membership: toggling an already-assigned sample removes it; otherwise moves it. */
 export function toggleBatchSample(batch: string, sample: string): void {
+  const alreadyInTarget = (rnaseq.config.batch[batch] ?? []).includes(sample);
   const next: Record<string, string[]> = {};
   for (const [key, value] of Object.entries(rnaseq.config.batch)) {
     next[key] = value.filter((s) => s !== sample);
   }
-  const members = next[batch] ?? [];
-  if (!members.includes(sample)) members.push(sample);
-  next[batch] = members;
+  if (!alreadyInTarget) {
+    const members = next[batch] ?? [];
+    members.push(sample);
+    next[batch] = members;
+  }
   rnaseq.config.batch = next;
+}
+
+/** Explicitly set a sample's batch (empty string clears its batch assignment). */
+export function setSampleBatch(sample: string, targetBatch: string): void {
+  const next: Record<string, string[]> = {};
+  for (const [key, value] of Object.entries(rnaseq.config.batch)) {
+    next[key] = value.filter((s) => s !== sample);
+  }
+  if (targetBatch && targetBatch in next) {
+    next[targetBatch].push(sample);
+  }
+  rnaseq.config.batch = next;
+}
+
+/** Bulk-set batch for multiple samples. */
+export function batchAssignBatch(samples: readonly string[], targetBatch: string): void {
+  for (const sample of samples) setSampleBatch(sample, targetBatch);
 }
 
 /** Grouped samples that have no batch yet ("" when batches unset). */
@@ -524,6 +777,52 @@ export function updateComparison(index: number, patch: Partial<Comparison>): voi
 
 export function removeComparison(index: number): void {
   rnaseq.config.comparisons.splice(index, 1);
+}
+
+/** Generate `Every Other Group vs controlGroup` without duplicating existing pairs. */
+export function generateAllVsControl(controlGroup: string): number {
+  const groups = Object.keys(rnaseq.config.groups).filter((g) => (rnaseq.config.groups[g]?.length ?? 0) > 0);
+  if (!controlGroup || !groups.includes(controlGroup)) return 0;
+  const existing = new SvelteSet(rnaseq.config.comparisons.map((c) => `${c.case}||${c.control}`));
+  let added = 0;
+  for (const g of groups) {
+    if (g === controlGroup) continue;
+    const key = `${g}||${controlGroup}`;
+    if (existing.has(key)) continue;
+    existing.add(key);
+    rnaseq.config.comparisons.push({
+      name: autoComparisonName({ case: g, control: controlGroup }),
+      case: g,
+      control: controlGroup,
+      mode: "auto",
+    });
+    added += 1;
+  }
+  return added;
+}
+
+/** Generate all unique pairwise comparisons (i > j so later groups are case vs earlier control). */
+export function generateAllPairwise(): number {
+  const groups = Object.keys(rnaseq.config.groups).filter((g) => (rnaseq.config.groups[g]?.length ?? 0) > 0);
+  const existing = new SvelteSet(rnaseq.config.comparisons.map((c) => `${c.case}||${c.control}`));
+  let added = 0;
+  for (let i = 0; i < groups.length; i += 1) {
+    for (let j = i + 1; j < groups.length; j += 1) {
+      const caseG = groups[j];
+      const ctrlG = groups[i];
+      const key = `${caseG}||${ctrlG}`;
+      if (existing.has(key)) continue;
+      existing.add(key);
+      rnaseq.config.comparisons.push({
+        name: autoComparisonName({ case: caseG, control: ctrlG }),
+        case: caseG,
+        control: ctrlG,
+        mode: "auto",
+      });
+      added += 1;
+    }
+  }
+  return added;
 }
 
 /* ---------------------------------------------------------------------------
@@ -591,9 +890,22 @@ export async function startRun(steps: string[]): Promise<void> {
   rnaseq.status = "running";
   rnaseq.jobId = null;
   const auto = isAutoRunName(rnaseq.config.run_name);
+  // Figure-only re-renders (no "de" step) must reuse the active run directory so
+  // DE-dependent plots (Volcano, MA, DEG summary/dotplot/UpSet, p-value hist,
+  // DEG heatmaps) find existing DE/ tables instead of creating an empty new folder.
+  const reuseActiveRunDir = !steps.includes("de") && auto && Boolean(rnaseq.resultDir);
+  const runOutputDir = reuseActiveRunDir
+    ? parentDir(rnaseq.resultDir) || rnaseq.config.output_dir
+    : rnaseq.config.output_dir;
+  const runName = reuseActiveRunDir
+    ? baseName(rnaseq.resultDir)
+    : auto
+      ? autoRunName()
+      : rnaseq.config.run_name.trim();
   const runCfg: RnaSeqConfig = {
     ...$state.snapshot(rnaseq.config),
-    run_name: auto ? autoRunName() : rnaseq.config.run_name.trim(),
+    output_dir: runOutputDir,
+    run_name: runName,
     steps,
   };
   try {
@@ -659,16 +971,21 @@ export function selectSample(sample: string): void {
 }
 
 /**
- * Legacy step gating: everything except import/history needs a data file,
- * plots additionally need a loaded DE result.
+ * Step gating: import, history, and enrich are always accessible; design and
+ * plots require a data file (or an already-loaded result for plots/results).
+ * Plots is no longer locked behind running DE first so users can configure
+ * heatmap / PCA / volcano settings ahead of time.
  */
 export function goStep(step: StepId): boolean {
-  if (step !== "import" && step !== "history" && !rnaseq.config.data_file) {
+  if (
+    step !== "import" &&
+    step !== "history" &&
+    step !== "enrich" &&
+    step !== "results" &&
+    !rnaseq.config.data_file &&
+    !(step === "plots" && rnaseq.hasResult)
+  ) {
     pushToast("info", t("rnaseq.goImportFirst"));
-    return false;
-  }
-  if (step === "plots" && !rnaseq.hasResult) {
-    pushToast("info", t("rnaseq.plotsNeedResult"));
     return false;
   }
   rnaseq.step = step;
@@ -703,7 +1020,108 @@ async function readResultData(dir: string): Promise<boolean> {
   rnaseq.resultFiles = files;
   rnaseq.deSummary = summary ?? [];
   rnaseq.hasResult = files.length > 0 || summary !== null;
+  rnaseq.resultRevision += 1;
+  rnaseq.deTable = null;
+  rnaseq.deTablePhase = "idle";
+  rnaseq.geneExpr = null;
+  rnaseq.geneExprPhase = "idle";
+  rnaseq.inspectedGene = "";
+  rnaseq.activeComparison = rnaseq.deSummary[0]?.comparison ?? "";
   return rnaseq.hasResult;
+}
+
+/** Load full DE gene table for one comparison into Results Explorer. */
+export async function loadDeTable(comparison: string): Promise<void> {
+  const dir = currentRunDirCandidate();
+  if (!dir || !comparison) return;
+  rnaseq.activeComparison = comparison;
+  rnaseq.deTablePhase = "running";
+  try {
+    const data = await rnaseqReadDeTable(dir, comparison);
+    if (rnaseq.activeComparison === comparison) {
+      rnaseq.deTable = data;
+      rnaseq.deTablePhase = "success";
+    }
+  } catch (err) {
+    rnaseq.deTable = null;
+    rnaseq.deTablePhase = "error";
+    pushToast("error", localizedError(err));
+  }
+}
+
+/** Load per-sample expression series for one gene to display in DEG Explorer. */
+export async function inspectGeneExpression(gene: string): Promise<void> {
+  const dir = currentRunDirCandidate();
+  const sym = gene.trim();
+  if (!dir || !sym) return;
+  rnaseq.inspectedGene = sym;
+  rnaseq.geneExprPhase = "running";
+  try {
+    const data = await rnaseqReadGeneExpression(dir, [sym]);
+    if (rnaseq.inspectedGene === sym) {
+      rnaseq.geneExpr = data;
+      rnaseq.geneExprPhase = "success";
+    }
+  } catch {
+    rnaseq.geneExpr = null;
+    rnaseq.geneExprPhase = "error";
+  }
+}
+
+/** Send selected genes from DEG Explorer into overall heatmap markers or target gene plot. */
+export function sendGenesToOverallMarkers(genes: readonly string[]): void {
+  const merged = cleanGeneList([...rnaseq.config.overall_heatmap.marker_genes, ...genes]);
+  rnaseq.config.overall_heatmap.marker_genes = merged;
+  rnaseq.config.plots.additional.genes = cleanGeneList([
+    ...rnaseq.config.plots.additional.genes,
+    ...genes,
+  ]);
+  pushToast("success", t("rnaseq.genesSentToHeatmap", { count: genes.length }));
+}
+
+/** Opt-in demo gene sets (replaces old hardcoded RPE defaults). */
+export function loadDemoGeneSets(): void {
+  rnaseq.config.overall_heatmap.marker_genes = [...DEMO_MARKER_GENES];
+  rnaseq.config.plots.additional.genes = [...DEMO_MARKER_GENES.slice(0, 8)];
+  rnaseq.config.gene_clusters = Object.fromEntries(
+    Object.entries(DEMO_GENE_CLUSTERS).map(([k, v]) => [k, [...v]]),
+  );
+  if (rnaseq.config.selected_heatmaps.length === 0) {
+    rnaseq.config.selected_heatmaps.push({
+      name: "gene_clusters",
+      title: "Demo gene clusters",
+      enabled: true,
+      samples: null,
+      gene_groups: null,
+      n_clusters: null,
+      options: {
+        cluster_rows: false,
+        cluster_columns: false,
+        show_row_dend: true,
+        show_column_dend: true,
+        border: false,
+        show_row_title: false,
+        width: 4.5,
+      },
+    });
+  }
+  pushToast("success", t("rnaseq.demoGenesLoaded"));
+}
+
+/** Export a publication-ready Methods Markdown file for the current analysis. */
+export async function exportMethodsMarkdown(): Promise<void> {
+  const md = buildMethodsMarkdown(rnaseq.config, rnaseq.deSummary);
+  const target = await pickSaveFile({
+    defaultPath: "rnaseq_methods.md",
+    filters: [{ name: "Markdown", extensions: ["md"] }],
+  });
+  if (!target) return;
+  try {
+    await writeTextFileAt(target, md);
+    pushToast("success", t("rnaseq.methodsExported", { path: target }));
+  } catch (err) {
+    pushToast("error", localizedError(err));
+  }
 }
 
 /** Current run dir: explicit dir first, then output_dir + run_name. */
@@ -760,6 +1178,7 @@ export async function loadResultDir(path: string): Promise<boolean> {
   }
   rnaseq.config.output_dir = baseDir;
   rnaseq.config.run_name = runName;
+  rnaseq.outputDirIsCustom = Boolean(baseDir);
   pushToast(
     paramsLoaded ? "success" : "info",
     t(paramsLoaded ? "rnaseq.resultLoaded" : "rnaseq.resultLoadedNoParams"),
@@ -786,24 +1205,12 @@ export async function loadHistory(): Promise<void> {
   }
 }
 
-/**
- * Legacy mergeConfig cleanup: cleaned gene lists plus the Rust-default
- * fallbacks for empty marker genes / gene clusters.
- */
+/** Clean gene lists on loaded configs without injecting domain-specific defaults. */
 function cleanLoadedConfig(): void {
   const cfg = rnaseq.config;
   cfg.overall_genes = cleanGeneList(cfg.overall_genes);
   cfg.overall_heatmap.marker_genes = cleanGeneList(cfg.overall_heatmap.marker_genes);
   cfg.gene_clusters = cleanGeneClusters(cfg.gene_clusters);
-  const defaults = defaultConfigSnapshot;
-  if (defaults) {
-    if (cfg.overall_heatmap.marker_genes.length === 0) {
-      cfg.overall_heatmap.marker_genes = [...defaults.overall_heatmap.marker_genes];
-    }
-    if (Object.keys(cfg.gene_clusters).length === 0) {
-      cfg.gene_clusters = { ...defaults.gene_clusters };
-    }
-  }
 }
 
 /* ---------------------------------------------------------------------------
@@ -841,6 +1248,7 @@ export async function loadConfigFromDialog(): Promise<void> {
     const parsed = JSON.parse(text) as Record<string, unknown>;
     rnaseq.config = await rnaseqMergeConfig(parsed);
     cleanLoadedConfig();
+    rnaseq.outputDirIsCustom = Boolean(rnaseq.config.output_dir.trim());
     const input = parsed.input as Record<string, unknown> | undefined;
     const df = typeof parsed.data_file === "string" ? parsed.data_file : "";
     const cf =
@@ -866,7 +1274,18 @@ export async function pickOutputDir(): Promise<void> {
   const picked = await pickOpenDir({
     defaultPath: rnaseq.config.output_dir || undefined,
   });
-  if (picked) rnaseq.config.output_dir = picked;
+  if (picked) {
+    rnaseq.config.output_dir = picked;
+    rnaseq.outputDirIsCustom = true;
+  }
+}
+
+/** Resets output_dir back to the imported count file's parent directory. */
+export function resetOutputDirToInput(): void {
+  const inputFolder = parentDir(rnaseq.importSourcePath);
+  if (!inputFolder) return;
+  rnaseq.config.output_dir = inputFolder;
+  rnaseq.outputDirIsCustom = false;
 }
 
 /* ---------------------------------------------------------------------------
@@ -875,7 +1294,7 @@ export async function pickOutputDir(): Promise<void> {
 
 export async function checkRDependencies(): Promise<void> {
   try {
-    rnaseq.rDeps = await rCheckDependencies(RNA_SEQ_REQUIRED_PACKAGES);
+    rnaseq.rDeps = await rCheckDependencies(requiredPackagesForConfig(rnaseq.config));
   } catch {
     rnaseq.rDeps = null;
   }
@@ -896,7 +1315,7 @@ export async function installMissingPackages(): Promise<void> {
   rnaseq.installJobId = null;
   const unlisten = await onRInstallLog(appendInstallLog).catch(() => null);
   try {
-    const taskId = await rInstallPackages(RNA_SEQ_REQUIRED_PACKAGES);
+    const taskId = await rInstallPackages(requiredPackagesForConfig(rnaseq.config));
     rnaseq.installJobId = taskId;
     rnaseq.installPhase = "success";
     pushToast("success", t("rnaseq.rInstallDone"));

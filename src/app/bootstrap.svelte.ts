@@ -3,6 +3,7 @@ import {
   app,
   applyTheme,
   normalizeTheme,
+  patchSettings,
   pushToast,
   setLanguage,
   toggleLanguage,
@@ -84,6 +85,7 @@ function registerGlobalListeners(): void {
   client
     .onAlwaysOnTop((value) => {
       app.alwaysOnTop = value;
+      void patchSettings({ alwaysOnTop: value });
     })
     .catch(() => {});
   client

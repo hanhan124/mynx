@@ -252,17 +252,18 @@ Rust `SUPPORTED_EXTENSIONS` 和前端 `IMAGE_EXTENSIONS` 必须保持同步。
 
 ```text
 png, jpg, jpeg, jfif, tif, tiff, webp, bmp, gif, ico,
-tga, pnm, pbm, pgm, ppm, pam, qoi, dds, svg
+tga, pnm, pbm, pgm, ppm, pam, qoi, dds, svg, avif, heic, heif
 ```
 
-### 选项
+### 选项与输出格式
 
-- `lossless` 和 `lossy`
-- optimize level 1、2、3
-- lossy colors 和 Floyd–Steinberg dither
-- `subfolder`、`alongside`、`custom`
-- text 或 image watermark
-- 字体、字号、粗体、白色或黑色、透明度、九宫格位置、背景、logo scale
+- 目标输出格式：`png`（默认兼容旧配置）、`jpeg`、`webp`（无损/有损）、`avif`（纯 Rust）、`tiff`（LZW/Deflate/不压缩，保留 16-bit 与多页）、`pdf`（单图一页或多图合并）、`ico`（多尺寸）、`bmp`、`gif`、`qoi` 及 `original`（保持原格式仅压缩/编辑）
+- `lossless` 和 `lossy`、PNG optimize level 1/2/3、lossy colors + Floyd–Steinberg dither、JPEG/WebP/AVIF 质量滑块
+- 物理分辨率 DPI 写入（PNG `pHYs`、JPEG JFIF、TIFF Resolution、PDF 页面尺寸）与 EXIF 方向纠正/隐私剥离
+- 批量几何与色彩变换：尺寸缩放（最长边/宽/高/Fit/Fill/Exact/百分比 + 不放大小图 + 插值算法）、旋转（90°/180°/270°）、水平/垂直翻转、自动去白边（Auto-trim）、灰度、反相、透明铺底
+- `subfolder`、`alongside`、`custom`、保持源目录层级（`preserveTree`）及命名模板（`{name}`、`{index}`、`{width}x{height}`、`{format}`、`{date}`）
+- 文字或图片水印：字体、字号、粗体、黑白或自定义十六进制颜色、透明度、旋转角度、九宫格与平铺（含间距）、背景与 logo 缩放
+- 内存级实时前后分屏对比预览（`image_preview`，不写盘）与 `Ctrl+V` 剪贴板图像粘贴暂存
 - 原图不被覆盖
 
 ### 事件和输出

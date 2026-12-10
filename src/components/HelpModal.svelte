@@ -3,6 +3,7 @@
   import IconChartHistogram from "@tabler/icons-svelte/icons/chart-histogram";
   import IconDna2 from "@tabler/icons-svelte/icons/dna-2";
   import IconHome from "@tabler/icons-svelte/icons/home";
+  import IconMessageChatbot from "@tabler/icons-svelte/icons/message-chatbot";
   import IconPhoto from "@tabler/icons-svelte/icons/photo";
   import IconSettingsCog from "@tabler/icons-svelte/icons/settings-cog";
   import IconDownload from "@tabler/icons-svelte/icons/download";
@@ -16,10 +17,11 @@
   import { routeTitleKey } from "../lib/router.svelte";
   import Modal from "./Modal.svelte";
 
-  type ManualKey = "home" | "image" | "qpcr" | "rnaseq" | "charts" | "settings";
+  type ManualKey = "home" | "chat" | "image" | "qpcr" | "rnaseq" | "charts" | "settings";
 
   const pageIcons = {
     home: IconHome,
+    chat: IconMessageChatbot,
     image: IconPhoto,
     qpcr: IconChartBar,
     rnaseq: IconDna2,
@@ -31,6 +33,8 @@
 
   const key = $derived.by((): ManualKey => {
     switch (app.route) {
+      case "/chat":
+        return "chat";
       case "/image":
         return "image";
       case "/qpcr":
@@ -86,28 +90,43 @@
   const qpcrTemplate = $derived(qpcrAnalysisTemplate(app.language));
 
   async function downloadQpcrTemplate(): Promise<void> {
-    const path = await saveDialog({
-      defaultPath: app.language === "zh" ? "qPCR实验分析记录模板.md" : "qPCR-analysis-record-template.md",
-      filters: [{ name: "Markdown", extensions: ["md"] }],
-    });
-    if (!path) return;
-    await writeFileBytes(path, new TextEncoder().encode(qpcrTemplate).buffer);
-    pushToast("success", t("qpcr.templateDownloaded"));
+    try {
+      const path = await saveDialog({
+        defaultPath: app.language === "zh" ? "qPCR实验分析记录模板.md" : "qPCR-analysis-record-template.md",
+        filters: [{ name: "Markdown", extensions: ["md"] }],
+      });
+      if (!path) return;
+      await writeFileBytes(path, new TextEncoder().encode(qpcrTemplate).buffer);
+      pushToast("success", t("qpcr.templateDownloaded"));
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      pushToast("error", detail);
+    }
   }
 
   async function downloadQpcrImportTemplate(): Promise<void> {
-    const path = await saveDialog({
-      defaultPath: app.language === "zh" ? "qPCR原始数据导入模板.xlsx" : "qPCR-raw-data-import-template.xlsx",
-      filters: [{ name: "Excel 工作簿", extensions: ["xlsx"] }],
-    });
-    if (!path) return;
-    const { bytes } = await workerCreateImportTemplate();
-    await writeFileBytes(path, bytes);
-    pushToast("success", t("qpcr.importTemplateDownloaded"));
+    try {
+      const path = await saveDialog({
+        defaultPath: app.language === "zh" ? "qPCR原始数据导入模板.xlsx" : "qPCR-raw-data-import-template.xlsx",
+        filters: [
+          {
+            name: app.language === "zh" ? "Excel 工作簿" : "Excel Workbook",
+            extensions: ["xlsx"],
+          },
+        ],
+      });
+      if (!path) return;
+      const { bytes } = await workerCreateImportTemplate();
+      await writeFileBytes(path, bytes);
+      pushToast("success", t("qpcr.importTemplateDownloaded"));
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      pushToast("error", detail);
+    }
   }
 </script>
 
-<Modal bind:open={app.helpOpen} title={t("help.label")} description={intro} width={760}>
+<Modal bind:open={app.helpOpen} title={t("help.label")} description={intro} width={key === "rnaseq" ? 860 : 760}>
   <article class="help-layout mynx-help flex min-w-0 flex-col gap-5">
     <div class="flex min-w-0 items-center gap-2.5">
       <span class="mynx-help-icon flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-surface-2 text-accent">
@@ -198,6 +217,209 @@
         </ul>
       </section>
     </div>
+
+    {#if key === "rnaseq"}
+      <section class="flex min-w-0 flex-col gap-3 border-t border-border pt-4">
+        <div>
+          <h3 class="text-body font-semibold text-text">{t("help.rnaseq.regimesTitle")}</h3>
+          <p class="mt-1 text-callout leading-relaxed text-text-secondary">
+            {t("help.rnaseq.regimesIntro")}
+          </p>
+        </div>
+
+        <!-- 3-Regime Comparison Matrix -->
+        <div class="mynx-help-table max-w-full overflow-auto rounded-md border border-border">
+          <table class="w-full min-w-[600px] border-separate border-spacing-0 text-left text-footnote">
+            <caption class="sr-only">{t("help.rnaseq.regimesTitle")}</caption>
+            <thead class="bg-surface-2 text-text-secondary">
+              <tr>
+                <th scope="col" class="border-b border-r border-border px-2.5 py-2 font-semibold">{t("help.rnaseq.tblRegime")}</th>
+                <th scope="col" class="border-b border-r border-border px-2.5 py-2 font-semibold">{t("help.rnaseq.tblCondition")}</th>
+                <th scope="col" class="border-b border-r border-border px-2.5 py-2 font-semibold">{t("help.rnaseq.tblEngine")}</th>
+                <th scope="col" class="border-b border-r border-border px-2.5 py-2 font-semibold">{t("help.rnaseq.tblUiParams")}</th>
+                <th scope="col" class="border-b border-border px-2.5 py-2 font-semibold">{t("help.rnaseq.tblPlots")}</th>
+              </tr>
+            </thead>
+            <tbody class="align-top text-text-secondary">
+              <tr>
+                <td class="border-b border-r border-border px-2.5 py-2 font-semibold text-success">{t("help.rnaseq.regRepName")}</td>
+                <td class="border-b border-r border-border px-2.5 py-2">{t("help.rnaseq.regRepCond")}</td>
+                <td class="border-b border-r border-border px-2.5 py-2">{t("help.rnaseq.regRepEngine")}</td>
+                <td class="border-b border-r border-border px-2.5 py-2">{t("help.rnaseq.regRepParams")}</td>
+                <td class="border-b border-border px-2.5 py-2">{t("help.rnaseq.regRepPlots")}</td>
+              </tr>
+              <tr>
+                <td class="border-b border-r border-border px-2.5 py-2 font-semibold text-warning">{t("help.rnaseq.regNoRepName")}</td>
+                <td class="border-b border-r border-border px-2.5 py-2">{t("help.rnaseq.regNoRepCond")}</td>
+                <td class="border-b border-r border-border px-2.5 py-2">{t("help.rnaseq.regNoRepEngine")}</td>
+                <td class="border-b border-r border-border px-2.5 py-2">{t("help.rnaseq.regNoRepParams")}</td>
+                <td class="border-b border-border px-2.5 py-2">{t("help.rnaseq.regNoRepPlots")}</td>
+              </tr>
+              <tr>
+                <td class="border-r border-border px-2.5 py-2 font-semibold text-accent">{t("help.rnaseq.regMixName")}</td>
+                <td class="border-r border-border px-2.5 py-2">{t("help.rnaseq.regMixCond")}</td>
+                <td class="border-r border-border px-2.5 py-2">{t("help.rnaseq.regMixEngine")}</td>
+                <td class="border-r border-border px-2.5 py-2">{t("help.rnaseq.regMixParams")}</td>
+                <td class="px-2.5 py-2">{t("help.rnaseq.regMixPlots")}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Flowchart 1: Pure Multi-Replicate -->
+        <div class="rnaseq-flow-card rnaseq-flow-rep rounded-lg border border-border bg-surface-2/40 p-3">
+          <div class="mb-2.5 flex flex-wrap items-center gap-2">
+            <span class="mynx-badge mynx-badge-success">{t("help.rnaseq.flowRepBadge")}</span>
+            <h4 class="text-callout font-semibold text-text">{t("help.rnaseq.flowRepTitle")}</h4>
+          </div>
+          <div class="rnaseq-fc">
+            <div class="rnaseq-fc-node">
+              <span class="rnaseq-fc-step">1</span>
+              <div class="rnaseq-fc-body">
+                <div class="rnaseq-fc-title">{t("help.rnaseq.flowRepS1Title")}</div>
+                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowRepS1Desc")}</div>
+              </div>
+            </div>
+            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
+            <div class="rnaseq-fc-node">
+              <span class="rnaseq-fc-step">2</span>
+              <div class="rnaseq-fc-body">
+                <div class="rnaseq-fc-title">{t("help.rnaseq.flowRepS2Title")}</div>
+                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowRepS2Desc")}</div>
+              </div>
+            </div>
+            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
+            <div class="rnaseq-fc-split">
+              <div class="rnaseq-fc-branch">
+                <div class="rnaseq-fc-branch-tag text-accent">Option A · DESeq2</div>
+                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowRepBranchA")}</div>
+              </div>
+              <div class="rnaseq-fc-branch">
+                <div class="rnaseq-fc-branch-tag text-accent">Option B · edgeR QLF</div>
+                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowRepBranchB")}</div>
+              </div>
+            </div>
+            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
+            <div class="rnaseq-fc-node">
+              <span class="rnaseq-fc-step">4</span>
+              <div class="rnaseq-fc-body">
+                <div class="rnaseq-fc-title">{t("help.rnaseq.flowRepS4Title")}</div>
+                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowRepS4Desc")}</div>
+              </div>
+            </div>
+            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
+            <div class="rnaseq-fc-node rnaseq-fc-node-accent">
+              <span class="rnaseq-fc-step">5</span>
+              <div class="rnaseq-fc-body">
+                <div class="rnaseq-fc-title">{t("help.rnaseq.flowRepS5Title")}</div>
+                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowRepS5Desc")}</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Flowchart 2: Pure Single-Replicate -->
+        <div class="rnaseq-flow-card rnaseq-flow-norep rounded-lg border border-border bg-surface-2/40 p-3">
+          <div class="mb-2.5 flex flex-wrap items-center gap-2">
+            <span class="mynx-badge mynx-badge-queued">{t("help.rnaseq.flowNoRepBadge")}</span>
+            <h4 class="text-callout font-semibold text-text">{t("help.rnaseq.flowNoRepTitle")}</h4>
+          </div>
+          <div class="rnaseq-fc">
+            <div class="rnaseq-fc-node">
+              <span class="rnaseq-fc-step">1</span>
+              <div class="rnaseq-fc-body">
+                <div class="rnaseq-fc-title">{t("help.rnaseq.flowNoRepS1Title")}</div>
+                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowNoRepS1Desc")}</div>
+              </div>
+            </div>
+            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
+            <div class="rnaseq-fc-node">
+              <span class="rnaseq-fc-step">2</span>
+              <div class="rnaseq-fc-body">
+                <div class="rnaseq-fc-title">{t("help.rnaseq.flowNoRepS2Title")}</div>
+                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowNoRepS2Desc")}</div>
+              </div>
+            </div>
+            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
+            <div class="rnaseq-fc-node rnaseq-fc-node-warn">
+              <span class="rnaseq-fc-step">3</span>
+              <div class="rnaseq-fc-body">
+                <div class="rnaseq-fc-title">{t("help.rnaseq.flowNoRepS3Title")}</div>
+                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowNoRepS3Desc")}</div>
+              </div>
+            </div>
+            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
+            <div class="rnaseq-fc-node">
+              <span class="rnaseq-fc-step">4</span>
+              <div class="rnaseq-fc-body">
+                <div class="rnaseq-fc-title">{t("help.rnaseq.flowNoRepS4Title")}</div>
+                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowNoRepS4Desc")}</div>
+              </div>
+            </div>
+            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
+            <div class="rnaseq-fc-node">
+              <span class="rnaseq-fc-step">5</span>
+              <div class="rnaseq-fc-body">
+                <div class="rnaseq-fc-title">{t("help.rnaseq.flowNoRepS5Title")}</div>
+                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowNoRepS5Desc")}</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Flowchart 3: Mixed Replicate + Single-Replicate -->
+        <div class="rnaseq-flow-card rnaseq-flow-mixed rounded-lg border border-border bg-surface-2/40 p-3">
+          <div class="mb-2.5 flex flex-wrap items-center gap-2">
+            <span class="mynx-badge mynx-badge-running">{t("help.rnaseq.flowMixBadge")}</span>
+            <h4 class="text-callout font-semibold text-text">{t("help.rnaseq.flowMixTitle")}</h4>
+          </div>
+          <div class="rnaseq-fc">
+            <div class="rnaseq-fc-node">
+              <span class="rnaseq-fc-step">1</span>
+              <div class="rnaseq-fc-body">
+                <div class="rnaseq-fc-title">{t("help.rnaseq.flowMixS1Title")}</div>
+                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowMixS1Desc")}</div>
+              </div>
+            </div>
+            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
+            <div class="rnaseq-fc-node rnaseq-fc-node-accent">
+              <span class="rnaseq-fc-step">2</span>
+              <div class="rnaseq-fc-body">
+                <div class="rnaseq-fc-title">{t("help.rnaseq.flowMixS2Title")}</div>
+                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowMixS2Desc")}</div>
+              </div>
+            </div>
+            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
+            <div class="rnaseq-fc-split">
+              <div class="rnaseq-fc-branch rnaseq-fc-branch-rep">
+                <div class="rnaseq-fc-branch-tag text-success">{t("help.rnaseq.flowMixLeftTag")}</div>
+                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowMixLeftDesc")}</div>
+              </div>
+              <div class="rnaseq-fc-branch rnaseq-fc-branch-norep">
+                <div class="rnaseq-fc-branch-tag text-warning">{t("help.rnaseq.flowMixRightTag")}</div>
+                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowMixRightDesc")}</div>
+              </div>
+            </div>
+            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
+            <div class="rnaseq-fc-node">
+              <span class="rnaseq-fc-step">4</span>
+              <div class="rnaseq-fc-body">
+                <div class="rnaseq-fc-title">{t("help.rnaseq.flowMixS4Title")}</div>
+                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowMixS4Desc")}</div>
+              </div>
+            </div>
+            <div class="rnaseq-fc-arrow" aria-hidden="true">↓</div>
+            <div class="rnaseq-fc-node">
+              <span class="rnaseq-fc-step">5</span>
+              <div class="rnaseq-fc-body">
+                <div class="rnaseq-fc-title">{t("help.rnaseq.flowMixS5Title")}</div>
+                <div class="rnaseq-fc-desc">{t("help.rnaseq.flowMixS5Desc")}</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    {/if}
 
     {#if key === "qpcr"}
       <section class="flex min-w-0 flex-col gap-2 border-t border-border pt-4">
@@ -359,5 +581,108 @@
 
   :global(html[data-ui-style]) .help-flow-step:not(:last-child)::before {
     background: var(--color-separator);
+  }
+
+  .rnaseq-fc {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+
+  .rnaseq-fc-node {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.625rem;
+    padding: 0.5rem 0.65rem;
+    border-radius: 0.5rem;
+    border: 1px solid var(--color-border);
+    background: var(--color-surface);
+  }
+
+  .rnaseq-fc-node-accent {
+    border-color: color-mix(in srgb, var(--color-accent) 45%, var(--color-border));
+    background: color-mix(in srgb, var(--color-accent) 6%, var(--color-surface));
+  }
+
+  .rnaseq-fc-node-warn {
+    border-color: color-mix(in srgb, var(--color-warning) 45%, var(--color-border));
+    background: color-mix(in srgb, var(--color-warning) 7%, var(--color-surface));
+  }
+
+  .rnaseq-fc-step {
+    display: inline-grid;
+    place-items: center;
+    width: 1.35rem;
+    height: 1.35rem;
+    flex-shrink: 0;
+    border-radius: 9999px;
+    background: var(--color-surface-2);
+    border: 1px solid var(--color-border);
+    color: var(--color-text);
+    font-size: 11px;
+    font-weight: 600;
+    margin-top: 0.08rem;
+  }
+
+  .rnaseq-fc-body {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .rnaseq-fc-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--color-text);
+    line-height: 1.4;
+  }
+
+  .rnaseq-fc-desc {
+    margin-top: 0.15rem;
+    font-size: 12px;
+    color: var(--color-text-secondary);
+    line-height: 1.5;
+  }
+
+  .rnaseq-fc-arrow {
+    align-self: center;
+    color: var(--color-text-secondary);
+    font-size: 12px;
+    line-height: 1;
+    user-select: none;
+  }
+
+  .rnaseq-fc-split {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.5rem;
+  }
+
+  @container help (inline-size >= 36rem) {
+    .rnaseq-fc-split {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  .rnaseq-fc-branch {
+    padding: 0.55rem 0.65rem;
+    border-radius: 0.5rem;
+    border: 1px dashed var(--color-border);
+    background: var(--color-surface);
+  }
+
+  .rnaseq-fc-branch-rep {
+    border-color: color-mix(in srgb, var(--color-success) 55%, var(--color-border));
+    background: color-mix(in srgb, var(--color-success) 6%, var(--color-surface));
+  }
+
+  .rnaseq-fc-branch-norep {
+    border-color: color-mix(in srgb, var(--color-warning) 55%, var(--color-border));
+    background: color-mix(in srgb, var(--color-warning) 6%, var(--color-surface));
+  }
+
+  .rnaseq-fc-branch-tag {
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.35;
   }
 </style>

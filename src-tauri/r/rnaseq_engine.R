@@ -66,26 +66,30 @@ config_from_json <- function(path) {
     if (!is.null(nm)) names(out) <- nm
     out[nzchar(out)]
   }
-  named_list_vec <- function(l) {                  # {簇名: [基因...]} → list(簇名 = c(...))
-    if (is.null(l) || !is.list(l) || !length(l)) return(NULL)
+  named_list_vec <- function(l, allow_empty = FALSE) {  # {簇名: [基因...]} → list(簇名 = c(...))
+    if (is.null(l) || !is.list(l)) return(NULL)
+    if (!length(l)) return(if (allow_empty) list() else NULL)
     l <- as.list(l)
     l <- l[vapply(l, function(z) length(unlist(z, use.names = FALSE)) > 0, logical(1))]
-    if (!length(l)) return(NULL)
+    if (!length(l)) return(if (allow_empty) list() else NULL)
     lapply(l, function(z) as.character(unlist(z, use.names = FALSE)))
   }
-  list_of_jobs <- function(v) {                    # [job, ...] → list(job, ...)
-    if (is.null(v) || !length(v) || !is.list(v)) return(NULL)
+  list_of_jobs <- function(v, allow_empty = FALSE) {    # [job, ...] → list(job, ...)
+    if (is.null(v) || !is.list(v)) return(NULL)
+    if (!length(v)) return(if (allow_empty) list() else NULL)
     jobs <- unname(v)
     if (!all(vapply(jobs, is.list, logical(1)))) jobs <- list(v)   # 单个 job 对象
     if (!all(vapply(jobs, is.list, logical(1)))) return(NULL)
     jobs
   }
+  has_key <- function(nm) nm %in% names(x)
   cfg <- list(
     output_dir        = x$output_dir,
     steps             = vec(x$steps),
     sample_labels     = named_chr(x$sample_labels),
-    overall_genes     = vec(x$overall_genes),
-    gene_clusters     = named_list_vec(x$gene_clusters),
+    group_labels      = named_chr(x$group_labels),
+    overall_genes     = if (has_key("overall_genes")) vec(x$overall_genes) else NULL,
+    gene_clusters     = if (has_key("gene_clusters")) named_list_vec(x$gene_clusters, allow_empty = TRUE) else NULL,
     input             = x$input,
     groups            = named_list_vec(x$groups),
     batch             = named_list_vec(x$batch),
@@ -93,7 +97,7 @@ config_from_json <- function(path) {
     comparisons       = list_of_jobs(x$comparisons),
     heatmap           = x$heatmap,
     overall_heatmap   = x$overall_heatmap,
-    selected_heatmaps = list_of_jobs(x$selected_heatmaps),
+    selected_heatmaps = if (has_key("selected_heatmaps")) list_of_jobs(x$selected_heatmaps, allow_empty = TRUE) else NULL,
     plots             = x$plots
   )
   cfg[vapply(cfg, is.null, logical(1))] <- NULL
@@ -101,7 +105,7 @@ config_from_json <- function(path) {
 }
 
 merge_ui_config <- function(CONFIG, ui) {
-  replace_keys <- c("output_dir", "steps", "sample_labels", "overall_genes",
+  replace_keys <- c("output_dir", "steps", "sample_labels", "group_labels", "overall_genes",
                     "gene_clusters", "groups", "batch", "comparisons", "selected_heatmaps")
   merge_keys  <- c("input", "de", "heatmap", "overall_heatmap")
   for (nm in intersect(replace_keys, names(ui))) CONFIG[[nm]] <- ui[[nm]]
@@ -109,14 +113,23 @@ merge_ui_config <- function(CONFIG, ui) {
     if (is.null(CONFIG[[nm]])) CONFIG[[nm]] <- list()
     CONFIG[[nm]] <- modifyList(CONFIG[[nm]], ui[[nm]])
   }
+  # 显式传入空数组 marker_genes = [] 时不回落到参考脚本的默认 RPE 基因
+  if (!is.null(ui$overall_heatmap) && "marker_genes" %in% names(ui$overall_heatmap) &&
+      length(ui$overall_heatmap$marker_genes) == 0) {
+    CONFIG$overall_heatmap$marker_genes <- character(0)
+  }
   if (!is.null(ui$plots)) {                        # pca 任务列表整体替换,不与默认按名合并
     p <- ui$plots; pca <- p$pca; p$pca <- NULL
     CONFIG$plots <- if (is.null(CONFIG$plots)) list() else CONFIG$plots
     CONFIG$plots <- modifyList(CONFIG$plots, p)
     if (!is.null(pca)) CONFIG$plots$pca <- pca
+    if (!is.null(p$additional) && "genes" %in% names(p$additional) && length(p$additional$genes) == 0) {
+      CONFIG$plots$additional$genes <- character(0)
+    }
   }
   # 两类基因列表映射到对应的图(与参考脚本 CONFIG 的引用方式一致)
   if (!is.null(ui$overall_genes) &&
+      !(!is.null(ui$overall_heatmap) && "marker_genes" %in% names(ui$overall_heatmap)) &&
       (is.null(CONFIG$overall_heatmap$marker_genes) || !length(CONFIG$overall_heatmap$marker_genes)))
     CONFIG$overall_heatmap$marker_genes <- ui$overall_genes
   if (!is.null(ui$gene_clusters)) {
@@ -376,7 +389,9 @@ CONFIG <- list(
       ma = TRUE, sample_distance = TRUE, mds = TRUE,
       library_size = TRUE, expression_distribution = TRUE,
       deg_summary = TRUE, deg_dotplot = TRUE, gene_expression = TRUE,
-      upset = TRUE, deg_matrix = TRUE, inferential_annotations = FALSE,
+      upset = TRUE, deg_matrix = TRUE,
+      pca_scree = TRUE, dispersion = TRUE, pvalue_histogram = TRUE,
+      inferential_annotations = FALSE,
       top_n = 15, label_top = 10, genes = overall_genes,
       width_mm = 89, height_mm = 70
     )
@@ -597,6 +612,17 @@ de_deseq2 <- function(counts, grp, batch, de) {
   if (!identical(de$shrink, "none")) out$log2FC_unshrunk <- lfc_raw
   attr(out, "norm") <- DESeq2::counts(dds, normalized = TRUE)
   attr(out, "norm_label") <- "mean_normalized_count"
+  attr(out, "disp_df") <- tryCatch({
+    mc <- SummarizedExperiment::mcols(dds)
+    data.frame(
+      engine   = "deseq2",
+      x        = rowMeans(DESeq2::counts(dds, normalized = TRUE)),
+      gene_est = as.numeric(mc$dispGeneEst),
+      fitted   = as.numeric(mc$dispFit),
+      final    = as.numeric(DESeq2::dispersions(dds)),
+      stringsAsFactors = FALSE
+    )
+  }, error = function(e) NULL)
   out
 }
 
@@ -615,6 +641,16 @@ de_edger_qlf <- function(counts, grp, batch, de) {
                     pvalue = tt$PValue, padj = tt$FDR, stringsAsFactors = FALSE)
   attr(out, "norm") <- edgeR::cpm(y)
   attr(out, "norm_label") <- "mean_cpm"
+  attr(out, "disp_df") <- tryCatch({
+    data.frame(
+      engine  = "edger",
+      x       = as.numeric(y$AveLogCPM),
+      tagwise = sqrt(as.numeric(y$tagwise.dispersion)),
+      trended = sqrt(as.numeric(y$trended.dispersion)),
+      common  = sqrt(rep(as.numeric(y$common.dispersion)[1], nrow(y))),
+      stringsAsFactors = FALSE
+    )
+  }, error = function(e) NULL)
   out
 }
 
@@ -631,6 +667,16 @@ de_edger_noreplicate <- function(counts, grp, de) {
                     pvalue = tt$PValue, padj = tt$FDR, stringsAsFactors = FALSE)
   attr(out, "norm") <- edgeR::cpm(y)
   attr(out, "norm_label") <- "mean_cpm"
+  attr(out, "disp_df") <- tryCatch({
+    data.frame(
+      engine  = "edger",
+      x       = as.numeric(y$AveLogCPM),
+      tagwise = sqrt(as.numeric(y$tagwise.dispersion)),
+      trended = sqrt(as.numeric(y$trended.dispersion)),
+      common  = sqrt(rep(as.numeric(y$common.dispersion)[1], nrow(y))),
+      stringsAsFactors = FALSE
+    )
+  }, error = function(e) NULL)
   out
 }
 
@@ -685,17 +731,18 @@ run_comparison <- function(cmp, counts, st, cfg) {
   }
 
   # 加各组表达均值(DESeq2: 标准化计数; edgeR: CPM,两者不可直接互比)
-  nm <- attr(res, "norm"); lab <- attr(res, "norm_label")
+  nm <- attr(res, "norm"); lab <- attr(res, "norm_label"); disp_df <- attr(res, "disp_df")
   ix <- match(res$gene, rownames(nm))
   res[[paste0(lab, "_", cmp$control)]] <- rowMeans(nm[ix, s_ctrl, drop = FALSE])
   res[[paste0(lab, "_", cmp$case)]]    <- rowMeans(nm[ix, s_case, drop = FALSE])
   res$regulation <- classify_regulation(res$padj, res$log2FC, de$padj, de$log2fc)
   res <- res[order(res$padj, res$pvalue, na.last = TRUE), ]
-  attr(res, "norm") <- NULL; attr(res, "norm_label") <- NULL
+  attr(res, "norm") <- NULL; attr(res, "norm_label") <- NULL; attr(res, "disp_df") <- NULL
 
   tab <- table(factor(res$regulation, levels = c("Up", "Down", "NS")))
   msg("   tested ", nrow(res), " genes; Up=", tab[["Up"]], " Down=", tab[["Down"]])
   list(result = res,
+       disp_df = if (identical(mode, "replicate")) disp_df else NULL,
        summary = data.frame(comparison = cmp$name, case = cmp$case, control = cmp$control,
                             n_case = length(s_case), n_control = length(s_ctrl), path = mode,
                             method = method_used, genes_tested = nrow(res),
@@ -712,6 +759,9 @@ run_all_comparisons <- function(cfg, counts, st, out_dir) {
   sums <- lapply(cmps, function(cmp) {
     r <- run_comparison(cmp, counts, st, cfg)
     write_table(r$result, file.path(de_dir, paste0("DE_", cmp$name, ".csv")))
+    if (!is.null(r$disp_df) && nrow(r$disp_df) > 0) {
+      write_table(r$disp_df, file.path(de_dir, paste0("dispersion_", cmp$name, ".csv")))
+    }
     r$summary
   })
   sums <- do.call(rbind, sums)
@@ -1233,7 +1283,11 @@ run_selected_heatmaps <- function(cfg, st, expr, out_dir) {
     if (identical(job$enabled, FALSE)) next
     msg("== selected heatmap: ", job$name)
     opts <- job_options(cfg, job)
-    gs <- resolve_gene_spec(job, rownames(expr))
+    gs <- tryCatch(resolve_gene_spec(job, rownames(expr)), error = function(e) {
+      warn(conditionMessage(e), "; skipped")
+      NULL
+    })
+    if (is.null(gs) || !nrow(gs)) next
     sub <- st[select_samples(job$samples, st), , drop = FALSE]   # 样本顺序 = samples 里的顺序(默认 groups 顺序)
     grouped <- any(!is.na(gs$group))
     if (grouped) { gs$group[is.na(gs$group)] <- "Other"; gs <- gs[order(match(gs$group, unique(gs$group))), ] }
@@ -1341,10 +1395,11 @@ save_plot <- function(p, file_base, plots, width_mm, height_mm, square = FALSE) 
 # 第五部分(附):QC 与描述性图
 #   这些图只用于样本/结果检查,不改变 DE 统计结果。每个开关对应一个实际输出。
 # =============================================================================
-additional_plot <- function(p, cfg, out_dir, subdir, name, a, square = FALSE) {
+additional_plot <- function(p, cfg, out_dir, subdir, name, a, square = FALSE, height_mm = NULL) {
   dir <- ensure_dir(out_dir, subdir)
   save_plot(p, file.path(dir, name), cfg$plots,
-            nz(a$width_mm, 89), nz(a$height_mm, 70), square = square)
+            nz(a$width_mm, 89), if (is.null(height_mm)) nz(a$height_mm, 70) else height_mm,
+            square = square)
 }
 
 additional_on <- function(a, key) isTRUE(a[[key]])
@@ -1354,27 +1409,49 @@ run_additional_plots <- function(cfg, counts, st, expr, out_dir) {
   if (is.null(a) || !isTRUE(a$enabled)) return(invisible(NULL))
   samples <- st$sample
   groups <- as.character(st$group)
+  group_levels <- levels(st$group)
   labels <- map_labels(samples, resolve_labels(NULL, cfg))
   fam <- nz(cfg$plots$font_family, "Arial")
   bs <- nz(cfg$plots$base_size, 7)
-  pal <- palette_colors(nz(cfg$plots$group_palette, "npg"), max(3, length(unique(groups))))
-  group_cols <- setNames(pal[seq_along(unique(groups))], unique(groups))
+  npg <- palette_colors("npg", 10)
+  pal <- palette_colors(nz(cfg$plots$group_palette, "npg"), max(3, length(group_levels)))
+  group_cols <- setNames(pal[seq_along(group_levels)], group_levels)
+  has_rep_groups <- max(as.integer(table(groups))) >= 2L
   w <- nz(a$width_mm, 89); h <- nz(a$height_mm, 70)
 
+  ptheme <- ggplot2::theme_bw(base_size = bs, base_family = fam) +
+    ggplot2::theme(
+      legend.position = "right",
+      legend.key = ggplot2::element_blank(),
+      legend.title = ggplot2::element_text(face = "bold"),
+      panel.grid.minor = ggplot2::element_blank(),
+      panel.grid.major = ggplot2::element_line(color = "grey88", linewidth = 0.25),
+      panel.border = ggplot2::element_rect(color = "grey25", fill = NA, linewidth = 0.35),
+      axis.ticks = ggplot2::element_line(color = "grey25", linewidth = 0.25),
+      plot.title = ggplot2::element_text(face = "bold", size = ggplot2::rel(1.08), margin = ggplot2::margin(b = 5)),
+      plot.subtitle = ggplot2::element_text(color = "grey35", margin = ggplot2::margin(b = 4))
+    )
+
   # 文库大小与检测基因数
-  lib <- data.frame(sample = samples, label = labels, group = groups,
+  lib <- data.frame(sample = samples, label = factor(labels, levels = labels),
+                    group = factor(groups, levels = group_levels),
                     library_size = colSums(counts[, samples, drop = FALSE]),
                     detected_genes = colSums(counts[, samples, drop = FALSE] > 0),
                     stringsAsFactors = FALSE)
   write_table(lib, file.path(ensure_dir(out_dir, "QC"), "library_size.csv"))
   if (additional_on(a, "library_size")) {
-    p <- ggplot2::ggplot(lib, ggplot2::aes(x = stats::reorder(label, library_size), y = library_size, fill = group)) +
-      ggplot2::geom_col(width = 0.72) + ggplot2::coord_flip() +
-      ggplot2::scale_fill_manual(values = group_cols, drop = FALSE) +
-      ggplot2::labs(title = "Library size", x = NULL, y = "Raw counts", fill = "Group") +
-      ggplot2::theme_bw(base_size = bs, base_family = fam)
+    p <- ggplot2::ggplot(lib, ggplot2::aes(x = label, y = library_size / 1e6, fill = group)) +
+      ggplot2::geom_col(width = 0.7, color = "grey25", linewidth = 0.25) +
+      ggplot2::scale_fill_manual(values = group_cols, labels = map_labels(group_levels, cfg$group_labels), drop = FALSE) +
+      ggplot2::labs(title = "Library size", x = NULL, y = "Total counts (millions)", fill = "Group") +
+      ptheme +
+      ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 45, hjust = 1))
     additional_plot(p, cfg, out_dir, "QC", "QC_library_size", a)
   }
+
+  # 读 DE_summary.csv，用于推断路径(有重复 / 无重复)和单比较阈值
+  sf <- file.path(out_dir, "DE", "DE_summary.csv")
+  summ_df <- if (file.exists(sf)) utils::read.csv(sf, check.names = FALSE, stringsAsFactors = FALSE) else NULL
 
   # 表达分布、样本距离、MDS/目标基因图需要表达矩阵
   need_expr <- additional_on(a, "expression_distribution") || additional_on(a, "sample_distance") ||
@@ -1384,59 +1461,54 @@ run_additional_plots <- function(cfg, counts, st, expr, out_dir) {
     expr <- expr[, samples, drop = FALSE]
     if (additional_on(a, "expression_distribution")) {
       ed <- data.frame(expression = as.vector(as.matrix(expr)),
-                       sample = rep(labels, each = nrow(expr)),
-                       group = rep(groups, each = nrow(expr)), stringsAsFactors = FALSE)
-      p <- ggplot2::ggplot(ed, ggplot2::aes(x = stats::reorder(sample, expression, FUN = median), y = expression, fill = group)) +
-        ggplot2::geom_boxplot(outlier.size = 0.15, width = 0.72) + ggplot2::coord_flip() +
-        ggplot2::scale_fill_manual(values = group_cols, drop = FALSE) +
+                       sample = factor(rep(labels, each = nrow(expr)), levels = labels),
+                       group = factor(rep(groups, each = nrow(expr)), levels = group_levels),
+                       stringsAsFactors = FALSE)
+      p <- ggplot2::ggplot(ed, ggplot2::aes(x = sample, y = expression, fill = group)) +
+        ggplot2::geom_violin(scale = "width", trim = TRUE, alpha = 0.55, color = "grey35", linewidth = 0.25) +
+        ggplot2::geom_boxplot(width = 0.16, outlier.shape = NA, fill = "white", color = "grey25", linewidth = 0.25) +
+        ggplot2::scale_fill_manual(values = group_cols, labels = map_labels(group_levels, cfg$group_labels), drop = FALSE) +
         ggplot2::labs(title = "Expression distribution", x = NULL, y = "Transformed expression", fill = "Group") +
-        ggplot2::theme_bw(base_size = bs, base_family = fam)
+        ptheme +
+        ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 45, hjust = 1))
       additional_plot(p, cfg, out_dir, "QC", "QC_expression_distribution", a)
     }
     if (additional_on(a, "sample_distance") && ncol(expr) >= 2) {
       d <- as.matrix(stats::dist(t(expr)))
       dd <- expand.grid(x = labels, y = labels, stringsAsFactors = FALSE)
+      dd$x <- factor(dd$x, levels = labels)
+      dd$y <- factor(dd$y, levels = rev(labels))
       dd$distance <- as.vector(d)
       p <- ggplot2::ggplot(dd, ggplot2::aes(x = x, y = y, fill = distance)) +
-        ggplot2::geom_tile() + ggplot2::scale_fill_viridis_c(name = "Distance") +
-        ggplot2::coord_fixed() + ggplot2::labs(title = "Sample distance", x = NULL, y = NULL) +
-        ggplot2::theme_bw(base_size = bs, base_family = fam) +
+        ggplot2::geom_tile() +
+        ggplot2::scale_fill_viridis_c(option = "magma", name = "Distance") +
+        ggplot2::coord_fixed() +
+        ggplot2::labs(title = "Sample distance", x = NULL, y = NULL) +
+        ptheme +
         ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 45, hjust = 1))
       additional_plot(p, cfg, out_dir, "QC", "QC_sample_distance", a, square = TRUE)
     }
     if (additional_on(a, "mds") && ncol(expr) >= 3) {
       md <- stats::cmdscale(stats::dist(t(expr)), k = 2, eig = TRUE)
       md_df <- data.frame(MDS1 = md$points[, 1], MDS2 = md$points[, 2],
-                          sample = labels, group = groups, stringsAsFactors = FALSE)
-      p <- ggplot2::ggplot(md_df, ggplot2::aes(MDS1, MDS2, color = group, label = sample)) +
+                          sample = labels, group = factor(groups, levels = group_levels),
+                          stringsAsFactors = FALSE)
+      p <- ggplot2::ggplot(md_df, ggplot2::aes(MDS1, MDS2, color = group)) +
         ggplot2::geom_hline(yintercept = 0, linetype = "dashed", linewidth = 0.2, color = "grey65") +
         ggplot2::geom_vline(xintercept = 0, linetype = "dashed", linewidth = 0.2, color = "grey65") +
         ggplot2::geom_point(size = 2.2) +
-        ggplot2::scale_color_manual(values = group_cols, drop = FALSE) +
-        ggplot2::labs(title = "MDS", x = "Dimension 1", y = "Dimension 2", color = "Group") +
-        ggplot2::theme_bw(base_size = bs, base_family = fam)
+        do.call(ggrepel::geom_text_repel,
+                c(list(mapping = ggplot2::aes(label = sample), color = "black", size = pt2mm(bs - 1),
+                       family = fam, show.legend = FALSE, max.overlaps = Inf,
+                       segment.size = 0.2, box.padding = 0.35), label_halo(cfg))) +
+        ggplot2::scale_color_manual(values = group_cols, labels = map_labels(group_levels, cfg$group_labels), drop = FALSE) +
+        ggplot2::labs(title = "Multidimensional scaling", x = "MDS1", y = "MDS2", color = "Group") +
+        ptheme +
+        ggplot2::coord_cartesian(clip = "off")
       additional_plot(p, cfg, out_dir, "PCA", "MDS", a, square = TRUE)
       write_table(md_df, file.path(ensure_dir(out_dir, "PCA"), "MDS_coordinates.csv"))
     } else if (additional_on(a, "mds")) {
       warn("MDS needs at least 3 samples; skipped")
-    }
-    if (additional_on(a, "gene_expression")) {
-      genes <- unique(trimws(as.character(unlist(nz(a$genes, character())))))
-      genes <- genes[nzchar(genes) & genes %in% rownames(expr)]
-      if (length(genes)) {
-        ge <- data.frame(gene = rep(genes, each = length(samples)), expression = as.vector(t(expr[genes, samples, drop = FALSE])),
-                         sample = rep(labels, times = length(genes)), group = rep(groups, times = length(genes)),
-                         stringsAsFactors = FALSE)
-        p <- ggplot2::ggplot(ge, ggplot2::aes(x = sample, y = expression, color = group)) +
-          ggplot2::geom_point(position = ggplot2::position_jitter(width = 0.12, height = 0), size = 1.8) +
-          ggplot2::facet_wrap(~gene, scales = "free_y") +
-          ggplot2::scale_color_manual(values = group_cols, drop = FALSE) +
-          ggplot2::labs(title = "Target gene expression", x = NULL, y = "Transformed expression", color = "Group") +
-          ggplot2::theme_bw(base_size = bs, base_family = fam) +
-          ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 45, hjust = 1))
-        additional_plot(p, cfg, out_dir, "expression", "gene_expression", a)
-        write_table(ge, file.path(ensure_dir(out_dir, "expression"), "gene_expression.csv"))
-      } else warn("No target genes found for gene expression plot; skipped")
     }
   }
 
@@ -1444,66 +1516,321 @@ run_additional_plots <- function(cfg, counts, st, expr, out_dir) {
   cmp_names <- vapply(cfg$comparisons, function(x) as.character(x$name), "")
   selected <- if (is.null(a$comparisons)) cmp_names else intersect(cmp_names, as.character(a$comparisons))
   de_tables <- list()
+  rep_cmps <- if (!is.null(summ_df) && "path" %in% names(summ_df)) summ_df$comparison[summ_df$path == "replicate"] else character()
+
   for (nm in selected) {
     f <- file.path(out_dir, "DE", paste0("DE_", nm, ".csv"))
     if (!file.exists(f)) { warn("Additional plots: DE table not found for ", nm, "; skipped"); next }
     d <- utils::read.csv(f, check.names = FALSE, stringsAsFactors = FALSE)
-    d <- d[is.finite(d$log2FC) & !is.na(d$padj), , drop = FALSE]
-    d$comparison <- nm
-    de_tables[[nm]] <- d
-    if (additional_on(a, "ma")) {
-      p <- ggplot2::ggplot(d, ggplot2::aes(ave_expr, log2FC, color = regulation)) +
-        ggplot2::geom_point(size = 0.45, alpha = 0.65) + ggplot2::geom_hline(yintercept = 0, linetype = "dashed", linewidth = 0.2) +
-        ggplot2::scale_color_manual(values = c(Up = "#C73E3A", Down = "#3C78B4", NS = "grey75"), drop = FALSE) +
-        ggplot2::labs(title = paste0("MA: ", nm), x = "Mean expression", y = "log2FC", color = NULL) +
-        ggplot2::theme_bw(base_size = bs, base_family = fam)
-      additional_plot(p, cfg, out_dir, "MA", paste0("MA_", nm), a)
+    d_valid <- d[is.finite(d$log2FC) & !is.na(d$padj), , drop = FALSE]
+    d_valid$comparison <- nm
+    de_tables[[nm]] <- d_valid
+
+    s_row <- if (!is.null(summ_df)) summ_df[summ_df$comparison == nm, , drop = FALSE] else NULL
+    lfc_cut <- if (!is.null(s_row) && nrow(s_row) == 1 && is.finite(s_row$log2fc_cutoff)) s_row$log2fc_cutoff else cfg$de$log2fc
+    is_rep_cmp <- nm %in% rep_cmps
+
+    if (additional_on(a, "ma") && nrow(d_valid)) {
+      d_valid$log10_expr <- log10(pmax(d_valid$ave_expr, 0) + 1)
+      d_valid$regulation <- factor(d_valid$regulation, levels = c("Up", "Down", "NS"))
+      d_ord <- d_valid[order(d_valid$regulation, decreasing = TRUE), ]
+      p <- ggplot2::ggplot(d_ord, ggplot2::aes(log10_expr, log2FC, color = regulation)) +
+        ggplot2::geom_point(size = 0.45, alpha = 0.7, stroke = 0) +
+        ggplot2::geom_hline(yintercept = 0, linetype = "solid", linewidth = 0.2, color = "grey55") +
+        ggplot2::geom_hline(yintercept = c(-lfc_cut, lfc_cut), linetype = "dashed", linewidth = 0.2, color = "grey45") +
+        ggplot2::scale_color_manual(values = c(Up = npg[1], Down = npg[4], NS = "grey75"), drop = FALSE) +
+        ggplot2::labs(title = paste0("MA: ", nm), x = expression(log[10]~"(Mean expression + 1)"), y = expression(log[2]~"fold change"), color = NULL) +
+        ptheme
+      additional_plot(p, cfg, out_dir, "MA", paste0("MA_", nm), a, square = TRUE)
     }
-    counts_reg <- as.data.frame(table(factor(d$regulation, levels = c("Up", "Down", "NS"))))
-    names(counts_reg) <- c("regulation", "n")
-    if (additional_on(a, "deg_summary")) {
-      p <- ggplot2::ggplot(counts_reg, ggplot2::aes(regulation, n, fill = regulation)) +
-        ggplot2::geom_col(width = 0.64) + ggplot2::scale_fill_manual(values = c(Up = "#C73E3A", Down = "#3C78B4", NS = "grey75"), drop = FALSE) +
-        ggplot2::labs(title = paste0("DEG summary: ", nm), x = NULL, y = "Genes", fill = NULL) +
-        ggplot2::theme_bw(base_size = bs, base_family = fam) + ggplot2::theme(legend.position = "none")
-      additional_plot(p, cfg, out_dir, "DEG", paste0("DEG_summary_", nm), a)
-    }
-    if (additional_on(a, "deg_dotplot")) {
+
+    if (additional_on(a, "deg_dotplot") && nrow(d_valid)) {
       top_n <- max(1, as.integer(nz(a$top_n, 15)))
-      sig <- d[d$regulation %in% c("Up", "Down"), , drop = FALSE]
+      sig <- d_valid[d_valid$regulation %in% c("Up", "Down"), , drop = FALSE]
       sig <- sig[order(sig$padj, -abs(sig$log2FC)), , drop = FALSE]
       sig <- sig[seq_len(min(top_n, nrow(sig))), , drop = FALSE]
       if (nrow(sig)) {
         sig$gene <- factor(sig$gene, levels = rev(unique(sig$gene)))
-        p <- ggplot2::ggplot(sig, ggplot2::aes(gene, -log10(padj), size = abs(log2FC), color = regulation)) +
-          ggplot2::geom_point() + ggplot2::coord_flip() +
-          ggplot2::scale_color_manual(values = c(Up = "#C73E3A", Down = "#3C78B4"), drop = FALSE) +
-          ggplot2::labs(title = paste0("Top DEGs: ", nm), x = NULL, y = "-log10 adjusted P", size = "|log2FC|", color = NULL) +
-          ggplot2::theme_bw(base_size = bs, base_family = fam)
-        additional_plot(p, cfg, out_dir, "DEG", paste0("DEG_dotplot_", nm), a)
+        sig$neglog10padj <- -log10(pmax(sig$padj, .Machine$double.xmin))
+        p <- ggplot2::ggplot(sig, ggplot2::aes(log2FC, gene, color = regulation, size = neglog10padj)) +
+          ggplot2::geom_vline(xintercept = 0, linetype = "dashed", linewidth = 0.25, color = "grey55") +
+          ggplot2::geom_point(alpha = 0.9) +
+          ggplot2::scale_color_manual(values = c(Up = npg[1], Down = npg[4]), drop = FALSE) +
+          ggplot2::scale_size_continuous(name = expression(-log[10](adj.~italic(P)))) +
+          ggplot2::labs(title = paste0("Top DEGs: ", nm), x = expression(log[2]~"fold change"), y = NULL, color = NULL) +
+          ptheme +
+          ggplot2::theme(axis.text.y = ggplot2::element_text(face = "italic"))
+        additional_plot(p, cfg, out_dir, "DEG", paste0("DEG_dotplot_", nm), a,
+                        height_mm = max(h, 45 + 3 * nrow(sig)))
+      }
+    }
+
+    # 有重复专属诊断图 1: 离散度 / BCV 诊断图
+    if (additional_on(a, "dispersion") && is_rep_cmp) {
+      df_path <- file.path(out_dir, "DE", paste0("dispersion_", nm, ".csv"))
+      if (file.exists(df_path)) {
+        dd <- utils::read.csv(df_path, check.names = FALSE, stringsAsFactors = FALSE)
+        if (nrow(dd) > 0 && identical(dd$engine[1], "deseq2")) {
+          dd <- dd[is.finite(dd$x) & dd$x > 0 & is.finite(dd$final) & dd$final > 0, , drop = FALSE]
+          if (nrow(dd) > 5) {
+            dd_est <- dd[is.finite(dd$gene_est) & dd$gene_est > 0, , drop = FALSE]
+            dd_fit <- dd[is.finite(dd$fitted) & dd$fitted > 0, , drop = FALSE]
+            dd_fit <- dd_fit[order(dd_fit$x), , drop = FALSE]
+            p <- ggplot2::ggplot() +
+              ggplot2::geom_point(data = dd_est, ggplot2::aes(x = x, y = gene_est, color = "Gene-wise"), size = 0.35, alpha = 0.35) +
+              ggplot2::geom_point(data = dd, ggplot2::aes(x = x, y = final, color = "Final (shrunk)"), size = 0.45, alpha = 0.55) +
+              ggplot2::geom_line(data = dd_fit, ggplot2::aes(x = x, y = fitted, color = "Fitted trend"), linewidth = 0.55) +
+              ggplot2::scale_x_log10() + ggplot2::scale_y_log10() +
+              ggplot2::scale_color_manual(values = c("Gene-wise" = "grey30", "Final (shrunk)" = npg[4], "Fitted trend" = npg[1]), name = NULL) +
+              ggplot2::labs(title = paste0("DESeq2 dispersion: ", nm),
+                            x = "Mean of normalized counts", y = "Dispersion") +
+              ptheme
+            additional_plot(p, cfg, out_dir, "QC", paste0("QC_dispersion_", nm), a)
+          }
+        } else if (nrow(dd) > 0 && identical(dd$engine[1], "edger")) {
+          dd <- dd[is.finite(dd$x) & is.finite(dd$tagwise), , drop = FALSE]
+          if (nrow(dd) > 5) {
+            dd_ord <- dd[order(dd$x), , drop = FALSE]
+            common_val <- dd$common[1]
+            p <- ggplot2::ggplot(dd_ord, ggplot2::aes(x = x)) +
+              ggplot2::geom_point(ggplot2::aes(y = tagwise, color = "Tagwise BCV"), size = 0.4, alpha = 0.45) +
+              ggplot2::geom_line(ggplot2::aes(y = trended, color = "Trended BCV"), linewidth = 0.6) +
+              ggplot2::geom_hline(yintercept = common_val, linetype = "dashed", linewidth = 0.5, color = npg[1]) +
+              ggplot2::scale_color_manual(values = c("Tagwise BCV" = "grey30", "Trended BCV" = npg[4]), name = NULL) +
+              ggplot2::labs(title = paste0("edgeR BCV: ", nm),
+                            subtitle = sprintf("Common BCV = %.3f (red dashed)", common_val),
+                            x = expression("Average " * log[2] * " CPM"),
+                            y = "Biological coefficient of variation (BCV)") +
+              ptheme
+            additional_plot(p, cfg, out_dir, "QC", paste0("QC_dispersion_", nm), a)
+          }
+        }
+      }
+    }
+
+    # 有重复专属诊断图 2: 原始 P 值分布直方图(检验统计模型校准度)
+    if (additional_on(a, "pvalue_histogram") && is_rep_cmp) {
+      pv <- d$pvalue[is.finite(d$pvalue) & d$pvalue >= 0 & d$pvalue <= 1]
+      if (length(pv) >= 20) {
+        p_df <- data.frame(pvalue = pv)
+        expected_null <- length(pv) / 20
+        m_txt <- if (!is.null(s_row) && nrow(s_row) == 1) as.character(s_row$method) else "Replicate DE"
+        p <- ggplot2::ggplot(p_df, ggplot2::aes(x = pvalue)) +
+          ggplot2::geom_histogram(breaks = seq(0, 1, by = 0.05), fill = npg[4], color = "white", alpha = 0.85, linewidth = 0.2) +
+          ggplot2::geom_hline(yintercept = expected_null, linetype = "dashed", color = npg[1], linewidth = 0.4) +
+          ggplot2::labs(title = paste0("P-value distribution: ", nm),
+                        subtitle = paste0(m_txt, " | dashed = uniform null"),
+                        x = "Raw P-value", y = "Number of genes") +
+          ptheme
+        additional_plot(p, cfg, out_dir, "QC", paste0("QC_pvalue_", nm), a)
       }
     }
   }
+
+  # 目标基因表达图(支持联合分面图 + 单基因独立图;有重复且开启 inferential_annotations 时叠加显著性标注)
+  if (!is.null(expr) && additional_on(a, "gene_expression")) {
+    genes <- unique(trimws(as.character(unlist(nz(a$genes, character())))))
+    genes <- genes[nzchar(genes) & genes %in% rownames(expr)]
+    if (length(genes)) {
+      ge <- data.frame(gene = rep(genes, each = length(samples)),
+                       expression = as.vector(t(expr[genes, samples, drop = FALSE])),
+                       sample = rep(labels, times = length(genes)),
+                       group = factor(rep(groups, times = length(genes)), levels = group_levels),
+                       stringsAsFactors = FALSE)
+      p <- ggplot2::ggplot(ge, ggplot2::aes(x = group, y = expression, color = group, fill = group))
+      if (has_rep_groups) {
+        p <- p + ggplot2::geom_boxplot(alpha = 0.22, outlier.shape = NA, width = 0.55, linewidth = 0.35) +
+          ggplot2::geom_point(position = ggplot2::position_jitter(width = 0.12, height = 0), size = 1.7, alpha = 0.9)
+      } else {
+        p <- p + ggplot2::geom_point(size = 2.2, alpha = 0.95) +
+          ggplot2::stat_summary(fun = mean, geom = "point", shape = 95, size = 5, color = "black")
+      }
+      p <- p +
+        ggplot2::facet_wrap(~gene, scales = "free_y") +
+        ggplot2::scale_color_manual(values = group_cols, labels = map_labels(group_levels, cfg$group_labels), drop = FALSE) +
+        ggplot2::scale_fill_manual(values = group_cols, labels = map_labels(group_levels, cfg$group_labels), drop = FALSE) +
+        ggplot2::scale_x_discrete(labels = map_labels(group_levels, cfg$group_labels)) +
+        ggplot2::labs(title = "Target gene expression", x = NULL, y = "Transformed expression", color = "Group", fill = "Group") +
+        ptheme +
+        ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 35, hjust = 1),
+                       strip.text = ggplot2::element_text(face = "italic"))
+      additional_plot(p, cfg, out_dir, "expression", "gene_expression", a)
+      write_table(ge, file.path(ensure_dir(out_dir, "expression"), "gene_expression.csv"))
+
+      # 单基因独立图(参考脚本行为,最多 24 个基因以免批量刷屏)
+      star_for <- function(p_val) {
+        if (!is.finite(p_val)) return(NULL)
+        if (p_val < 0.001) return("***")
+        if (p_val < 0.01) return("**")
+        if (p_val < 0.05) return("*")
+        NULL
+      }
+      for (g in head(genes, 24)) {
+        z <- ge[ge$gene == g, , drop = FALSE]
+        safe_g <- gsub("[^A-Za-z0-9_.-]+", "_", g)
+        sub_annot <- NULL
+        if (isTRUE(a$inferential_annotations) && length(rep_cmps) > 0 && length(de_tables) > 0) {
+          notes <- character()
+          for (rc in intersect(rep_cmps, names(de_tables))) {
+            row_g <- de_tables[[rc]][de_tables[[rc]]$gene == g, , drop = FALSE]
+            if (nrow(row_g) == 1) {
+              st_mark <- star_for(row_g$padj[1])
+              if (!is.null(st_mark)) notes <- c(notes, sprintf("%s: %s (padj=%.2g)", rc, st_mark, row_g$padj[1]))
+            }
+          }
+          if (length(notes)) sub_annot <- paste(notes, collapse = " | ")
+        }
+        pg <- ggplot2::ggplot(z, ggplot2::aes(x = group, y = expression, color = group, fill = group))
+        if (has_rep_groups) {
+          pg <- pg + ggplot2::geom_boxplot(alpha = 0.2, outlier.shape = NA, width = 0.5, linewidth = 0.35) +
+            ggplot2::geom_point(position = ggplot2::position_jitter(width = 0.08, height = 0), size = 2.0, alpha = 0.9) +
+            ggplot2::stat_summary(fun = mean, geom = "point", shape = 95, size = 5, color = "black")
+        } else {
+          pg <- pg + ggplot2::geom_point(size = 2.3, alpha = 0.95) +
+            ggplot2::stat_summary(fun = mean, geom = "point", shape = 95, size = 5, color = "black")
+        }
+        pg <- pg +
+          ggplot2::scale_color_manual(values = group_cols, labels = map_labels(group_levels, cfg$group_labels), drop = FALSE) +
+          ggplot2::scale_fill_manual(values = group_cols, labels = map_labels(group_levels, cfg$group_labels), drop = FALSE) +
+          ggplot2::scale_x_discrete(labels = map_labels(group_levels, cfg$group_labels)) +
+          ggplot2::labs(title = g, subtitle = sub_annot, x = NULL, y = "Transformed expression", color = "Group", fill = "Group") +
+          ptheme +
+          ggplot2::theme(plot.title = ggplot2::element_text(face = "italic", hjust = 0.5),
+                         axis.text.x = ggplot2::element_text(angle = 35, hjust = 1))
+        additional_plot(pg, cfg, out_dir, "expression", paste0("gene_", safe_g), a)
+      }
+    } else warn("No target genes found for gene expression plot; skipped")
+  }
+
   if (length(de_tables)) {
-    if (additional_on(a, "deg_matrix")) {
-      mat <- do.call(rbind, lapply(de_tables, function(d) c(Up = sum(d$regulation == "Up"), Down = sum(d$regulation == "Down"))))
-      mat <- as.data.frame(mat, check.names = FALSE); mat$comparison <- rownames(mat); rownames(mat) <- NULL
-      write_table(mat, file.path(ensure_dir(out_dir, "DEG"), "DEG_comparison_matrix.csv"))
-      long <- data.frame(
-        comparison = rep(mat$comparison, 2),
-        regulation = rep(c("Up", "Down"), each = nrow(mat)),
-        n = c(mat$Up, mat$Down),
+    # 汇总多比较 DEG 数量柱状图(参考脚本风格:所有比较同屏对比 Up/Down)
+    if (additional_on(a, "deg_summary")) {
+      cnt <- do.call(rbind, lapply(names(de_tables), function(nm) {
+        d <- de_tables[[nm]]
+        data.frame(comparison = nm,
+                   Up = sum(d$regulation == "Up"),
+                   Down = sum(d$regulation == "Down"),
+                   NS = sum(d$regulation == "NS"),
+                   stringsAsFactors = FALSE)
+      }))
+      write_table(cnt, file.path(ensure_dir(out_dir, "DEG"), "DEG_summary.csv"))
+      cm <- data.frame(
+        comparison = factor(rep(cnt$comparison, 2), levels = cnt$comparison),
+        regulation = factor(rep(c("Up", "Down"), each = nrow(cnt)), levels = c("Up", "Down")),
+        count = c(cnt$Up, cnt$Down),
         stringsAsFactors = FALSE
       )
-      p <- ggplot2::ggplot(long, ggplot2::aes(regulation, comparison, fill = n)) + ggplot2::geom_tile() +
-        ggplot2::scale_fill_viridis_c(name = "Genes") + ggplot2::labs(title = "DEG comparison matrix", x = NULL, y = NULL) +
-        ggplot2::theme_bw(base_size = bs, base_family = fam)
-      additional_plot(p, cfg, out_dir, "DEG", "DEG_comparison_matrix", a)
+      p <- ggplot2::ggplot(cm, ggplot2::aes(comparison, count, fill = regulation)) +
+        ggplot2::geom_col(position = ggplot2::position_dodge(width = 0.72), width = 0.66, color = "grey25", linewidth = 0.2) +
+        ggplot2::geom_text(ggplot2::aes(label = count), position = ggplot2::position_dodge(width = 0.72),
+                           vjust = -0.35, size = pt2mm(max(5, bs - 1)), family = fam) +
+        ggplot2::scale_fill_manual(values = c(Up = npg[1], Down = npg[4]), name = NULL) +
+        ggplot2::scale_y_continuous(expand = ggplot2::expansion(mult = c(0, 0.14))) +
+        ggplot2::labs(title = "Differentially expressed genes", x = NULL, y = "Number of genes") +
+        ptheme +
+        ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 35, hjust = 1))
+      additional_plot(p, cfg, out_dir, "DEG", "DEG_summary", a)
     }
+
+    # 多比较 Top DEG log2FC 对比热图(参考脚本风格)
+    if (additional_on(a, "deg_matrix")) {
+      top_n <- max(1, as.integer(nz(a$top_n, 15)))
+      top_list <- lapply(de_tables, function(d) {
+        sig <- d[d$regulation %in% c("Up", "Down"), , drop = FALSE]
+        if (!nrow(sig)) sig <- d
+        head(sig[order(sig$padj, -abs(sig$log2FC)), c("gene", "log2FC", "comparison"), drop = FALSE], top_n)
+      })
+      top <- do.call(rbind, top_list)
+      top <- top[!is.na(top$gene) & nzchar(top$gene), , drop = FALSE]
+      genes <- unique(top$gene)
+      comps <- names(de_tables)
+      if (length(genes) > 0 && length(comps) > 0) {
+        m <- matrix(NA_real_, nrow = length(genes), ncol = length(comps), dimnames = list(genes, comps))
+        for (nm in comps) {
+          dt <- de_tables[[nm]]
+          ix <- match(genes, dt$gene)
+          ok <- !is.na(ix)
+          m[ok, nm] <- dt$log2FC[ix[ok]]
+        }
+        m[is.na(m)] <- 0
+        write_table(data.frame(gene = rownames(m), m, check.names = FALSE),
+                    file.path(ensure_dir(out_dir, "DEG"), "DEG_comparison_matrix.csv"))
+        lim <- max(abs(m), 1, na.rm = TRUE)
+        longm <- data.frame(
+          gene = factor(rep(rownames(m), times = ncol(m)), levels = rev(rownames(m))),
+          comparison = factor(rep(colnames(m), each = nrow(m)), levels = colnames(m)),
+          log2FC = as.vector(m),
+          stringsAsFactors = FALSE
+        )
+        p <- ggplot2::ggplot(longm, ggplot2::aes(comparison, gene, fill = log2FC)) +
+          ggplot2::geom_tile(color = "grey92", linewidth = 0.15) +
+          ggplot2::scale_fill_gradient2(low = "#3B6FB6", mid = "white", high = "#C83E4D",
+                                        midpoint = 0, limits = c(-lim, lim),
+                                        name = expression(log[2]~FC)) +
+          ggplot2::labs(title = "DEG comparison matrix", x = NULL, y = NULL) +
+          ptheme +
+          ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 45, hjust = 1),
+                         axis.text.y = ggplot2::element_text(face = "italic"))
+        additional_plot(p, cfg, out_dir, "DEG", "DEG_comparison_matrix", a,
+                        height_mm = max(h, 45 + 3 * length(genes)))
+      }
+    }
+
     if (additional_on(a, "upset")) {
+      gene_sets <- lapply(de_tables, function(d) unique(d$gene[d$regulation %in% c("Up", "Down")]))
+      non_empty <- gene_sets[vapply(gene_sets, length, integer(1)) > 0]
+      if (length(non_empty) >= 2) {
+        # 输出精确交集统计表(参考脚本行为)
+        tryCatch({
+          sn <- names(non_empty)
+          if (length(sn) <= 8) {
+            cmb <- expand.grid(rep(list(c(FALSE, TRUE)), length(sn)))
+            cmb <- cmb[rowSums(cmb) > 0, , drop = FALSE]
+            names(cmb) <- sn
+            allg <- unique(unlist(non_empty))
+            mem <- vapply(sn, function(s) allg %in% non_empty[[s]], logical(length(allg)))
+            cmb$count <- apply(cmb[, sn, drop = FALSE], 1, function(sel) {
+              sum(apply(mem, 1, function(row_m) all(row_m == as.logical(sel))))
+            })
+            cmb <- cmb[cmb$count > 0, , drop = FALSE]
+            cmb <- cmb[order(-cmb$count), , drop = FALSE]
+            write_table(cmb, file.path(ensure_dir(out_dir, "overlap"), "DEG_overlap_intersections.csv"))
+          }
+        }, error = function(e) warn("Overlap intersection CSV skipped: ", conditionMessage(e)))
+
+        if (requireNamespace("ComplexHeatmap", quietly = TRUE)) {
+          tryCatch({
+            cm <- ComplexHeatmap::make_comb_mat(non_empty)
+            cm <- cm[ComplexHeatmap::comb_size(cm) > 0]
+            if (length(cm) > 0) {
+              ord <- order(ComplexHeatmap::comb_size(cm), decreasing = TRUE)
+              if (length(ord) > 20) ord <- ord[seq_len(20)]
+              cm <- cm[ord]
+              up_ht <- ComplexHeatmap::UpSet(
+                cm,
+                comb_order = seq_along(cm),
+                top_annotation = ComplexHeatmap::upset_top_annotation(cm, add_numbers = TRUE),
+                right_annotation = ComplexHeatmap::upset_right_annotation(cm, add_numbers = TRUE)
+              )
+              ov_dir <- ensure_dir(out_dir, "overlap")
+              up_opts <- cfg$heatmap
+              up_opts$formats <- nz(cfg$plots$formats, "png")
+              up_opts$dpi <- nz(cfg$plots$dpi, 300)
+              up_opts$width <- max(5.5, w / 25.4)
+              up_opts$height <- max(3.6, h / 25.4)
+              save_heatmap(up_ht, file.path(ov_dir, "DEG_upset"), up_opts, list(width = up_opts$width, height = up_opts$height))
+            }
+          }, error = function(e) {
+            warn("UpSet plot failed (", conditionMessage(e), "); falling back to DEG overlap summary bar")
+          })
+        }
+      }
       sizes <- data.frame(comparison = names(de_tables), significant = vapply(de_tables, function(d) sum(d$regulation %in% c("Up", "Down")), numeric(1)))
-      p <- ggplot2::ggplot(sizes, ggplot2::aes(stats::reorder(comparison, significant), significant)) + ggplot2::geom_col(fill = "#6C63A8", width = 0.68) +
-        ggplot2::coord_flip() + ggplot2::labs(title = "DEG overlap summary", x = NULL, y = "Significant genes") + ggplot2::theme_bw(base_size = bs, base_family = fam)
+      p <- ggplot2::ggplot(sizes, ggplot2::aes(stats::reorder(comparison, significant), significant)) +
+        ggplot2::geom_col(fill = npg[4], width = 0.68) +
+        ggplot2::coord_flip() +
+        ggplot2::labs(title = "DEG count by comparison", x = NULL, y = "Significant genes") +
+        ptheme
       additional_plot(p, cfg, out_dir, "overlap", "DEG_overlap_summary", a)
     }
   }
@@ -1553,7 +1880,7 @@ run_pca <- function(cfg, st, expr, out_dir) {
       ggplot2::geom_hline(yintercept = 0, linetype = "dashed", linewidth = 0.2, color = "grey55") +
       ggplot2::geom_vline(xintercept = 0, linetype = "dashed", linewidth = 0.2, color = "grey55") +
       ggplot2::geom_point(size = nz(job$point_size, 2.2), stroke = 0) +
-      ggplot2::scale_color_manual(values = cols, name = NULL) +
+      ggplot2::scale_color_manual(values = cols, breaks = used, labels = map_labels(used, cfg$group_labels), name = NULL) +
       ggplot2::scale_x_continuous(limits = c(-lx, lx), expand = ggplot2::expansion(0)) +
       ggplot2::scale_y_continuous(limits = c(-ly, ly), expand = ggplot2::expansion(0)) +
       ggplot2::labs(x = sprintf("PC%d (%.1f%%)", pcs[1], pct[pcs[1]]),
@@ -1586,6 +1913,32 @@ run_pca <- function(cfg, st, expr, out_dir) {
                 file.path(pdir, paste0(job$name, "_coords.csv")))
     write_table(data.frame(PC = colnames(pc$x), percent_variance = pct),
                 file.path(pdir, paste0(job$name, "_variance.csv")))
+
+    # PCA 碎石图(方差解释率 + 累计方差曲线)
+    if (!is.null(cfg$plots$additional) && isTRUE(cfg$plots$additional$enabled) &&
+        isTRUE(cfg$plots$additional$pca_scree) && length(pct) >= 2) {
+      k <- min(length(pct), 10L)
+      sc_df <- data.frame(
+        PC = factor(paste0("PC", seq_len(k)), levels = paste0("PC", seq_len(k))),
+        pct = pct[seq_len(k)],
+        cum = cumsum(pct[seq_len(k)])
+      )
+      npg_s <- palette_colors("npg", 10)
+      p_sc <- ggplot2::ggplot(sc_df, ggplot2::aes(x = PC, y = pct)) +
+        ggplot2::geom_col(fill = npg_s[4], width = 0.65, alpha = 0.85) +
+        ggplot2::geom_line(ggplot2::aes(y = cum, group = 1), color = npg_s[1], linewidth = 0.5) +
+        ggplot2::geom_point(ggplot2::aes(y = cum), color = npg_s[1], size = 1.6) +
+        ggplot2::geom_text(ggplot2::aes(label = sprintf("%.1f%%", pct)), vjust = -0.45,
+                           size = pt2mm(max(5, bs - 1)), family = fam) +
+        ggplot2::scale_y_continuous(limits = c(0, 108), expand = ggplot2::expansion(mult = c(0, 0.04))) +
+        ggplot2::labs(title = paste0("PCA scree: ", job$name),
+                      subtitle = "Bars = per-PC variance | Line = cumulative %",
+                      x = NULL, y = "Variance explained (%)") +
+        ggplot2::theme_bw(base_size = bs, base_family = fam) +
+        ggplot2::theme(panel.grid.minor = ggplot2::element_blank())
+      save_plot(p_sc, file.path(ensure_dir(out_dir, "PCA"), paste0(job$name, "_scree")),
+                cfg$plots, nz(cfg$plots$additional$width_mm, 89), nz(cfg$plots$additional$height_mm, 70))
+    }
   }
   invisible(TRUE)
 }
@@ -1641,7 +1994,7 @@ run_volcano <- function(cfg, out_dir) {
       ggplot2::scale_x_continuous(limits = c(-xm, xm), expand = ggplot2::expansion(mult = 0.03)) +
       ggplot2::scale_y_continuous(expand = ggplot2::expansion(mult = c(0.03, 0.06))) +
       ggplot2::labs(x = expression(log[2]~"fold change"), y = expression(-log[10]~"(adj."~italic(P)*")"),
-                    title = sprintf("%s vs %s", cmp$case, cmp$control),
+                    title = paste(map_labels(c(cmp$case, cmp$control), cfg$group_labels), collapse = " vs "),
                     subtitle = if (isTRUE(vc$show_subtitle)) sub_txt else NULL) +
       ggplot2::guides(color = ggplot2::guide_legend(nrow = if (in_line) 1L else NULL,
                                                     override.aes = list(size = 1.8, alpha = 1))) +

@@ -1,5 +1,7 @@
 <script lang="ts">
   import { Popover } from "bits-ui";
+  import { getCurrentWebview } from "@tauri-apps/api/webview";
+  import { readFile } from "@tauri-apps/plugin-fs";
   import { tick, untrack } from "svelte";
   import IconArrowUp from "@tabler/icons-svelte/icons/arrow-up";
   import IconPlayerStopFilled from "@tabler/icons-svelte/icons/player-stop-filled";
@@ -13,6 +15,7 @@
   import { pushToast } from "../../../app/state.svelte";
   import { t } from "../../../app/i18n.svelte";
   import { AttachmentError, readAttachment } from "../core/attachments.js";
+  import { isTauri } from "../state/repository.js";
   import { estimateTokens, filterPrompts } from "../core/helpers.js";
   import type { AttachmentRef, PromptTemplate } from "../core/types.js";
   import {
@@ -156,6 +159,49 @@
       element.removeEventListener("dragover", over);
       element.removeEventListener("dragleave", leave);
       element.removeEventListener("drop", drop);
+    };
+  });
+
+  // Tauri Windows WebView2 intercepts native OS file drops via onDragDropEvent.
+  $effect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+    getCurrentWebview()
+      .onDragDropEvent((event) => {
+        const payload = event.payload;
+        if (payload.type === "enter" || payload.type === "over") {
+          dragging = true;
+        } else if (payload.type === "drop") {
+          dragging = false;
+          void (async () => {
+            const loaded: File[] = [];
+            for (const path of payload.paths) {
+              const name = path.split(/[\\/]/).pop() || path;
+              try {
+                const bytes = await readFile(path);
+                loaded.push(new File([bytes], name));
+              } catch {
+                pushToast("error", t("chatNext.attach.unreadable", { name }));
+              }
+            }
+            if (loaded.length > 0) await addFiles(loaded);
+          })();
+        } else {
+          dragging = false;
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {
+        // Drag-drop unavailable outside Tauri webview.
+      });
+    return () => {
+      disposed = true;
+      dragging = false;
+      unlisten?.();
     };
   });
 

@@ -67,6 +67,19 @@ pub struct WeatherCity {
     pub timezone: Option<String>,
 }
 
+/// Resolved city + current meteorological snapshot returned by weather commands.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "settings/")]
+#[serde(rename_all = "camelCase")]
+pub struct WeatherSnapshot {
+    pub city: WeatherCity,
+    pub temperature: f64,
+    pub feels_like: f64,
+    pub humidity: f64,
+    pub wind_speed: f64,
+    pub code: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(export, export_to = "settings/")]
 #[serde(rename_all = "camelCase")]

@@ -8,7 +8,7 @@ members = [
 
 [package]
 name = "mynx-next"
-version = "3.0.6"
+version = "3.0.7"
 description = "Mynx — qPCR and RNA-seq analysis, scientific charts and image conversion"
 license = "Apache-2.0"
 authors = ["Mynx Team"]
@@ -33,7 +33,7 @@ mynx-charts = { path = "crates/mynx-charts" }
 
 tauri = { version = "=2.11.5", features = ["macos-private-api", "protocol-asset", "unstable"] }
 tauri-plugin-dialog = "=2.7.1"
-tauri-plugin-http = "=2.6.0"
+tauri-plugin-http = { version = "=2.6.0", features = ["socks", "rustls-tls-native-roots"] }
 tauri-plugin-fs = "=2.5.2"
 tauri-plugin-os = "=2.3.2"
 tauri-plugin-shell = "=2.3.5"
@@ -43,7 +43,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "1"
 tokio = { version = "1", features = ["fs", "process", "io-util", "rt-multi-thread", "sync", "macros", "time"] }
-reqwest = { version = "0.13", features = ["json"] }
+reqwest = { version = "0.13", features = ["json", "socks"] }
 dunce = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies]

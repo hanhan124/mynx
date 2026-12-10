@@ -171,7 +171,7 @@
     const id = providerDraft.id;
     try {
       const result = await refreshModels(id);
-      selectProvider(id);
+      if (providerId === id) selectProvider(id);
       if (result.baseUrlFixed) pushToast("info", t("chatNext.baseUrlFixed", { url: result.baseUrlFixed }));
       if (result.count === 0) modelsError = t("chatNext.modelsEmpty");
       else pushToast("success", t("chatNext.modelsFetched", { count: result.count }));
@@ -264,10 +264,11 @@
   }
 
   async function saveSearchKey(): Promise<void> {
+    const trimmed = searchKey.trim();
     try {
-      await setWebSearchKey(searchKey);
+      await setWebSearchKey(trimmed);
       searchKey = "";
-      pushToast("success", t("chatNext.keySaved"));
+      pushToast("success", t(trimmed ? "chatNext.keySaved" : "chatNext.keyCleared"));
     } catch (error) {
       pushToast("error", errorMessage(error));
     }
@@ -340,7 +341,6 @@
                     bind:value={keyInput}
                     placeholder={chatNext.keyStatus[providerDraft.id] ? t("chatNext.keyReplace") : t("chatNext.keyPlaceholder")}
                     onkeydown={(event) => { if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); void saveKey(); } }}
-                    onblur={() => void saveKey(true)}
                   />
                   <button type="button" class="mynx-btn" disabled={!keyInput.trim()} onclick={() => void saveKey()}>{t("chatNext.saveKey")}</button>
                   {#if chatNext.keyStatus[providerDraft.id]}

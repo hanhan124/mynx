@@ -38,10 +38,15 @@
   let windowMaximized = $state(false);
   let viewportWidth = $state(typeof window === "undefined" ? 1120 : window.innerWidth);
   // Toolbar scroll-edge: glass + hairline only while content sits under it.
+  let mainEl: HTMLElement | null = $state(null);
   let workspaceScrolled = $state(false);
   $effect(() => {
-    void app.route;
+    const route = app.route;
     workspaceScrolled = false;
+    mainEl?.scrollTo({ top: 0 });
+    if (route !== "/chat") {
+      document.getElementById("mynx-chat-ghost")?.remove();
+    }
   });
   const sidebarWidth = $derived(
     getNavRailWidth(windowMaximized, viewportWidth >= 900),
@@ -122,6 +127,7 @@
           if (route === "/charts") {
             recordChartNavigationStage(currentChartNavigationId(), "moduleLoadError");
           }
+          document.getElementById("mynx-chat-ghost")?.remove();
           pageLoadFailed = true;
         }
       });
@@ -163,6 +169,7 @@
       oncommit={savePanelWidths}
     />
     <main
+      bind:this={mainEl}
       class="mynx-workspace min-w-0 flex-1 overflow-y-auto"
       onscroll={(event) => (workspaceScrolled = event.currentTarget.scrollTop > 1)}
     >

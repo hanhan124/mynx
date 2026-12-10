@@ -23,6 +23,8 @@
     qpcrPlot: IconChartBar,
     qpcrExcel: IconFileSpreadsheet,
     rnaseqRun: IconDna2,
+    rnaseqEnrich: IconDna2,
+    rnaseqEnrichPlot: IconChartHistogram,
     chartRun: IconChartHistogram,
     rInstall: IconDownload,
     rDependencyCheck: IconPackage,

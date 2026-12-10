@@ -45,8 +45,14 @@ impl Default for JobManager {
 
 impl JobManager {
     pub fn new() -> Self {
+        Self::with_start_id(1)
+    }
+
+    /// Create a job manager whose IDs start at `start_id` (at least 1) so
+    /// persistent task history rows from previous sessions are never overwritten.
+    pub fn with_start_id(start_id: u64) -> Self {
         Self {
-            next_id: AtomicU64::new(1),
+            next_id: AtomicU64::new(start_id.max(1)),
             jobs: Mutex::new(HashMap::new()),
             fanout: Mutex::new(Vec::new()),
         }
@@ -116,30 +122,45 @@ impl JobManager {
         }
     }
 
-    /// Request cooperative + hard cancellation.
+    /// Request cooperative + hard cancellation. Releases the registry lock
+    /// before running the kill hook and ignores already-terminal jobs.
     pub fn cancel(&self, id: u64) -> bool {
-        let jobs = self.jobs.lock().unwrap();
-        if let Some(entry) = jobs.get(&id) {
-            if let Some(hook) = &entry.kill_hook {
+        let target = {
+            let jobs = self.jobs.lock().unwrap();
+            jobs.get(&id).and_then(|entry| {
+                if entry.record.status.is_terminal() {
+                    None
+                } else {
+                    Some((entry.kill_hook.clone(), entry.token.clone()))
+                }
+            })
+        };
+        if let Some((hook, token)) = target {
+            if let Some(hook) = hook {
                 hook();
             }
-            entry.token.cancel();
+            token.cancel();
             true
         } else {
             false
         }
     }
 
-    /// Cancel every live job of one kind (shutdown safety net).
+    /// Cancel every live job (shutdown safety net). Releases the registry lock
+    /// before invoking kill hooks so synchronous kills never block job updates.
     pub fn cancel_all(&self) {
-        let jobs = self.jobs.lock().unwrap();
-        for entry in jobs.values() {
-            if !entry.record.status.is_terminal() {
-                if let Some(hook) = &entry.kill_hook {
-                    hook();
-                }
-                entry.token.cancel();
+        let targets: Vec<(Option<KillHook>, CancellationToken)> = {
+            let jobs = self.jobs.lock().unwrap();
+            jobs.values()
+                .filter(|entry| !entry.record.status.is_terminal())
+                .map(|entry| (entry.kill_hook.clone(), entry.token.clone()))
+                .collect()
+        };
+        for (hook, token) in targets {
+            if let Some(hook) = hook {
+                hook();
             }
+            token.cancel();
         }
     }
 

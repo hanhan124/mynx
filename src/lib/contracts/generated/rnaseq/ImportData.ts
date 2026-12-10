@@ -4,7 +4,23 @@ import type { MatrixFormat } from "./MatrixFormat.js";
 /**
  * Import summary returned by `rnaseq_import_counts`.
  */
-export type ImportData = { v: number, geneCol: string, sampleCols: Array<string>, nonzeroCounts: Record<string, number>, totalGenes: number, 
+export type ImportData = { v: number, geneCol: string, sampleCols: Array<string>, nonzeroCounts: Record<string, number>, 
+/**
+ * Per-sample total raw counts (library size).
+ */
+librarySizes: Record<string, number>, 
+/**
+ * Fraction of sampled numeric cells that are integer-like (0.0..=1.0).
+ */
+integerRatio: number, 
+/**
+ * Heuristic gene identifier type ("symbol" | "ensembl" | "entrez" | "unknown").
+ */
+idTypeGuess: string, 
+/**
+ * Original source header columns (1-based index matches `input.gene_col`).
+ */
+allColumns: Array<string>, totalGenes: number, 
 /**
  * First rows of the normalized matrix for preview (column order kept).
  */

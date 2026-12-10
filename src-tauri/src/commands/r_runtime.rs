@@ -35,13 +35,14 @@ pub async fn r_install_runtime(
     state: State<'_, SharedState>,
 ) -> Result<u64, MynxError> {
     let job = state.jobs.start(TaskKind::RInstall, "R");
+    let token = job.token.clone();
     let app_handle = app.clone();
     let log: mynx_core::r::LogSink = Arc::new(move |level, message| {
         let line = LogLine { v: WIRE_VERSION, ts_ms: now_ms(), level, message };
         let _ = app_handle.emit("mynx://r-install-log", line);
     });
 
-    let result = mynx_core::r::RRuntime::install_runtime(log).await;
+    let result = mynx_core::r::RRuntime::install_runtime(log, &token).await;
     finish_install(&job, result.ok, result.cancelled, result.error, "R 安装失败")
 }
 

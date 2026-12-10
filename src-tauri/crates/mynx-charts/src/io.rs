@@ -45,53 +45,66 @@ fn path_ext_lower(path: &str) -> String {
 fn read_text_file(path: &str) -> Result<String, MynxError> {
     let bytes = fs::read(path)
         .map_err(|error| MynxError::io(format!("无法读取文件 {}: {}", path, error)))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
 }
 
 /// RFC4180 + lazy quotes: a `"` opens a quoted section anywhere, `""` is an
 /// escaped quote, `\r` terminates rows just like `\n`, and a leading BOM is
-/// dropped. Port of `mynx_rnaseq::matrix::parse_delimited`.
-fn parse_delimited(text: &str, delimiter: char) -> Vec<Vec<String>> {
+/// dropped. Preserve logical row boundaries throughout the file while
+/// retaining only the rows required by the preview.
+fn parse_delimited(
+    text: &str,
+    delimiter: char,
+    row_limit: usize,
+) -> (Vec<Vec<String>>, usize) {
     let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row_count = 0;
     let mut row: Vec<String> = Vec::new();
     let mut field = String::new();
     let mut in_quotes = false;
+    let mut partial_row = false;
     let src = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut chars = src.chars().peekable();
     while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    field.push('"');
-                    chars.next();
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                field.push(ch);
+        if ch == '"' {
+            if !in_quotes || chars.peek() != Some(&'"') {
+                in_quotes = !in_quotes;
+                continue;
             }
-        } else if ch == '"' {
-            in_quotes = true;
-        } else if ch == delimiter {
-            row.push(std::mem::take(&mut field));
-        } else if ch == '\n' {
-            row.push(std::mem::take(&mut field));
-            rows.push(std::mem::take(&mut row));
-        } else if ch == '\r' {
-            // \r\n and lone \r both terminate the row
-            if chars.peek() != Some(&'\n') {
+            chars.next();
+        }
+
+        if !in_quotes && matches!(ch, '\n' | '\r') {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            if row_count < row_limit {
                 row.push(std::mem::take(&mut field));
                 rows.push(std::mem::take(&mut row));
             }
-        } else {
-            field.push(ch);
+            row_count += 1;
+            partial_row = false;
+            continue;
         }
+
+        if row_count < row_limit {
+            if !in_quotes && ch == delimiter {
+                row.push(std::mem::take(&mut field));
+            } else {
+                field.push(ch);
+            }
+        }
+        partial_row = true;
     }
-    if !field.is_empty() || !row.is_empty() {
-        row.push(field);
-        rows.push(row);
+    if partial_row {
+        if row_count < row_limit {
+            row.push(field);
+            rows.push(row);
+        }
+        row_count += 1;
     }
-    rows
+    (rows, row_count)
 }
 
 /// `detectDelimiter`: tabs outnumbering commas in the first 4096 chars → TSV.
@@ -110,7 +123,7 @@ fn detect_delimiter(text: &str) -> char {
 
 /// Reads the first worksheet of an Excel workbook (.xlsx/.xls) as a string
 /// table with the same cell-to-string rules as the RNA-seq reader.
-fn read_xlsx_rows(path: &str) -> Result<Vec<Vec<String>>, MynxError> {
+fn read_xlsx_rows(path: &str, row_limit: usize) -> Result<(Vec<Vec<String>>, usize), MynxError> {
     let mut workbook = calamine::open_workbook_auto(path)
         .map_err(|error| MynxError::io(format!("无法读取 Excel 文件 {}: {}", path, error)))?;
     let sheet_names = workbook.sheet_names();
@@ -121,11 +134,12 @@ fn read_xlsx_rows(path: &str) -> Result<Vec<Vec<String>>, MynxError> {
     let range = workbook
         .worksheet_range(&first)
         .map_err(|error| MynxError::io(format!("无法读取 Excel 工作表 {}: {}", first, error)))?;
-    let mut rows = Vec::with_capacity(range.height());
-    for row in range.rows() {
-        rows.push(row.iter().map(xlsx_cell_to_string).collect());
-    }
-    Ok(rows)
+    let rows = range
+        .rows()
+        .take(row_limit)
+        .map(|row| row.iter().map(xlsx_cell_to_string).collect())
+        .collect();
+    Ok((rows, range.height()))
 }
 
 /// exceljs `cellStr` semantics: integers render without decimals, Date cells
@@ -191,13 +205,14 @@ pub fn import_data(path: &str, preview_rows: u32) -> Result<ChartImportedData, M
         .map_err(|_| MynxError::not_found(format!("文件不存在: {}", path)))?;
 
     let ext = path_ext_lower(path);
-    let parsed: Vec<Vec<String>> = match ext.as_str() {
+    let row_limit = (preview_rows as usize).saturating_add(1);
+    let (parsed, row_count) = match ext.as_str() {
         ".csv" | ".tsv" | ".txt" => {
             let text = read_text_file(path)?;
             let delimiter = detect_delimiter(&text);
-            parse_delimited(&text, delimiter)
+            parse_delimited(&text, delimiter, row_limit)
         }
-        ".xlsx" | ".xls" => read_xlsx_rows(path)?,
+        ".xlsx" | ".xls" => read_xlsx_rows(path, row_limit)?,
         _ => return Err(MynxError::validation("不支持的文件类型")),
     };
 
@@ -210,8 +225,8 @@ pub fn import_data(path: &str, preview_rows: u32) -> Result<ChartImportedData, M
 
     let data = &parsed[1..];
     let mut warnings: Vec<String> = Vec::new();
-    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(data.len().min(preview_rows as usize));
-    for row in data.iter().take(preview_rows as usize) {
+    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(data.len());
+    for row in data {
         let ragged = row.len() != width;
         if ragged && warnings.is_empty() {
             warnings.push("部分数据行的列数与表头不一致".to_string());
@@ -230,7 +245,7 @@ pub fn import_data(path: &str, preview_rows: u32) -> Result<ChartImportedData, M
         file_path: path.to_string(),
         columns,
         rows,
-        total_rows: data.len() as u64,
+        total_rows: (row_count - 1) as u64,
         warnings,
     })
 }
@@ -311,6 +326,30 @@ mod tests {
     }
 
     #[test]
+    fn counts_logical_rows_beyond_preview_without_changing_warnings() {
+        let path = write_fixture(
+            "多行 preview.csv",
+            "a,b\r\n1,2\r\n\"含\r\n换行\",3\rshort\n\nlast,tail\n\"\"",
+        );
+        let header_only = import_data(&path, 0).expect("header only");
+        assert_eq!(header_only.columns, ["a", "b"]);
+        assert!(header_only.rows.is_empty());
+        assert_eq!(header_only.total_rows, 5);
+
+        let preview = import_data(&path, 2).expect("preview");
+        assert_eq!(preview.rows.len(), 2);
+        assert_eq!(preview.total_rows, 5);
+        assert_eq!(preview.rows[1][0], Value::from("含\r\n换行"));
+        assert!(preview.warnings.is_empty());
+
+        let all = import_data(&path, 50).expect("all rows");
+        assert_eq!(all.rows.len(), 5);
+        assert_eq!(all.rows[2], [Value::from("short"), Value::from("")]);
+        assert_eq!(all.rows[4], [Value::from("last"), Value::from("tail")]);
+        assert_eq!(all.warnings.len(), 1);
+    }
+
+    #[test]
     fn ragged_rows_warn_and_pad() {
         let path = write_fixture("ragged.csv", "a,b,c\n1,2,3\n4\n5,6,7,8\n");
         let data = import_data(&path, 50).expect("import");
@@ -384,8 +423,10 @@ mod tests {
 
     #[test]
     fn parse_delimited_matches_shared_parser() {
-        let parsed = parse_delimited("a,b,c\r\n1,\"x,y\",3\n\"q\"\"uote\",,z\r\n", ',');
-        assert_eq!(parsed.len(), 3, "{parsed:?}");
+        let (parsed, row_count) =
+            parse_delimited("a,b,c\r\n1,\"x,y\",3\n\"q\"\"uote\",,z\r\n", ',', usize::MAX);
+        assert_eq!(row_count, 3);
+        assert_eq!(parsed.len(), row_count, "{parsed:?}");
         assert_eq!(parsed[1][1], "x,y");
         assert_eq!(parsed[2][0], "q\"uote");
         assert_eq!(parsed[2][1], "");

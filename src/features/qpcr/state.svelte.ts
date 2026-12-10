@@ -253,7 +253,10 @@ export function detectedReplicateBounds(): { min: number; max: number; uniform: 
 
 /** Reference gene as used by the run (falls back to the first gene). */
 export function selectedRefGene(): string {
-  return qpcr.refGene || qpcr.geneNames[0] || "";
+  if (qpcr.refGene && (qpcr.geneNames.length === 0 || qpcr.geneNames.includes(qpcr.refGene))) {
+    return qpcr.refGene;
+  }
+  return qpcr.geneNames[0] || "";
 }
 
 /** Control group as used by the run (falls back to the first group). */
@@ -261,7 +264,10 @@ export function selectedControlGroup(): string {
   const available = effectiveGroupNames();
   if (available.includes(qpcr.controlGroup)) return qpcr.controlGroup;
   const original = qpcr.controlGroup;
-  return (original && (qpcr.groupRenames[original]?.trim() || original)) || available[0] || "";
+  if (original && qpcr.groups.includes(original)) {
+    return qpcr.groupRenames[original]?.trim() || original;
+  }
+  return available[0] || "";
 }
 
 export function effectiveGroupNames(): string[] {
@@ -456,6 +462,8 @@ export async function loadWorkbook(path: string): Promise<void> {
       qpcr.groups = [];
       qpcr.groupReplicates = [];
     }
+    qpcr.refGene = "";
+    qpcr.controlGroup = "";
     qpcr.groupRenames = {};
     qpcr.plotOutputDir = parentFolder(path);
     ensurePlotSheet();
@@ -485,6 +493,8 @@ export function clearWorkbook(): void {
   qpcr.geneNames = [];
   qpcr.groups = [];
   qpcr.groupReplicates = [];
+  qpcr.refGene = "";
+  qpcr.controlGroup = "";
   qpcr.groupRenames = {};
   qpcr.groupRenamePhase = "idle";
   qpcr.groupRenameMessage = "";
@@ -516,7 +526,11 @@ async function saveWorkbookToSource(handle: number, bytes: ArrayBuffer): Promise
  * ------------------------------------------------------------------------- */
 
 export async function runTransform(): Promise<void> {
-  if (qpcr.transformPhase === "running" || qpcr.groupRenamePhase === "running") return;
+  if (
+    qpcr.transformPhase === "running" ||
+    qpcr.groupRenamePhase === "running" ||
+    qpcr.chartInjectPhase === "running"
+  ) return;
   const handle = qpcr.workbookHandle;
   if (handle === null) return;
   if (!qpcr.selectedSheet) {
@@ -530,16 +544,23 @@ export async function runTransform(): Promise<void> {
     const { snapshot } = await workerExtractSheet(handle, qpcr.selectedSheet);
     const result = await qpcrTransform(snapshot);
     const applied = await workerApplyPatch(handle, result.patch);
-    const sheetNames = applied.sheetNames;
     await saveWorkbookToSource(handle, applied.bytes);
-    qpcr.sheetNames = sheetNames;
     qpcr.sheetNames = applied.sheetNames;
     qpcr.geneNames = result.geneNames;
     qpcr.groups = result.groups;
     qpcr.groupReplicates = detectPatchReplicates(result.patch);
+    if (qpcr.refGene && !result.geneNames.includes(qpcr.refGene)) qpcr.refGene = "";
+    if (qpcr.controlGroup && !result.groups.includes(qpcr.controlGroup)) qpcr.controlGroup = "";
     qpcr.groupRenames = {};
     qpcr.groupRenamePhase = "idle";
     qpcr.groupRenameMessage = "";
+    qpcr.calcPhase = "idle";
+    qpcr.calcMessage = "";
+    qpcr.geneSheetNames = [];
+    qpcr.chartSeries = [];
+    qpcr.chartInjectPhase = "idle";
+    qpcr.chartInjectMessage = "";
+    resetCalculatedPlot();
     ensurePlotSheet();
     qpcr.transformPhase = "success";
     qpcr.transformMessage = `${t("qpcr.done")}，${result.geneNames.length} ${t("qpcr.genes")}`;
@@ -555,7 +576,8 @@ export async function applyGroupRenamesToWorkbook(): Promise<void> {
   if (
     qpcr.groupRenamePhase === "running" ||
     qpcr.transformPhase === "running" ||
-    qpcr.calcPhase === "running"
+    qpcr.calcPhase === "running" ||
+    qpcr.chartInjectPhase === "running"
   ) return;
   const handle = qpcr.workbookHandle;
   if (handle === null || !qpcr.filePath || !hasTransformedData()) return;
@@ -588,6 +610,7 @@ export async function applyGroupRenamesToWorkbook(): Promise<void> {
     qpcr.chartSeries = [];
     qpcr.chartInjectPhase = "idle";
     qpcr.chartInjectMessage = "";
+    resetCalculatedPlot();
     qpcr.groupRenamePhase = "success";
     qpcr.groupRenameMessage = t("qpcr.groupNamesApplied", { count: Object.keys(renames).length });
   } catch (err) {
@@ -614,8 +637,17 @@ export function calcValidationFailure(): ValidationFailure | null {
   });
 }
 
-async function injectNativeCharts(result: CalcResult, repeatCount: number): Promise<void> {
+async function injectNativeCharts(
+  result: CalcResult,
+  repeatCount: number,
+  expectedHandle: number,
+  filePath: string,
+): Promise<void> {
   if (result.chartSeries.length === 0) {
+    qpcr.chartInjectPhase = "idle";
+    return;
+  }
+  if (qpcr.workbookHandle !== expectedHandle) {
     qpcr.chartInjectPhase = "idle";
     return;
   }
@@ -623,7 +655,7 @@ async function injectNativeCharts(result: CalcResult, repeatCount: number): Prom
   try {
     await qpcrInjectCharts({
       v: 1,
-      filePath: qpcr.filePath,
+      filePath,
       series: result.chartSeries,
       ...(result.summaryChartSeries ? { summarySeries: result.summaryChartSeries } : {}),
       repeatCount,
@@ -632,19 +664,18 @@ async function injectNativeCharts(result: CalcResult, repeatCount: number): Prom
       controlGroup:
         qpcr.calcMethod === "control-relative" ? selectedControlGroup() : "",
     });
+    if (qpcr.workbookHandle !== expectedHandle) return;
     qpcr.chartInjectPhase = "success";
     qpcr.chartInjectMessage = "";
     pushToast(
       "success",
       t("qpcr.chartComplete", { count: result.chartSeries.length, detail: "" }),
     );
-    const handle = qpcr.workbookHandle;
-    if (handle !== null) {
-      // The Rust command rewrites the file in place (chart XML only).
-      await workerReloadWorkbook(handle);
-      qpcr.workbookRevision += 1;
-    }
+    // The Rust command rewrites the file in place (chart XML only).
+    await workerReloadWorkbook(expectedHandle);
+    qpcr.workbookRevision += 1;
   } catch (err) {
+    if (qpcr.workbookHandle !== expectedHandle) return;
     qpcr.chartInjectPhase = "error";
     qpcr.chartInjectMessage = t("qpcr.chartFailed", {
       detail: localizedError(err),
@@ -654,7 +685,11 @@ async function injectNativeCharts(result: CalcResult, repeatCount: number): Prom
 }
 
 export async function runCalculate(): Promise<void> {
-  if (qpcr.calcPhase === "running" || qpcr.groupRenamePhase === "running") return;
+  if (
+    qpcr.calcPhase === "running" ||
+    qpcr.groupRenamePhase === "running" ||
+    qpcr.chartInjectPhase === "running"
+  ) return;
   if (hasPendingGroupRenames()) {
     qpcr.calcPhase = "error";
     qpcr.calcMessage = t("qpcr.applyRenameBeforeCalc");
@@ -697,9 +732,8 @@ export async function runCalculate(): Promise<void> {
     };
     const result = await qpcrCalculate(request);
     const applied = await workerApplyPatch(handle, result.patch);
-    const sheetNames = applied.sheetNames;
     await saveWorkbookToSource(handle, applied.bytes);
-    qpcr.sheetNames = sheetNames;
+    qpcr.sheetNames = applied.sheetNames;
     qpcr.geneSheetNames = result.geneSheetNames;
     qpcr.chartSeries = result.chartSeries;
     void setCalculatedPlot(result.patch, request.refGene, request.options.method, qpcr.filePath);
@@ -709,7 +743,8 @@ export async function runCalculate(): Promise<void> {
     const chartRepeatCount =
       summaryRepeatCount(result.patch) ??
       (qpcr.repeatMode === "mixed" ? Math.max(1, snapshotMaxReps) : qpcr.repeatCount);
-    await injectNativeCharts(result, chartRepeatCount);
+    const targetFilePath = qpcr.filePath;
+    await injectNativeCharts(result, chartRepeatCount, handle, targetFilePath);
   } catch (err) {
     qpcr.calcPhase = "error";
     qpcr.calcMessage = localizedError(err);
@@ -751,13 +786,40 @@ export function plotConfigForSource(draft: QpcrPlotRunConfig, source: NonNullabl
   const reference = source.reference;
   const isAutomaticYLabel = draft.yLabel === "Relative expression" || draft.yLabel === "Normalized to TBP";
   const yLabel = isAutomaticYLabel ? (reference ? `Normalized to ${reference}` : "Relative expression") : draft.yLabel;
+  const sourceGroups: string[] = [];
+  const sourceGenes: string[] = [];
+  for (const row of source.data.rows) {
+    if (!sourceGroups.includes(row.group)) sourceGroups.push(row.group);
+    if (!sourceGenes.includes(row.gene)) sourceGenes.push(row.gene);
+  }
+  const controlGroup =
+    draft.controlGroup && sourceGroups.includes(draft.controlGroup)
+      ? draft.controlGroup
+      : (sourceGroups[0] ?? "");
+  const customPairs = draft.customPairs.filter(
+    (pair) =>
+      (!pair.gene || sourceGenes.includes(pair.gene)) &&
+      sourceGroups.includes(pair.control) &&
+      sourceGroups.includes(pair.treatment),
+  );
   return {
-    ...draft, yLabel, filePath: source.path, sheetName: source.data.sheet, outputDir: qpcr.plotOutputDir,
-    expression: source.data, referenceGene: reference, normalization: source.normalization,
-    installMissing: qpcr.installMissing, enableStats: source.independent === true,
+    ...draft,
+    yLabel,
+    controlGroup,
+    customPairs,
+    filePath: source.path,
+    sheetName: source.data.sheet,
+    outputDir: qpcr.plotOutputDir,
+    expression: source.data,
+    referenceGene: reference,
+    normalization: source.normalization,
+    installMissing: qpcr.installMissing,
+    enableStats: source.independent === true,
     barOptions: draft.kind === "bar" ? draft.barOptions : undefined,
   };
 }
+
+let plotCancelRequested = false;
 
 export async function runPlot(singleGene?: string): Promise<void> {
   if (qpcr.plotPhase === "running") return;
@@ -768,6 +830,7 @@ export async function runPlot(singleGene?: string): Promise<void> {
     qpcr.plotMessage = t("qpcr.errOutputRequired");
     return;
   }
+  plotCancelRequested = false;
   qpcr.plotPhase = "running";
   qpcr.plotMessage = "";
   qpcr.plotResult = null;
@@ -785,6 +848,11 @@ export async function runPlot(singleGene?: string): Promise<void> {
       folderBatch
         ? await expandBatchTargets()
         : [];
+    if (plotCancelRequested) {
+      qpcr.plotPhase = "cancelled";
+      qpcr.plotMessage = t("status.cancelled");
+      return;
+    }
     if (folderBatch && batch.length === 0) {
       throw new Error(t("qpcr.plotBatchNone"));
     }
@@ -803,6 +871,10 @@ export async function runPlot(singleGene?: string): Promise<void> {
     let completed = 0;
     let cancelled = false;
     for (const target of targets) {
+      if (plotCancelRequested) {
+        cancelled = true;
+        break;
+      }
       const config = buildPlotConfig({
         draft,
         filePath: target.path,
@@ -816,7 +888,7 @@ export async function runPlot(singleGene?: string): Promise<void> {
         : { ...config, barOptions: undefined }, appendPlotLog);
       qpcr.plotResult = result;
       if (!result.ok) {
-        if (result.cancelled || result.error === "QPCR_PLOT_CANCELLED") {
+        if (result.cancelled || result.error === "QPCR_PLOT_CANCELLED" || plotCancelRequested) {
           cancelled = true;
           break;
         }
@@ -824,7 +896,7 @@ export async function runPlot(singleGene?: string): Promise<void> {
       }
       completed += 1;
     }
-    if (cancelled) {
+    if (cancelled || plotCancelRequested) {
       qpcr.plotPhase = "cancelled";
       qpcr.plotMessage = t("status.cancelled");
       return;
@@ -836,9 +908,16 @@ export async function runPlot(singleGene?: string): Promise<void> {
         : t("qpcr.plotDone", { dir: qpcr.plotResult?.outputDir ?? qpcr.plotOutputDir });
     pushToast("success", t("qpcr.plotCompleteToast"));
   } catch (err) {
+    if (plotCancelRequested) {
+      qpcr.plotPhase = "cancelled";
+      qpcr.plotMessage = t("status.cancelled");
+      return;
+    }
     qpcr.plotPhase = "error";
     qpcr.plotMessage = localizedError(err);
     pushToast("error", localizedError(err));
+  } finally {
+    plotCancelRequested = false;
   }
 }
 
@@ -864,6 +943,7 @@ export async function resolvePlotJobId(): Promise<number | null> {
 }
 
 export async function cancelPlot(): Promise<void> {
+  plotCancelRequested = true;
   const jobId = await resolvePlotJobId();
   if (jobId === null) return;
   qpcr.jobId = jobId;

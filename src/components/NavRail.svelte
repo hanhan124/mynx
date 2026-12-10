@@ -38,27 +38,35 @@
     getNavRailWidth(maximized, viewportWidth >= 900),
   );
   const expanded = $derived(railWidth >= 168);
-  let unlisten: UnlistenFn | null = null;
 
   // macOS 27 sidebar rows (every UI style): compact rows, neutral pill.
   const rowHeightClass = "h-9";
   const rowRadiusClass = "rounded-[8px]";
 
   onMount(() => {
+    let unlisten: UnlistenFn | null = null;
+    let disposed = false;
     void (async () => {
       try {
         maximized = await client.isMaximized();
       } catch {
         /* headless/test environment */
       }
-      unlisten = await client.onWindowResized(() => {
-        void client
-          .isMaximized()
-          .then((value) => (maximized = value))
-          .catch(() => {});
-      });
+      try {
+        const stop = await client.onWindowResized(() => {
+          void client
+            .isMaximized()
+            .then((value) => (maximized = value))
+            .catch(() => {});
+        });
+        if (disposed) stop();
+        else unlisten = stop;
+      } catch {
+        /* headless/test environment */
+      }
     })();
     return () => {
+      disposed = true;
       unlisten?.();
     };
   });

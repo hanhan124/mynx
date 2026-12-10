@@ -178,9 +178,12 @@
     navigate(route);
   }
 
+  let enginePopoverOpen = $state(false);
+
   function chooseSearchEngine(value: SearchEngine): void {
     searchEngineTouched = true;
     searchEngine = value;
+    enginePopoverOpen = false;
     void patchSettings({ searchEngine: value });
   }
 
@@ -199,6 +202,7 @@
    * its composer after mount and animates the ghost onto it (320ms).
    */
   function startChatHandoff(query: string): void {
+    document.getElementById("mynx-chat-ghost")?.remove();
     const source = document.querySelector<HTMLElement>(".mynx-home-search");
     if (source) {
       const rect = source.getBoundingClientRect();
@@ -229,6 +233,11 @@
       });
       document.body.appendChild(ghost);
       source.style.opacity = "0";
+      // Safety net: remove the ghost if /chat fails to mount or route changes.
+      setTimeout(() => {
+        if (ghost.isConnected) ghost.remove();
+        if (source.isConnected) source.style.opacity = "";
+      }, 1500);
     }
     queuePendingPrompt(query);
     navigate("/chat");
@@ -298,7 +307,7 @@
           autocapitalize="none"
           spellcheck={false}
         />
-        <Popover.Root>
+        <Popover.Root bind:open={enginePopoverOpen}>
           <Popover.Trigger
             class="mynx-home-engine-btn flex shrink-0 items-center gap-1 rounded-full px-1.5 py-1 text-text-secondary hover:bg-hover hover:text-text"
             aria-label={t("home.searchEngine")}

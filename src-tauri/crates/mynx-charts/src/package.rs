@@ -69,6 +69,14 @@ fn base_name(path: &str) -> &str {
 /// Returns `Ok(true)` on success; an empty request (no entries at all) is a
 /// validation error.
 pub fn export_zip(request: ChartZipRequest, resource_dir: &Path) -> Result<bool, MynxError> {
+    export_zip_with_user_dir(request, resource_dir, None)
+}
+
+pub fn export_zip_with_user_dir(
+    request: ChartZipRequest,
+    resource_dir: &Path,
+    user_templates_dir: Option<&Path>,
+) -> Result<bool, MynxError> {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let mut entries = 0usize;
@@ -93,7 +101,7 @@ pub fn export_zip(request: ChartZipRequest, resource_dir: &Path) -> Result<bool,
     }
 
     if let Some(template_id) = &request.template_id {
-        let dir = manifest::template_dir(resource_dir, template_id)?;
+        let dir = manifest::resolve_template_dir(resource_dir, user_templates_dir, template_id)?;
         for file in TEMPLATE_PACKAGE_FILES {
             // Template metadata files are optional — skip unreadable ones
             // (legacy try/catch around readTextFile).

@@ -72,8 +72,9 @@ interface OpenFence {
 
 /** Rewrite display math and formula-only code; inline `\( \)` / `$ $` already render. */
 export function normalizeMath(markdown: string): string {
-  if (!mayNeedRewrite(markdown)) return markdown;
-  const lines = markdown.split("\n");
+  const normalized = markdown.includes("\r") ? markdown.replace(/\r\n?/g, "\n") : markdown;
+  if (!mayNeedRewrite(normalized)) return normalized;
+  const lines = normalized.split("\n");
   const out: string[] = [];
   let paragraph: string[] = [];
   let fence: OpenFence | null = null;
@@ -290,6 +291,9 @@ function repairLatex(formula: string): string {
     .replace(/\\right\\(?=\s*\\right\b)/g, "")
     // Plain delimiters are valid math too and remain renderable when a model
     // omits a matching `\right` or writes an invalid delimiter after `\left`.
+    // Remove invisible delimiters `\left.` / `\right.` together with their dot
+    // first so we never leave stray literal `.` characters in KaTeX output.
+    .replace(/\\(?:left|right)\s*\./g, "")
     .replace(/\\(?:left|right|middle)\b/g, "");
 }
 

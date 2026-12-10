@@ -1,6 +1,6 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { homeDir, join, resourceDir, tempDir } from "@tauri-apps/api/path";
-import { readTextFile, writeFile, writeTextFile } from "@tauri-apps/plugin-fs";
+import { readTextFile, writeFile } from "@tauri-apps/plugin-fs";
 import type { JsonValue } from "../../lib/contracts/generated/serde_json/JsonValue.js";
 import type { ChartImportedData } from "../../lib/contracts/generated/charts/ChartImportedData.js";
 import type { ChartRunConfig } from "../../lib/contracts/generated/charts/ChartRunConfig.js";
@@ -240,9 +240,17 @@ export function applyPresetConfig(preset: ChartPreset): ChartConfigDraft | null 
   const migratedId = legacyTemplateMigration[savedId] ?? savedId;
   const template = templateById.get(migratedId);
   if (!template) return null;
+  const rawTitleHjust = saved.titleHjust;
+  const coercedTitleHjust =
+    typeof rawTitleHjust === "number"
+      ? rawTitleHjust
+      : typeof rawTitleHjust === "string" && rawTitleHjust.trim() !== "" && Number.isFinite(Number(rawTitleHjust))
+        ? Number(rawTitleHjust)
+        : undefined;
   const merged: ChartConfigDraft = {
     ...createInitialChartConfig(),
     ...(saved as Partial<ChartConfigDraft>),
+    ...(coercedTitleHjust !== undefined ? { titleHjust: coercedTitleHjust } : {}),
     template: template.id,
     // Never restore stale file paths from another machine.
     filePath: "",
@@ -310,6 +318,8 @@ export interface ChartState {
   logText: string;
   lastResult: ChartRunResult | null;
   lastTemplateId: string;
+  /** Monotonic counter bumped on each successful render to bust WebView2 image cache. */
+  resultRevision: number;
   /** Reference image (asset-protocol URL) + load error flag. */
   referenceUrl: string;
   referenceError: boolean;
@@ -334,6 +344,7 @@ export const chartState = $state<ChartState>({
   logText: t("charts.logInitial"),
   lastResult: null,
   lastTemplateId: DEFAULT_TEMPLATE.id,
+  resultRevision: 0,
   referenceUrl: "",
   referenceError: false,
   rFound: null,
@@ -460,6 +471,9 @@ export async function loadPreset(preset: ChartPreset): Promise<void> {
     return;
   }
   chartState.cfg = merged;
+  // Preset clears filePath so clear imported preview state to stay consistent.
+  dataImportSequence += 1;
+  chartState.imported = null;
   resetRunStatus();
   pushToast("info", t("charts.presetLoaded", { name: preset.name }));
   const templateId = merged.template;
@@ -519,15 +533,15 @@ export async function selectTemplate(templateId: string): Promise<void> {
     group: defaults.group,
     size: defaults.size,
   };
-  // Re-map onto the imported data when one is loaded.
-  if (chartState.imported) {
-    applyAutoAssignment(chartState.imported);
-  }
   try {
     const manifest = await loadTemplateManifest(templateId);
     if (requestSequence !== manifestRequestSequence || chartState.selectedTemplateId !== templateId)
       return;
     chartState.manifest = manifest;
+    // Re-map onto the imported data now that the new template's manifest is loaded.
+    if (chartState.imported) {
+      applyAutoAssignment(chartState.imported);
+    }
   } catch (error) {
     if (requestSequence !== manifestRequestSequence || chartState.selectedTemplateId !== templateId)
       return;
@@ -794,12 +808,17 @@ export async function runGeneration(): Promise<void> {
     return;
   }
   startRun();
-  const result = await executeRun();
+  let result: ChartRunResult | null;
+  try {
+    result = await executeRun();
+  } finally {
+    chartState.cancelling = false;
+  }
   if (result === null) return; // prompt state or error already surfaced
-  chartState.cancelling = false;
   if (result.ok && result.outputPath) {
     chartState.lastResult = result;
     chartState.lastTemplateId = template.id;
+    chartState.resultRevision += 1;
     chartState.runPhase = "success";
     const done = t("charts.evDone");
     appendEvent({
@@ -963,7 +982,10 @@ export async function exportResultPackage(zipPath: string): Promise<void> {
       zipPath,
       outputFile: result.outputPath,
       templateId: chartState.lastTemplateId || chartState.cfg.template,
-      readme: "Mynx 科研绘图结果包\n包含图表文件和模板说明。\n",
+      readme:
+        app.language === "zh"
+          ? "Mynx 科研绘图结果包\n包含图表文件和模板说明。\n"
+          : "Mynx Scientific Plot Package\nIncludes rendered figure and template metadata.\n",
       sidecarJson: null,
     };
     await exportChartZip(request);
@@ -1018,7 +1040,8 @@ export async function exportTemplatePackage(
 
 export async function exportPresetsFile(path: string): Promise<void> {
   try {
-    await writeTextFile(path, JSON.stringify(chartState.presets, null, 2));
+    const bytes = new TextEncoder().encode(JSON.stringify(chartState.presets, null, 2));
+    await writeFile(path, bytes);
     pushToast("success", t("charts.presetsExported"));
   } catch (error) {
     pushToast("error", `${t("charts.presetsExportFailed")}: ${detailOf(error)}`);

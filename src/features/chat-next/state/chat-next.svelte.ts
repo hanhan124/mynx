@@ -125,7 +125,27 @@ export function uid(prefix: string): string {
 /* Persistence                                                         */
 /* ------------------------------------------------------------------ */
 
+let saveInFlight = false;
+let unloadHooked = false;
+
+function ensureUnloadFlush(): void {
+  if (unloadHooked || typeof window === "undefined") return;
+  unloadHooked = true;
+  const flushNow = () => {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    if (dirtyConversations.size > 0 || deletedConversations.size > 0 || metaDirty) {
+      flushSave();
+    }
+  };
+  window.addEventListener("pagehide", flushNow);
+  window.addEventListener("beforeunload", flushNow);
+}
+
 function scheduleSave(scope: string | "meta"): void {
+  ensureUnloadFlush();
   if (scope === "meta") metaDirty = true;
   else dirtyConversations.add(scope);
   if (saveTimer) clearTimeout(saveTimer);
@@ -134,16 +154,24 @@ function scheduleSave(scope: string | "meta"): void {
 
 function flushSave(): void {
   saveTimer = null;
+  if (saveInFlight) return;
+  if (dirtyConversations.size === 0 && deletedConversations.size === 0 && !metaDirty) return;
+  saveInFlight = true;
   const changes = { conversations: [...dirtyConversations], deleted: [...deletedConversations], meta: metaDirty };
   dirtyConversations.clear();
   deletedConversations.clear();
   metaDirty = false;
   void repository.save($state.snapshot(chatNext.snapshot), changes).then(
     () => {
+      saveInFlight = false;
       if (saveFailures > 0) pushToast("success", t("chatNext.saveRecovered"));
       saveFailures = 0;
+      if (dirtyConversations.size > 0 || deletedConversations.size > 0 || metaDirty) {
+        flushSave();
+      }
     },
     (error: unknown) => {
+      saveInFlight = false;
       for (const id of changes.conversations) dirtyConversations.add(id);
       for (const id of changes.deleted) deletedConversations.add(id);
       metaDirty ||= changes.meta;
@@ -257,7 +285,10 @@ export async function refreshKeyStatus(): Promise<void> {
 
 export function initChatNext(): Promise<void> {
   if (chatNext.ready) return Promise.resolve();
-  opening ??= openStore();
+  opening ??= openStore().catch((error) => {
+    opening = null;
+    throw error;
+  });
   return opening;
 }
 
@@ -534,7 +565,36 @@ async function maybeCompact(conversationId: string, assistantId: string): Promis
 }
 
 async function runTurn(conversationId: string, assistantIds: string[], query: string): Promise<void> {
-  if (assistantIds[0]) await maybeCompact(conversationId, assistantIds[0]);
+  // Register AbortControllers and streaming state immediately so Stop/Esc,
+  // deleteConversation, and concurrent-turn guards work during compaction & web search.
+  const turnControllers: Record<string, AbortController> = {};
+  for (const id of assistantIds) {
+    const controller = new AbortController();
+    turnControllers[id] = controller;
+    controllers.set(id, controller);
+  }
+  chatNext.streaming = [...chatNext.streaming, ...assistantIds];
+
+  const primarySignal = assistantIds[0] ? turnControllers[assistantIds[0]]?.signal : undefined;
+  const finishPreAbort = () => {
+    for (const id of assistantIds) {
+      const live = liveNode(conversationId, id);
+      if (live && live.status === "streaming") live.status = "stopped";
+      controllers.delete(id);
+    }
+    chatNext.streaming = chatNext.streaming.filter((id) => !assistantIds.includes(id));
+    const owner = liveConversation(conversationId);
+    if (owner) save(owner);
+  };
+
+  if (assistantIds[0] && !primarySignal?.aborted) {
+    await maybeCompact(conversationId, assistantIds[0]);
+  }
+  if (primarySignal?.aborted || !liveConversation(conversationId)) {
+    finishPreAbort();
+    return;
+  }
+
   let sources: SourceRef[] | undefined;
   const ws = chatNext.snapshot.settings.webSearch;
   if (ws?.enabled && ws.provider !== "off" && webSearchReady() && query.trim()) {
@@ -544,18 +604,27 @@ async function runTurn(conversationId: string, assistantIds: string[], query: st
         query,
         { provider: ws.provider, url: ws.url, resultCount: ws.resultCount, apiKey: await secrets.get(WEB_SEARCH_SECRET_REF) },
         await platformFetch(),
+        primarySignal,
       );
     } catch (error) {
-      pushToast("warning", t("chatNext.searchFailed", { detail: errorMessage(error) }));
+      if (!primarySignal?.aborted) {
+        pushToast("warning", t("chatNext.searchFailed", { detail: errorMessage(error) }));
+      }
     } finally {
       chatNext.searching = chatNext.searching.filter((id) => !assistantIds.includes(id));
     }
+  }
+  if (primarySignal?.aborted || !liveConversation(conversationId)) {
+    finishPreAbort();
+    return;
   }
   for (const id of assistantIds) {
     const node = liveNode(conversationId, id);
     if (node && sources?.length) node.sources = sources;
   }
-  await Promise.all(assistantIds.map((id) => generate(conversationId, id, sources ?? [])));
+  await Promise.all(
+    assistantIds.map((id) => generate(conversationId, id, sources ?? [], { controller: turnControllers[id] })),
+  );
 }
 
 /** Send a new user message on the visible branch (optionally to several models). */
@@ -586,12 +655,16 @@ export function sendMessage(text: string, attachments: AttachmentRef[] = []): vo
 }
 
 /** New answer as a sibling of an existing assistant node (current model, or `choice`). */
-export function regenerate(assistantId: string, choice: ModelChoice | null = chatNext.choice): string | null {
+export function regenerate(
+  assistantId: string,
+  choice: ModelChoice | null = chatNext.choice,
+  compareGroup?: string,
+): string | null {
   const conversation = activeConversation();
   const target = conversation ? liveNode(conversation.id, assistantId) : undefined;
   if (!conversation || !target?.parentId || target.role !== "assistant") return null;
   const parent = liveNode(conversation.id, target.parentId);
-  const assistant = addAssistant(conversation, target.parentId, choice);
+  const assistant = addAssistant(conversation, target.parentId, choice, compareGroup);
   touch(conversation, assistant.id);
   save(conversation);
   void runTurn(conversation.id, [assistant.id], parent?.content ?? "");
@@ -607,7 +680,7 @@ export function retry(assistantId: string): void {
     failed.providerId && failed.modelId && validChoice({ providerId: failed.providerId, modelId: failed.modelId })
       ? { providerId: failed.providerId, modelId: failed.modelId }
       : chatNext.choice;
-  const fresh = regenerate(assistantId, choice);
+  const fresh = regenerate(assistantId, choice, failed.compareGroup);
   if (!fresh) return;
   setNodes(conversation.id, removeSubtree(nodesOf(conversation.id), assistantId).nodes);
   conversation.activeLeafId = fresh;
@@ -737,6 +810,7 @@ export function resolveApproval(id: string, allowed: boolean): void {
 }
 
 function requestApproval(nodeId: string, signal: AbortSignal, request: Omit<PendingApproval, "id" | "nodeId">): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
   const id = uid("approval");
   chatNext.approvals = [...chatNext.approvals, { id, nodeId, ...request }];
   return new Promise<boolean>((resolve) => {
@@ -793,18 +867,24 @@ async function generate(
   conversationId: string,
   assistantId: string,
   sources: SourceRef[],
-  options: { continuing?: boolean } = {},
+  options: { continuing?: boolean; controller?: AbortController } = {},
 ): Promise<void> {
   const conversation = liveConversation(conversationId);
   const node = liveNode(conversationId, assistantId);
-  if (!conversation || !node) return;
+  if (!conversation || !node) {
+    controllers.delete(assistantId);
+    chatNext.streaming = chatNext.streaming.filter((id) => id !== assistantId);
+    return;
+  }
   const baseText = options.continuing ? node.content : "";
   const baseReasoning = options.continuing ? node.reasoning ?? "" : "";
   const baseTools = options.continuing ? node.tools ?? [] : [];
 
-  const controller = new AbortController();
+  const controller = options.controller ?? new AbortController();
   controllers.set(assistantId, controller);
-  chatNext.streaming = [...chatNext.streaming, assistantId];
+  if (!chatNext.streaming.includes(assistantId)) {
+    chatNext.streaming = [...chatNext.streaming, assistantId];
+  }
   let session: McpSession | null = null;
 
   const finish = (patch: Partial<MessageNode>) => {
@@ -859,6 +939,11 @@ async function generate(
       if (Object.keys(session.tools).length > 0) tools = session.tools;
     }
 
+    if (controller.signal.aborted) {
+      finish({ status: "stopped", error: undefined });
+      return;
+    }
+
     const params = effectiveParams(conversation);
     const result = streamText({
       model,
@@ -893,22 +978,27 @@ async function generate(
     });
     const merged = [...sources, ...outcome.sources.filter((s) => !sources.some((o) => o.url === s.url))];
     const allTools = [...baseTools, ...outcome.tools.filter((t) => !baseTools.some((b) => b.id === t.id))];
+    const finalStatus = controller.signal.aborted ? "stopped" : outcome.status;
     finish({
-      status: outcome.status,
+      status: finalStatus,
       content: baseText + outcome.text,
       reasoning: baseReasoning + outcome.reasoning || undefined,
       reasoningMs: outcome.reasoningMs ?? node.reasoningMs,
       sources: merged.length > 0 ? merged : undefined,
       tools: allTools.length > 0 ? allTools : undefined,
       usage: outcome.usage,
-      error: outcome.error,
+      error: finalStatus === "stopped" ? undefined : outcome.error,
       finishReason: outcome.finishReason,
     });
-    if (outcome.status === "ok") void autoTitle(conversationId, assistantId);
+    if (finalStatus === "ok") void autoTitle(conversationId, assistantId);
   } catch (error) {
     finish({
       status: controller.signal.aborted ? "stopped" : "error",
-      error: error instanceof MissingApiKeyError ? "no-key" : errorMessage(error),
+      error: controller.signal.aborted
+        ? undefined
+        : error instanceof MissingApiKeyError
+          ? "no-key"
+          : errorMessage(error),
     });
   } finally {
     await session?.close();

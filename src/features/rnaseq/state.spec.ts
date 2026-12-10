@@ -12,8 +12,12 @@ import {
   addBatch,
   addComparison,
   addGroup,
+  applySampleLabels,
   assignSample,
   cancelRun,
+  clearSampleLabels,
+  createGroupWithSamples,
+  createIndividualGroups,
   goStep,
   importCounts,
   initRnaseq,
@@ -21,12 +25,16 @@ import {
   loadConfigFromDialog,
   loadResultDir,
   missingBatchSamples,
+  pickOutputDir,
   poolSamples,
   removeBatch,
   removeComparison,
   removeGroup,
   renameBatch,
   renameGroup,
+  reorderGroup,
+  reorderSampleInGroup,
+  resetOutputDirToInput,
   rnaseq,
   saveConfigToDialog,
   startRun,
@@ -58,6 +66,8 @@ const mocks = vi.hoisted(() => ({
   rnaseqLoadParams: vi.fn(),
   rnaseqMergeConfig: vi.fn(),
   rnaseqReadDeSummary: vi.fn(),
+  rnaseqReadDeTable: vi.fn(),
+  rnaseqReadGeneExpression: vi.fn(),
   rnaseqRun: vi.fn(),
   writeTextFileAt: vi.fn(),
 }));
@@ -94,6 +104,8 @@ vi.mock("./client.js", () => ({
   rnaseqLoadParams: mocks.rnaseqLoadParams,
   rnaseqMergeConfig: mocks.rnaseqMergeConfig,
   rnaseqReadDeSummary: mocks.rnaseqReadDeSummary,
+  rnaseqReadDeTable: mocks.rnaseqReadDeTable,
+  rnaseqReadGeneExpression: mocks.rnaseqReadGeneExpression,
   rnaseqRun: mocks.rnaseqRun,
   writeTextFileAt: mocks.writeTextFileAt,
 }));
@@ -210,6 +222,9 @@ function makeConfig(): RnaSeqConfig {
         gene_expression: true,
         upset: true,
         deg_matrix: true,
+        pca_scree: true,
+        dispersion: true,
+        pvalue_histogram: true,
         inferential_annotations: false,
         top_n: 15,
         label_top: 10,
@@ -228,6 +243,10 @@ function makeImportData(overrides?: Partial<ImportData>): ImportData {
     geneCol: "gene",
     sampleCols: ["s1", "s2"],
     nonzeroCounts: { s1: 5, s2: 3 },
+    librarySizes: { s1: 1000, s2: 800 },
+    integerRatio: 1,
+    idTypeGuess: "symbol",
+    allColumns: ["gene", "s1", "s2"],
     totalGenes: 100,
     preview: [{ gene: "MITF", s1: 4, s2: 1 }],
     previewColumns: ["gene", "s1", "s2"],
@@ -317,6 +336,7 @@ beforeEach(() => {
   rnaseq.tutorialOpen = false;
   rnaseq.selectedSample = "";
   rnaseq.dragOver = false;
+  rnaseq.outputDirIsCustom = false;
   app.toasts.splice(0, app.toasts.length);
   app.tasks.splice(0, app.tasks.length);
   for (const mock of Object.values(mocks)) mock.mockReset();
@@ -342,6 +362,39 @@ describe("initRnaseq", () => {
 });
 
 describe("import", () => {
+  it("defaults output_dir to the imported count file's parent folder and respects manual override", async () => {
+    mocks.rnaseqImportCounts.mockResolvedValue(
+      makeImportData({ sourceFile: "D:\\proj\\exp1\\counts.csv", dataFile: "C:\\cache\\norm.csv" }),
+    );
+    await importCounts("D:\\proj\\exp1\\counts.csv");
+    expect(rnaseq.config.output_dir).toBe("D:\\proj\\exp1");
+    expect(rnaseq.outputDirIsCustom).toBe(false);
+
+    // Importing a second file while auto updates output_dir to the new file's folder
+    mocks.rnaseqImportCounts.mockResolvedValue(
+      makeImportData({ sourceFile: "D:\\proj\\exp2\\counts.csv", dataFile: "C:\\cache\\norm2.csv" }),
+    );
+    await importCounts("D:\\proj\\exp2\\counts.csv");
+    expect(rnaseq.config.output_dir).toBe("D:\\proj\\exp2");
+
+    // Manual override is preserved across subsequent imports
+    mocks.pickOpenDir.mockResolvedValue("E:\\custom_results");
+    await pickOutputDir();
+    expect(rnaseq.config.output_dir).toBe("E:\\custom_results");
+    expect(rnaseq.outputDirIsCustom).toBe(true);
+
+    mocks.rnaseqImportCounts.mockResolvedValue(
+      makeImportData({ sourceFile: "D:\\proj\\exp3\\counts.csv", dataFile: "C:\\cache\\norm3.csv" }),
+    );
+    await importCounts("D:\\proj\\exp3\\counts.csv");
+    expect(rnaseq.config.output_dir).toBe("E:\\custom_results");
+
+    // Resetting restores the current input file's parent folder
+    resetOutputDirToInput();
+    expect(rnaseq.config.output_dir).toBe("D:\\proj\\exp3");
+    expect(rnaseq.outputDirIsCustom).toBe(false);
+  });
+
   it("builds the ImportRequest from the input config and updates the state", async () => {
     const data = makeImportData({ matrixFormatApplied: "featurecounts" });
     mocks.rnaseqImportCounts.mockResolvedValue(data);
@@ -463,7 +516,7 @@ describe("batch editor", () => {
     expect(Object.keys(rnaseq.config.batch)).toEqual(["Batch2"]);
   });
 
-  it("toggles exclusive sample membership and reports missing samples", () => {
+  it("toggles exclusive sample membership, allows toggling off, and reports missing samples", () => {
     rnaseq.importData = makeImportData();
     rnaseq.importData.sampleCols = ["s1", "s2", "s3"];
     rnaseq.config.groups = { G1: ["s1", "s2", "s3"] };
@@ -476,6 +529,9 @@ describe("batch editor", () => {
     expect(rnaseq.config.batch.Batch1).toEqual(["s1"]);
     expect(rnaseq.config.batch.Batch2).toEqual(["s2"]);
     expect(missingBatchSamples()).toEqual(["s3"]);
+    // Toggling an already-assigned sample removes it cleanly
+    toggleBatchSample("Batch2", "s2");
+    expect(rnaseq.config.batch.Batch2).toEqual([]);
     removeBatch("Batch1");
     removeBatch("Batch2");
     expect(missingBatchSamples()).toEqual([]);
@@ -558,6 +614,35 @@ describe("run state machine", () => {
     expect(rnaseq.deSummary).toEqual(summary);
     expect(rnaseq.hasResult).toBe(true);
     expect(lastToast()?.level).toBe("success");
+  });
+
+  it("reuses active run folder for figure-only re-renders when run_name is auto and bumps resultRevision", async () => {
+    seedReadyState();
+    rnaseq.config.output_dir = "C:\\out";
+    rnaseq.config.run_name = "auto";
+    rnaseq.resultDir = "C:\\out\\run_20261209_190000";
+    const beforeRev = rnaseq.resultRevision;
+    mocks.rnaseqRun.mockResolvedValue({
+      ...makeResult(),
+      outputDir: "C:\\out\\run_20261209_190000",
+      runName: "run_20261209_190000",
+    });
+    mocks.rnaseqListResultFiles.mockResolvedValue([
+      { v: 1, name: "volcano_G1_vs_G2.png", subdir: "plots", size: 20, mtimeMs: 2 },
+    ]);
+    mocks.rnaseqReadDeSummary.mockResolvedValue([]);
+
+    await startRun(["plots"]);
+    await flush();
+    const sent = mocks.rnaseqRun.mock.calls.at(-1)?.[0] as {
+      output_dir: string;
+      run_name: string;
+    };
+    expect(sent.output_dir).toBe("C:\\out");
+    expect(sent.run_name).toBe("run_20261209_190000");
+    // Config keeps "auto" so the next full DE run still gets a new timestamped folder.
+    expect(rnaseq.config.run_name).toBe("auto");
+    expect(rnaseq.resultRevision).toBe(beforeRev + 1);
   });
 
   it("marks failed when the engine errors", async () => {
@@ -690,9 +775,10 @@ describe("config IO", () => {
   });
 });
 
-describe("step gating (legacy flow)", () => {
-  it("blocks design/plots without a data file", () => {
+describe("step gating", () => {
+  it("blocks design/plots without a data file or loaded result", () => {
     expect(goStep("design")).toBe(false);
+    expect(goStep("plots")).toBe(false);
     expect(rnaseq.step).toBe("import");
     expect(lastToast()?.level).toBe("info");
     rnaseq.config.data_file = "C:\\data\\norm.csv";
@@ -700,10 +786,8 @@ describe("step gating (legacy flow)", () => {
     expect(rnaseq.step).toBe("design");
   });
 
-  it("blocks plots until a result is loaded", () => {
+  it("allows pre-configuring plots as soon as a data file is imported", () => {
     rnaseq.config.data_file = "C:\\data\\norm.csv";
-    expect(goStep("plots")).toBe(false);
-    rnaseq.hasResult = true;
     expect(goStep("plots")).toBe(true);
     expect(rnaseq.step).toBe("plots");
   });
@@ -726,5 +810,37 @@ describe("R package installation", () => {
     await installMissingPackages();
     expect(rnaseq.installPhase).toBe("error");
     expect(lastToast()?.level).toBe("error");
+  });
+});
+
+describe("sample workbench quick grouping & batch rename actions", () => {
+  it("creates a group directly with selected samples and supports individual single-replicate grouping", () => {
+    rnaseq.importData = makeImportData({ sampleCols: ["iPSC_01", "CX2_7", "CX2_3"] });
+    const created = createGroupWithSamples("hiRPE", ["CX2_7", "CX2_3"]);
+    expect(created).toBe("hiRPE");
+    expect(rnaseq.config.groups["hiRPE"]).toEqual(["CX2_7", "CX2_3"]);
+
+    applySampleLabels({ iPSC_01: "hiPSC", CX2_7: "hiRPE D28", CX2_3: "CX2_3" });
+    expect(rnaseq.config.sample_labels).toEqual({ iPSC_01: "hiPSC", CX2_7: "hiRPE D28" });
+
+    const count = createIndividualGroups(["iPSC_01", "CX2_7"]);
+    expect(count).toBe(2);
+    expect(rnaseq.config.groups["hiPSC"]).toEqual(["iPSC_01"]);
+    expect(rnaseq.config.groups["hiRPE D28"]).toEqual(["CX2_7"]);
+    expect(rnaseq.config.groups["hiRPE"]).toEqual(["CX2_3"]);
+
+    clearSampleLabels(["iPSC_01"]);
+    expect(rnaseq.config.sample_labels).toEqual({ CX2_7: "hiRPE D28" });
+  });
+
+  it("reorders groups and samples via drag-and-drop helpers preserving order", () => {
+    rnaseq.config.groups = { A: ["a1", "a2", "a3"], B: ["b1"], C: ["c1"] };
+    reorderGroup("C", "A", "before");
+    expect(Object.keys(rnaseq.config.groups)).toEqual(["C", "A", "B"]);
+    reorderGroup("C", "B", "after");
+    expect(Object.keys(rnaseq.config.groups)).toEqual(["A", "B", "C"]);
+
+    reorderSampleInGroup("A", "a3", "a1");
+    expect(rnaseq.config.groups["A"]).toEqual(["a3", "a1", "a2"]);
   });
 });

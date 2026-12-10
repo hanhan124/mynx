@@ -184,7 +184,7 @@ fn patch_rdml(root: &mut Element, document: &RunDocument) -> Result<(), MynxErro
     let mut target_roles = BTreeMap::<String, bool>::new();
     for target in all_target_names {
         target_roles.insert(target.clone(), reference_targets.contains(&target));
-        let external_uses = run_uses_id(root, "target", &target, Some(selected_run_index));
+        let external_uses = run_uses_id(root, "tar", &target, Some(selected_run_index));
         let target_node = if let Some(target) = direct_child_by_id_mut(root, "target", &target) {
             target
         } else {

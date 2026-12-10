@@ -48,14 +48,15 @@ export function groupConversations(
   now: number,
   options: { archived?: boolean } = {},
 ): SidebarSection[] {
+  const archivedMode = Boolean(options.archived);
   const visible = conversations
-    .filter((c) => Boolean(c.archived) === Boolean(options.archived))
+    .filter((c) => Boolean(c.archived) === archivedMode)
     .slice()
     .sort(newestFirst);
   const sections: SidebarSection[] = [];
-  const pinned = visible.filter((c) => c.pinned && !c.folderId);
+  const pinned = visible.filter((c) => c.pinned && (archivedMode || !c.folderId));
   if (pinned.length > 0) sections.push({ key: "pinned", kind: "pinned", conversations: pinned });
-  const loose = visible.filter((c) => !c.pinned && !c.folderId);
+  const loose = visible.filter((c) => !c.pinned && (archivedMode || !c.folderId));
   for (const group of TIME_GROUPS) {
     const list = loose.filter((c) => timeGroupOf(c.updatedAt, now) === group);
     if (list.length > 0) sections.push({ key: group, kind: "time", group, conversations: list });

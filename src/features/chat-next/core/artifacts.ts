@@ -47,8 +47,9 @@ export interface FoundBlock {
 
 /** Previewable blocks in one markdown answer, in order. Unclosed fences are ignored. */
 export function findBlocks(markdown: string): FoundBlock[] {
+  const normalized = markdown.includes("\r") ? markdown.replace(/\r\n?/g, "\n") : markdown;
   const blocks: FoundBlock[] = [];
-  for (const match of markdown.matchAll(FENCE)) {
+  for (const match of normalized.matchAll(FENCE)) {
     const code = (match[2] ?? "").replace(/\s+$/, "");
     const kind = kindOf(match[1] ?? "", code);
     if (kind && code.trim()) blocks.push({ kind, code, title: titleOf(kind, code) });

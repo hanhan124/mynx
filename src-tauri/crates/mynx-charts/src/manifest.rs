@@ -22,14 +22,25 @@ pub fn is_safe_id(id: &str) -> bool {
         && !id.contains("..")
 }
 
-/// `<resource_dir>/r/chart-templates/<template_id>` after validating the id as
-/// a single safe directory name (no separators, dots-walks or drive letters).
-pub(crate) fn template_dir(resource_dir: &Path, template_id: &str) -> Result<PathBuf, MynxError> {
+/// Resolve a template directory, checking `user_templates_dir/<id>` first
+/// (when present and containing `manifest.json`) before falling back to
+/// `<resource_dir>/r/chart-templates/<id>`.
+pub fn resolve_template_dir(
+    resource_dir: &Path,
+    user_templates_dir: Option<&Path>,
+    template_id: &str,
+) -> Result<PathBuf, MynxError> {
     if !is_safe_id(template_id) {
         return Err(MynxError::validation(format!(
             "模板标识不合法: {}",
             template_id
         )));
+    }
+    if let Some(user_dir) = user_templates_dir {
+        let candidate = user_dir.join(template_id);
+        if candidate.join("manifest.json").is_file() {
+            return Ok(candidate);
+        }
     }
     Ok(resource_dir
         .join("r")
@@ -37,10 +48,14 @@ pub(crate) fn template_dir(resource_dir: &Path, template_id: &str) -> Result<Pat
         .join(template_id))
 }
 
-/// Parse one template's manifest. Unknown fields are ignored (they land in the
-/// contract's `extra` map).
-pub fn read_manifest(template_id: &str, resource_dir: &Path) -> Result<ChartTemplateManifest, MynxError> {
-    let dir = template_dir(resource_dir, template_id)?;
+/// Parse one template's manifest, checking an optional user-installed
+/// template directory before bundled app resources.
+pub fn read_manifest_with_user_dir(
+    template_id: &str,
+    resource_dir: &Path,
+    user_templates_dir: Option<&Path>,
+) -> Result<ChartTemplateManifest, MynxError> {
+    let dir = resolve_template_dir(resource_dir, user_templates_dir, template_id)?;
     let manifest_path = dir.join("manifest.json");
     let bytes = fs::read(&manifest_path).map_err(|_| {
         MynxError::not_found(format!("模板清单不存在: {}", manifest_path.to_string_lossy()))
@@ -54,20 +69,45 @@ pub fn read_manifest(template_id: &str, resource_dir: &Path) -> Result<ChartTemp
     })
 }
 
+/// Parse one template's manifest. Unknown fields are ignored (they land in the
+/// contract's `extra` map).
+pub fn read_manifest(template_id: &str, resource_dir: &Path) -> Result<ChartTemplateManifest, MynxError> {
+    read_manifest_with_user_dir(template_id, resource_dir, None)
+}
+
+fn collect_template_ids(root: &Path, out: &mut std::collections::BTreeSet<String>) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_safe_id(&name) {
+                out.insert(name);
+            }
+        }
+    }
+}
+
+/// Installed template ids from both bundled `<resource_dir>/r/chart-templates`
+/// and optional user-installed `<app_data_dir>/chart-templates`, sorted and
+/// deduplicated.
+pub fn list_templates_with_user_dir(
+    resource_dir: &Path,
+    user_templates_dir: Option<&Path>,
+) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    collect_template_ids(&resource_dir.join("r").join("chart-templates"), &mut names);
+    if let Some(user_dir) = user_templates_dir {
+        collect_template_ids(user_dir, &mut names);
+    }
+    names.into_iter().collect()
+}
+
 /// Installed template ids (directory names under `r/chart-templates`),
 /// sorted; an empty or missing directory yields an empty list.
 pub fn list_templates(resource_dir: &Path) -> Vec<String> {
-    let root = resource_dir.join("r").join("chart-templates");
-    let Ok(entries) = fs::read_dir(&root) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter(|entry| entry.file_type().map(|t| t.is_dir()).unwrap_or(false))
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    names
+    list_templates_with_user_dir(resource_dir, None)
 }
 
 #[cfg(test)]

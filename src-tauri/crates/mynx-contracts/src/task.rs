@@ -44,6 +44,8 @@ pub enum TaskKind {
     QpcrPlot,
     QpcrExcel,
     RnaseqRun,
+    RnaseqEnrich,
+    RnaseqEnrichPlot,
     ChartRun,
     RInstall,
     RDependencyCheck,

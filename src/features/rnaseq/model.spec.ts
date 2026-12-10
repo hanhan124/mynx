@@ -4,15 +4,28 @@ import type { RnaSeqConfig } from "../../lib/contracts/generated/rnaseq/RnaSeqCo
 import {
   ADDITIONAL_BOOLEAN_KEYS,
   ADDITIONAL_BOOLEAN_LABEL_KEYS,
+  REPLICATE_ONLY_PLOT_KEYS,
+  REPLICATE_ONLY_PLOT_LABEL_KEYS,
   autoComparisonName,
   baseName,
+  buildMethodsMarkdown,
+  buildSampleSheetCsv,
   cleanGeneClusters,
   cleanGeneList,
+  detectBatchConfounding,
+  effectiveComparisonEngine,
   formatFileSize,
+  groupResultFigures,
+  inferGroupsFromSamples,
   joinPath,
   parentDir,
   parseGeneList,
+  parsePastedColumn,
+  parseSampleSheetCsv,
+  previewBatchRename,
   renameMapKey,
+  replicationRegimeOf,
+  requiredPackagesForConfig,
   RNA_SEQ_REQUIRED_PACKAGES,
   sanitizeComparisonName,
   validComparisonsOf,
@@ -132,6 +145,9 @@ function configWith(
         gene_expression: true,
         upset: true,
         deg_matrix: true,
+        pca_scree: true,
+        dispersion: true,
+        pvalue_histogram: true,
         inferential_annotations: false,
         top_n: 15,
         label_top: 10,
@@ -271,8 +287,139 @@ describe("catalogs", () => {
   it("exposes the additional-plot boolean keys with labels", () => {
     expect(ADDITIONAL_BOOLEAN_KEYS).toContain("library_size");
     expect(ADDITIONAL_BOOLEAN_KEYS).toContain("deg_matrix");
+    expect(ADDITIONAL_BOOLEAN_KEYS).toContain("pca_scree");
     for (const key of ADDITIONAL_BOOLEAN_KEYS) {
       expect(ADDITIONAL_BOOLEAN_LABEL_KEYS[key]).toMatch(/^rnaseq\./);
     }
+    expect(REPLICATE_ONLY_PLOT_KEYS).toEqual([
+      "dispersion",
+      "pvalue_histogram",
+      "inferential_annotations",
+    ]);
+    for (const key of REPLICATE_ONLY_PLOT_KEYS) {
+      expect(REPLICATE_ONLY_PLOT_LABEL_KEYS[key]).toMatch(/^rnaseq\./);
+    }
+  });
+});
+
+describe("scientific design & gallery helpers", () => {
+  it("detects batch x group confounding vs balanced designs", () => {
+    const confoundedCfg = configWith({ WT: ["w1", "w2"], KO: ["k1", "k2"] }, []);
+    confoundedCfg.batch = { B1: ["w1", "w2"], B2: ["k1", "k2"] };
+    expect(detectBatchConfounding(confoundedCfg).confounded).toBe(true);
+
+    const balancedCfg = configWith({ WT: ["w1", "w2"], KO: ["k1", "k2"] }, []);
+    balancedCfg.batch = { B1: ["w1", "k1"], B2: ["w2", "k2"] };
+    expect(detectBatchConfounding(balancedCfg).confounded).toBe(false);
+  });
+
+  it("resolves per-comparison effective engine accurately for mixed replication", () => {
+    const cfg = configWith({ WT: ["w1", "w2"], KO: ["k1", "k2"], Single: ["s1"] }, []);
+    const rep = effectiveComparisonEngine({ name: "c1", case: "KO", control: "WT", mode: "auto" }, cfg);
+    expect(rep.path).toBe("replicate");
+    expect(rep.exploratory).toBe(false);
+
+    const noRep = effectiveComparisonEngine({ name: "c2", case: "Single", control: "WT", mode: "auto" }, cfg);
+    expect(noRep.path).toBe("noreplicate");
+    expect(noRep.exploratory).toBe(true);
+  });
+
+  it("classifies replication regimes cleanly across none, all_replicate, all_noreplicate, and mixed", () => {
+    expect(replicationRegimeOf(configWith({}, [])).regime).toBe("none");
+
+    const allRep = replicationRegimeOf(
+      configWith(
+        { WT: ["w1", "w2", "w3", "w4"], KO: ["k1", "k2", "k3"] },
+        [{ name: "KO_vs_WT", case: "KO", control: "WT", mode: "auto" }],
+      ),
+    );
+    expect(allRep.regime).toBe("all_replicate");
+    expect(allRep.showReplicateControls).toBe(true);
+    expect(allRep.showNoReplicateControls).toBe(false);
+    expect(allRep.canDrawEllipse).toBe(true);
+
+    const allNoRep = replicationRegimeOf(
+      configWith(
+        { A: ["s1"], B: ["s2"], C: ["s3"] },
+        [{ name: "B_vs_A", case: "B", control: "A", mode: "auto" }],
+      ),
+    );
+    expect(allNoRep.regime).toBe("all_noreplicate");
+    expect(allNoRep.showReplicateControls).toBe(false);
+    expect(allNoRep.showNoReplicateControls).toBe(true);
+    expect(allNoRep.canDrawEllipse).toBe(false);
+
+    const mixed = replicationRegimeOf(
+      configWith(
+        { WT: ["w1", "w2"], KO: ["k1", "k2"], Pilot: ["p1"] },
+        [
+          { name: "KO_vs_WT", case: "KO", control: "WT", mode: "auto" },
+          { name: "Pilot_vs_WT", case: "Pilot", control: "WT", mode: "auto" },
+        ],
+      ),
+    );
+    expect(mixed.regime).toBe("mixed");
+    expect(mixed.replicateComparisons).toBe(1);
+    expect(mixed.noreplicateComparisons).toBe(1);
+    expect(mixed.showReplicateControls).toBe(true);
+    expect(mixed.showNoReplicateControls).toBe(true);
+    expect(mixed.canDrawEllipse).toBe(false);
+  });
+
+  it("infers groups from sample prefixes and round-trips colData CSV", () => {
+    const inferred = inferGroupsFromSamples(["Ctrl_1", "Ctrl_2", "Treat_1", "Treat_2"]);
+    expect(inferred).toEqual({ Ctrl: ["Ctrl_1", "Ctrl_2"], Treat: ["Treat_1", "Treat_2"] });
+
+    const cfg = configWith({ Ctrl: ["Ctrl_1"], Treat: ["Treat_1"] }, []);
+    cfg.batch = { B1: ["Ctrl_1", "Treat_1"] };
+    cfg.sample_labels = { Ctrl_1: "Control A" };
+    const csv = buildSampleSheetCsv(cfg, ["Ctrl_1", "Treat_1"]);
+    const parsed = parseSampleSheetCsv(csv, ["Ctrl_1", "Treat_1"]);
+    expect(parsed.matchedCount).toBe(2);
+    expect(parsed.groups).toEqual({ Ctrl: ["Ctrl_1"], Treat: ["Treat_1"] });
+    expect(parsed.sampleLabels).toEqual({ Ctrl_1: "Control A" });
+  });
+
+  it("collapses multi-format result files and includes shrink packages dynamically", () => {
+    const grouped = groupResultFigures([
+      { v: 1, name: "volcano_A.png", subdir: "plots", size: 100, mtimeMs: 1 },
+      { v: 1, name: "volcano_A.pdf", subdir: "plots", size: 200, mtimeMs: 1 },
+    ]);
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0].primary.name).toBe("volcano_A.png");
+    expect(grouped[0].variants).toHaveLength(2);
+
+    const cfg = configWith({ A: ["a1", "a2"], B: ["b1", "b2"] }, []);
+    cfg.de.shrink = "apeglm";
+    expect(requiredPackagesForConfig(cfg)).toContain("apeglm");
+    expect(buildMethodsMarkdown(cfg, [])).toContain("DESeq2 Wald test with apeglm LFC shrinkage");
+  });
+
+  it("previews batch display renames (replace, by_group, affix) and parses Excel paste columns", () => {
+    const samples = ["S1_counts", "S2_counts", "S3_counts"];
+    const groups = { hiPSC: ["S1_counts"], hiRPE: ["S2_counts", "S3_counts"] };
+
+    const rep = previewBatchRename(samples, {}, groups, {
+      mode: "replace",
+      find: "_counts",
+      replace: "",
+    });
+    expect(rep.map((r) => r.after)).toEqual(["S1", "S2", "S3"]);
+    expect(rep.every((r) => r.changed)).toBe(true);
+
+    const byGrp = previewBatchRename(samples, {}, groups, {
+      mode: "by_group",
+      separator: "-",
+    });
+    expect(byGrp.map((r) => r.after)).toEqual(["hiPSC", "hiRPE-1", "hiRPE-2"]);
+
+    const affixed = previewBatchRename(["A"], {}, {}, { mode: "affix", prefix: "pre_", suffix: "_D7" });
+    expect(affixed[0].after).toBe("pre_A_D7");
+
+    expect(parsePastedColumn("hiPSC\thiPSC\r\nhiRPE D28\r\nhiRPE D42\r\n")).toEqual([
+      "hiPSC",
+      "hiRPE D28",
+      "hiRPE D42",
+    ]);
   });
 });

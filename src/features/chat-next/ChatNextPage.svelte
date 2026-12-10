@@ -72,20 +72,31 @@
   ] as const;
 
   onMount(() => {
+    let disposed = false;
     reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     void (async () => {
-      await initChatNext();
-      await tick();
-      const pending = consumePendingPrompt();
-      await playGhostHandoff();
-      if (pending && usableProviders().length > 0) {
-        newConversation();
-        sendMessage(pending);
+      try {
+        await initChatNext();
+        if (disposed) return;
+        await tick();
+        const pending = consumePendingPrompt();
+        await playGhostHandoff();
+        if (disposed) return;
+        if (pending && usableProviders().length > 0) {
+          newConversation();
+          sendMessage(pending);
+        }
+        if (consumeSettingsRequest()) openSettings("providers");
+        composer?.focus();
+      } catch (error) {
+        document.getElementById("mynx-chat-ghost")?.remove();
+        console.error("chat-next failed to initialize", error);
       }
-      if (consumeSettingsRequest()) openSettings("providers");
-      composer?.focus();
     })();
-    return () => document.getElementById("mynx-chat-ghost")?.remove();
+    return () => {
+      disposed = true;
+      document.getElementById("mynx-chat-ghost")?.remove();
+    };
   });
 
   /** Home search box handoff: its ghost glides onto the composer, then goes. */

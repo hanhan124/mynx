@@ -101,12 +101,12 @@ fn build_windows_script(
         lines.push("$exitCode = 1".to_string());
         lines.push("try {".to_string());
         lines.push(format!(
-            "Copy-Item -LiteralPath {} -Destination {} -Recurse -Force",
-            q(output_dir),
-            q(stage_base)
+            "[System.IO.Directory]::CreateDirectory({}) | Out-Null",
+            q(stage_output_dir)
         ));
         lines.push(format!(
-            "[System.IO.Directory]::CreateDirectory({}) | Out-Null",
+            "Get-ChildItem -LiteralPath {} -Force | Copy-Item -Destination {} -Recurse -Force",
+            q(output_dir),
             q(stage_output_dir)
         ));
         lines.push(format!(
@@ -234,7 +234,8 @@ pub async fn run_engine(
         String::new()
     };
     let stage_output_dir = if staging {
-        join_path(&[&stage_base, run_name])
+        // Use a fixed ASCII subfolder so non-ASCII run_name values stay ASCII-safe.
+        join_path(&[&stage_base, "run"])
     } else {
         String::new()
     };
@@ -393,7 +394,7 @@ pub async fn run_script(
         )
     } else {
         format!(
-            "{} {} {}",
+            "exec {} {} {}",
             proc::sh_quote(rscript),
             proc::sh_quote(script_path),
             proc::sh_quote(params_path),
@@ -579,12 +580,12 @@ mod tests {
             .contains("[System.IO.Directory]::CreateDirectory('C:/out/run/prepared') | Out-Null"));
         assert!(script.contains("[System.IO.Directory]::CreateDirectory('C:/t/stage') | Out-Null"));
         assert!(script.contains("$exitCode = 1\ntry {"));
-        assert!(script.contains(
-            "Copy-Item -LiteralPath 'C:/out/run' -Destination 'C:/t/stage' -Recurse -Force"
-        ));
         assert!(
             script.contains("[System.IO.Directory]::CreateDirectory('C:/t/stage/run') | Out-Null")
         );
+        assert!(script.contains(
+            "Get-ChildItem -LiteralPath 'C:/out/run' -Force | Copy-Item -Destination 'C:/t/stage/run' -Recurse -Force"
+        ));
         assert!(script.contains(
             "Copy-Item -LiteralPath 'C:/t/target.json' -Destination 'C:/out/run/prepared/params.json' -Force"
         ));
