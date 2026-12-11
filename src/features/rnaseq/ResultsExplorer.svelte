@@ -606,8 +606,11 @@
               {t("rnaseq.clickRowInspectDeg")}
             </span>
           </div>
-          <div class="overflow-x-auto">
-            <table class="w-full text-left text-callout">
+          <p class="mynx-table-hint px-3 py-1 text-footnote text-text-secondary">{t("layout.tableScrollHint")}</p>
+          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+          <div class="mynx-scroll-region overflow-x-auto"
+            role="region" aria-label={t("rnaseq.deSummaryComparison")} tabindex="0">
+            <table class="w-full min-w-max text-left text-callout">
               <thead>
                 <tr class="border-b border-separator text-footnote text-text-secondary">
                   <th class="px-3 py-2 font-medium">{t("rnaseq.deSummaryComparison")}</th>
@@ -970,8 +973,11 @@
               </div>
             {/if}
 
-            <div class="max-h-[460px] overflow-auto">
-              <table class="w-full text-left text-footnote">
+            <p class="mynx-table-hint px-3 py-1 text-footnote text-text-secondary">{t("layout.tableScrollHint")}</p>
+          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+          <div class="mynx-scroll-region max-h-[460px] overflow-auto"
+            role="region" aria-label={t("rnaseq.results")} tabindex="0">
+              <table class="w-full min-w-max text-left text-footnote">
                 <thead class="sticky top-0 z-10 border-b border-separator bg-elevated/95 text-text-secondary backdrop-blur">
                   <tr>
                     <th class="w-7 px-2 py-1.5"></th>

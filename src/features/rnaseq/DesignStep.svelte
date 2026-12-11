@@ -126,8 +126,7 @@
   }
 
   async function runAndOpenResults(steps: string[]): Promise<void> {
-    await startRun(steps);
-    if (rnaseq.status === "done") rnaseq.step = "results";
+    if (await startRun(steps)) rnaseq.step = "results";
   }
 </script>
 

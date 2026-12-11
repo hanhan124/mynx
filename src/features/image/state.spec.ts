@@ -107,8 +107,9 @@ function resetState(): void {
   imageState.running = false;
   imageState.cancelling = false;
   imageState.cancelRequested = false;
-  imageState.progress = null;
-  imageState.progressText = "";
+  imageState.progressTotal = 0;
+  imageState.conversionError = "";
+  imageState.watermarkSkipped = false;
   imageState.jobId = null;
   app.toasts.splice(0, app.toasts.length);
   for (const mock of Object.values(mocks)) mock.mockReset();
@@ -559,7 +560,7 @@ describe("conversion run and events", () => {
     expect(imageState.running).toBe(true);
     expect(imageState.jobId).toBe(42);
     expect(imageState.summary).toBeNull();
-    expect(imageState.progress).toBe(0);
+    expect(imageState.progressTotal).toBe(0);
   });
 
   it("sends a cancel requested before the backend returns the job id", async () => {
@@ -613,8 +614,7 @@ describe("conversion run and events", () => {
       });
     }
     expect(imageState.results).toHaveLength(3);
-    expect(imageState.progress).toBe(75);
-    expect(imageState.progressText).toContain("(3/4)");
+    expect(imageState.progressTotal).toBe(4);
 
     const before = app.toasts.length;
     handleConvertEvent({
@@ -628,7 +628,6 @@ describe("conversion run and events", () => {
     });
     expect(imageState.summary?.ok).toBe(3);
     expect(imageState.running).toBe(false);
-    expect(imageState.progress).toBeNull();
     expect(imageState.jobId).toBeNull();
     expect(lastToast()?.level).toBe("info");
     expect(lastToast()?.message).toBe("3 个成功，1 个失败");
@@ -685,7 +684,6 @@ describe("conversion run and events", () => {
     appendFiles(["C:/a.png"]);
     await runConversion();
     expect(imageState.running).toBe(false);
-    expect(imageState.progress).toBeNull();
     expect(lastToast()?.level).toBe("error");
     expect(lastToast()?.message).toBe("失败: boom");
   });

@@ -35,6 +35,7 @@
   let loadedRoute = $state<string | null>(null);
   let pageLoadFailed = $state(false);
   let retrySequence = $state(0);
+  let sidebarMode = $state<"auto" | "expanded" | "collapsed" | "sized">("auto");
   let windowMaximized = $state(false);
   let viewportWidth = $state(typeof window === "undefined" ? 1120 : window.innerWidth);
   // Toolbar scroll-edge: glass + hairline only while content sits under it.
@@ -48,9 +49,13 @@
       document.getElementById("mynx-chat-ghost")?.remove();
     }
   });
-  const sidebarWidth = $derived(
-    getNavRailWidth(windowMaximized, viewportWidth >= 900),
-  );
+  const preferredSidebarWidth = $derived(getNavRailWidth(windowMaximized, viewportWidth >= 900));
+  const sidebarLimit = $derived(Math.min(280, Math.round(viewportWidth * 0.4)));
+  const sidebarWidth = $derived.by(() => {
+    if (sidebarMode === "collapsed" || (sidebarMode === "auto" && viewportWidth < 900)) return 72;
+    const width = sidebarMode === "expanded" ? Math.max(168, preferredSidebarWidth) : preferredSidebarWidth;
+    return Math.min(width, sidebarLimit);
+  });
 
   onMount(() => {
     let unlisten: (() => void) | null = null;
@@ -154,7 +159,10 @@
   style={`--mynx-nav-rail-width: ${sidebarWidth}px`}
   data-scrolled={workspaceScrolled ? "true" : "false"}
 >
-  <TitleBar />
+  <TitleBar
+    sidebarExpanded={sidebarWidth >= 168}
+    onToggleSidebar={() => (sidebarMode = sidebarWidth < 168 ? "expanded" : "collapsed")}
+  />
   <UpdateBanner />
   <div class="mynx-shell-body flex min-h-0 flex-1">
     <NavRail railWidth={sidebarWidth} />
@@ -162,10 +170,13 @@
       label={t("layout.resizeSidebar")}
       value={sidebarWidth}
       min={64}
-      max={280}
+      max={sidebarLimit}
       alwaysVisible
       edgeStart
-      onresize={(width) => setPanelWidth("navRail", width)}
+      onresize={(width) => {
+        sidebarMode = "sized";
+        setPanelWidth("navRail", width);
+      }}
       oncommit={savePanelWidths}
     />
     <main

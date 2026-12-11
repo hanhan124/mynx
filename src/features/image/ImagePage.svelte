@@ -183,6 +183,7 @@
 
   let presetPopoverOpen = $state(false);
   let presetModalOpen = $state(false);
+  let clearFilesOpen = $state(false);
   let newPresetName = $state("");
   let showOnlyFailed = $state(false);
   let hadSummary = false;
@@ -336,6 +337,7 @@
     clearAll();
     imageState.results = [];
     imageState.summary = null;
+    imageState.conversionError = "";
     stageTab = "preview";
     focusedFileIndex = null;
     await tick();
@@ -515,7 +517,7 @@
     <!-- ── Main Column: Unified Hero Dropzone / Live Preview + Filmstrip / Files / Results ── -->
     <div
       bind:this={stageEl}
-      class="mynx-card mynx-img-stage flex min-h-0 flex-col overflow-hidden"
+      class="mynx-card mynx-content-surface mynx-img-stage flex min-h-0 flex-col overflow-hidden"
     >
       {#if files.length === 0 && !summary}
         <div class="flex min-h-0 flex-1 flex-col items-center justify-center p-3 text-center sm:p-4">
@@ -679,7 +681,7 @@
                 <button
                   type="button"
                   class="mynx-btn mynx-btn-ghost h-7 w-7 min-h-7 justify-center rounded-full p-0 text-danger"
-                  onclick={() => void clearFilesAndFocus()}
+                  onclick={() => (clearFilesOpen = true)}
                   disabled={running}
                   aria-label={t("imgconv.clear")}
                   title={t("imgconv.clear")}
@@ -987,7 +989,7 @@
     </div>
 
     <!-- ── Right Column: macOS 27 Export Inspector ────────────────────────── -->
-    <aside class="mynx-card mynx-img-inspector flex min-h-0 min-w-0 flex-col overflow-hidden">
+    <aside class="mynx-card mynx-content-surface mynx-img-inspector flex min-h-0 min-w-0 flex-col overflow-hidden">
       <div class="flex items-center gap-2 border-b border-border px-3 py-2">
         <IconAdjustments
           size={15}
@@ -1978,77 +1980,110 @@
         </section>
       </div>
 
-      <!-- Sticky Inspector Export Footer -->
-      <div class="flex flex-col gap-2 border-t border-border p-3">
-        {#if imageState.collectingFiles}
-          <p class="text-footnote text-text-secondary" role="status">
-            {t("imgconv.collectingFiles")}
-          </p>
-        {/if}
-        {#if running}
-          <div class="flex flex-col gap-1">
-            <div class="flex items-center justify-between gap-2 text-footnote text-text-secondary">
-              <span class="mynx-truncate">{imageState.progressText}</span>
-              {#if imageState.progress !== null}
-                <span class="mynx-num shrink-0">{imageState.progress}%</span>
-              {/if}
-            </div>
-            {#if imageState.progress !== null}
-              <progress
-                class="mynx-progress"
-                value={imageState.progress}
-                max={100}
-                aria-label={t("imgconv.progress")}
-              ></progress>
-            {/if}
-          </div>
-        {/if}
-        <div class="flex items-center gap-2">
-          <button
-            type="button"
-            class="mynx-btn mynx-btn-primary w-full min-w-0 flex-1"
-            onclick={() => void runConversion()}
-            disabled={running || imageState.collectingFiles || files.length === 0}
-          >
-            <IconCheck
-              size={14}
-              stroke={2}
-              class={files.length === 0 ? "hidden" : ""}
-              aria-hidden="true"
-            />
-            <span class="mynx-truncate">
-              {#if running}
-                {t("imgconv.converting")}
-              {:else if imageState.collectingFiles}
-                {t("imgconv.collectingFiles")}
-              {:else if files.length > 0 && settings.outputFormat === "pdf" && settings.pdfMerge}
-                {t("imgconv.mergeShort", { count: files.length })}
-              {:else if files.length > 0}
-                {t("imgconv.exportShort", {
-                  count: files.length,
-                  format: shortFormatLabel,
-                })}
-              {:else}
-                {t("imgconv.chooseFirst")}
-              {/if}
-            </span>
-          </button>
-          {#if running}
-            <button
-              type="button"
-              class="mynx-btn mynx-btn-danger shrink-0"
-              onclick={cancelConversion}
-              disabled={imageState.cancelling}
-            >
-              <IconPlayerStop size={14} stroke={1.75} aria-hidden="true" />
-              {imageState.cancelling ? t("imgconv.cancelling") : t("common.cancel")}
-            </button>
-          {/if}
-        </div>
-      </div>
     </aside>
   </div>
+  <footer class="mynx-card flex shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-2">
+    {#if imageState.collectingFiles}
+      <p class="text-footnote text-text-secondary" role="status">
+        {t("imgconv.collectingFiles")}
+      </p>
+    {/if}
+    {#if running}
+      <div class="min-w-0 flex-1 basis-40">
+        <div class="flex flex-wrap items-center justify-between gap-x-2 text-footnote text-text-secondary">
+          <span>{t("imgconv.converting")}</span>
+          {#if imageState.progressTotal > 0}
+            <span class="mynx-num">{t("imgconv.processed", {
+              done: imageState.results.length,
+              total: imageState.progressTotal,
+            })}</span>
+          {/if}
+        </div>
+        <progress
+          class="mynx-progress"
+          value={imageState.progressTotal > 0 ? imageState.results.length : undefined}
+          max={imageState.progressTotal || 1}
+          aria-label={t("imgconv.progress")}
+        ></progress>
+      </div>
+    {:else if imageState.conversionError}
+      <p class="min-w-0 flex-1 basis-40 break-words text-footnote text-danger" role="alert">
+        {t("imgconv.conversionError", { detail: imageState.conversionError })}
+      </p>
+    {:else if summary}
+      <div class="min-w-0 flex-1 basis-40 text-footnote text-text-secondary" role="status">
+        <p>
+          {#if summary.status === "cancelled"}
+            {t("imgconv.cancelled")} · {t("imgconv.summary", { ok: summary.ok, failed: summary.failed })}
+          {:else if summary.ok === 0 && summary.failed === 0}
+            {t("imgconv.noFiles")}
+          {:else}
+            {t("imgconv.summary", { ok: summary.ok, failed: summary.failed })}
+          {/if}
+        </p>
+        {#if imageState.watermarkSkipped}
+          <p>{t("imgconv.watermarkSkipped")}</p>
+        {/if}
+      </div>
+    {/if}
+    <div class="image-export-actions ms-auto flex min-w-0 items-center gap-2">
+      <button
+        type="button"
+        class="mynx-btn mynx-btn-primary w-full min-w-0 flex-1"
+        onclick={() => void runConversion()}
+        disabled={running || imageState.collectingFiles || files.length === 0}
+      >
+        <IconCheck
+          size={14}
+          stroke={2}
+          class={files.length === 0 ? "hidden" : ""}
+          aria-hidden="true"
+        />
+        <span class="mynx-truncate">
+          {#if running}
+            {t("imgconv.converting")}
+          {:else if imageState.collectingFiles}
+            {t("imgconv.collectingFiles")}
+          {:else if files.length > 0 && settings.outputFormat === "pdf" && settings.pdfMerge}
+            {t("imgconv.mergeShort", { count: files.length })}
+          {:else if files.length > 0}
+            {t("imgconv.exportShort", {
+              count: files.length,
+              format: shortFormatLabel,
+            })}
+          {:else}
+            {t("imgconv.chooseFirst")}
+          {/if}
+        </span>
+      </button>
+      {#if running}
+        <button
+          type="button"
+          class="mynx-btn mynx-btn-danger shrink-0"
+          onclick={cancelConversion}
+          disabled={imageState.cancelling}
+        >
+          <IconPlayerStop size={14} stroke={1.75} aria-hidden="true" />
+          {imageState.cancelling ? t("imgconv.cancelling") : t("common.cancel")}
+        </button>
+      {/if}
+    </div>
+  </footer>
 </section>
+
+<Modal bind:open={clearFilesOpen} title={t("imgconv.clear")} description={t("imgconv.clearConfirm")} width={420}>
+  <div class="flex flex-wrap justify-end gap-2">
+    <button type="button" class="mynx-btn" onclick={() => (clearFilesOpen = false)}>
+      {t("common.cancel")}
+    </button>
+    <button type="button" class="mynx-btn mynx-btn-danger" onclick={() => {
+      clearFilesOpen = false;
+      if (!imageState.running) void clearFilesAndFocus();
+    }}>
+      {t("imgconv.clear")}
+    </button>
+  </div>
+</Modal>
 
 <Modal bind:open={presetModalOpen} title={t("imgconv.savePreset")} width={380}>
   <form
@@ -2090,7 +2125,8 @@
 
   .mynx-img-grid {
     display: grid;
-    flex: none;
+    align-content: start;
+    overflow-y: auto;
     grid-template-columns: minmax(0, 1fr);
     gap: 12px;
   }
@@ -2098,6 +2134,17 @@
   .mynx-img-stage {
     min-block-size: 20rem;
     max-block-size: 36rem;
+  }
+
+  .image-export-actions {
+    inline-size: 100%;
+  }
+
+  @container image-workspace (inline-size >= 40rem) {
+    .image-export-actions {
+      inline-size: auto;
+      min-inline-size: 15rem;
+    }
   }
 
   .mynx-img-inspector {
@@ -2163,7 +2210,8 @@
 
   @container image-workspace (inline-size >= 40rem) {
     .mynx-img-grid {
-      flex: 1;
+      align-content: stretch;
+      overflow-y: visible;
       grid-template-columns: minmax(0, 4fr) minmax(0, 5fr);
       grid-template-rows: minmax(0, 1fr);
     }

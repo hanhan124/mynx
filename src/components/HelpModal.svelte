@@ -356,7 +356,7 @@
     display: flex;
     gap: 0.25rem;
     min-inline-size: 0;
-    overflow-x: auto;
+    flex-wrap: wrap;
     padding-inline: 0.75rem;
     border-block-end: 1px solid var(--color-separator);
     background: var(--color-surface-2);
@@ -367,14 +367,15 @@
     flex: none;
     align-items: center;
     gap: 0.5rem;
-    min-block-size: 2.625rem;
+    min-block-size: 2.75rem;
+    max-inline-size: 100%;
     padding-inline: 0.625rem;
     border-block-end: 2px solid transparent;
     color: var(--color-text-secondary);
     font-size: var(--text-callout);
     font-weight: 600;
     text-align: start;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
 
   .help-layout :global(.mynx-help-section:hover) {

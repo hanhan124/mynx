@@ -262,20 +262,25 @@
     return err instanceof Error ? err.message : String(err);
   }
 
+  function showImportError(err: unknown): void {
+    rnaseq.importPhase = "error";
+    rnaseq.importMessage = detailOf(err);
+  }
+
   async function pickFile(): Promise<void> {
-    const picked = await pickOpenFile({
-      title: t("rnaseq.chooseFile"),
-      filters: [{ name: t("rnaseq.countsFile"), extensions: ["csv", "tsv", "txt", "xlsx"] }],
-    });
-    if (!picked) return;
     try {
+      const picked = await pickOpenFile({
+        title: t("rnaseq.chooseFile"),
+        filters: [{ name: t("rnaseq.countsFile"), extensions: ["csv", "tsv", "txt", "xlsx"] }],
+      });
+      if (!picked) return;
       await importCounts(picked);
       selectedRows = [];
       sampleQuery = "";
       statusFilter = "all";
       cleaningDirty = false;
     } catch (err) {
-      pushToast("error", t("rnaseq.importFailed", { detail: detailOf(err) }));
+      showImportError(err);
     }
   }
 
@@ -286,7 +291,7 @@
         await importCounts(rnaseq.importSourcePath, id);
         cleaningDirty = false;
       } catch (err) {
-        pushToast("error", t("rnaseq.importFailed", { detail: detailOf(err) }));
+        showImportError(err);
       }
     }
   }
@@ -298,7 +303,7 @@
       cleaningDirty = false;
       pushToast("success", t("rnaseq.cleaningReapplied"));
     } catch (err) {
-      pushToast("error", t("rnaseq.importFailed", { detail: detailOf(err) }));
+      showImportError(err);
     }
   }
 
@@ -760,7 +765,7 @@
               title={t(fmt.subKey)}
               class="rounded-md px-2 py-0.5 text-footnote transition-colors {rnaseq.matrixFormat ===
               fmt.id
-                ? 'bg-accent font-medium text-on-accent'
+                ? 'bg-selected font-semibold text-text'
                 : 'text-text-secondary hover:text-text'}"
               onclick={() => void chooseFormat(fmt.id)}
             >
@@ -778,18 +783,21 @@
 
     <div class="flex flex-col gap-3 p-3">
       {#if !data}
-        <button
-          type="button"
+        <div
           class="flex min-h-[140px] w-full flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed p-5 text-center transition-colors {rnaseq.dragOver
             ? 'border-accent bg-accent/10'
             : 'border-border bg-surface-2/40 hover:border-accent/60'}"
-          onclick={() => void pickFile()}
         >
           <IconTable size={28} stroke={1.5} class="text-accent" aria-hidden="true" />
           <span class="text-subheadline font-medium">{t("rnaseq.dropCounts")}</span>
           <span class="text-footnote text-text-secondary">{t("rnaseq.dropCountsHint")}</span>
-          <span class="text-footnote text-warning">{t("rnaseq.rawCountsHint")}</span>
-        </button>
+          <span class="text-footnote text-text-secondary">{t("rnaseq.rawCountsHint")}</span>
+          <button type="button" class="mynx-btn mynx-btn-primary mt-2"
+            disabled={rnaseq.importPhase === "running"} onclick={() => void pickFile()}>
+            <IconFileImport size={15} stroke={1.75} aria-hidden="true" />
+            {t("rnaseq.countsFile")}
+          </button>
+        </div>
       {:else}
         <!-- Compact file identity + Pre-flight QC metrics -->
         <div class="flex flex-wrap items-center gap-3">
@@ -1037,7 +1045,7 @@
               type="button"
               class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-footnote transition-colors {sampleView ===
               'board'
-                ? 'bg-accent font-medium text-on-accent'
+                ? 'bg-selected font-semibold text-text'
                 : 'text-text-secondary hover:text-text'}"
               onclick={() => (sampleView = "board")}
             >
@@ -1048,7 +1056,7 @@
               type="button"
               class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-footnote transition-colors {sampleView ===
               'table'
-                ? 'bg-accent font-medium text-on-accent'
+                ? 'bg-selected font-semibold text-text'
                 : 'text-text-secondary hover:text-text'}"
               onclick={() => (sampleView = "table")}
             >

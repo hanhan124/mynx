@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Modal from "../../components/Modal.svelte";
   import { tick } from "svelte";
   import Switch from "../../components/Switch.svelte";
   import { convertFileSrc } from "@tauri-apps/api/core";
@@ -123,6 +124,8 @@
   }
 
   let step = $state(1);
+  let clearWorkbookOpen = $state(false);
+  const stepLabelKeys = ["qpcr.stepFile", "qpcr.stepTransform", "qpcr.stepCalc", "qpcr.stepPlot"];
   let dragOver = $state(false);
   let previewGeneName = $state("");
   let showAllResultGroups = $state(false);
@@ -912,6 +915,16 @@
   onblur={cancelGroupSelection}
 />
 
+<Modal bind:open={clearWorkbookOpen} title={t("qpcr.clear")} description={t("qpcr.clearConfirm")} width={420}>
+  <div class="flex flex-wrap justify-end gap-2">
+    <button type="button" class="mynx-btn" onclick={() => (clearWorkbookOpen = false)}>{t("common.cancel")}</button>
+    <button type="button" class="mynx-btn mynx-btn-danger" onclick={() => {
+      clearWorkbookOpen = false;
+      if (qpcr.loadPhase !== "running") clearWorkbook();
+    }}>{t("qpcr.clear")}</button>
+  </div>
+</Modal>
+
 {#snippet phaseBadge(phase: PhaseState)}
   <span class="mynx-badge {PHASE_BADGE[phase]}">{phaseLabel(phase)}</span>
 {/snippet}
@@ -1037,16 +1050,23 @@
 {/snippet}
 
 <section
-  class="flex h-full min-h-0 flex-col gap-3 p-4 {dragOver ? 'ring-2 ring-accent ring-inset' : ''}"
+  class="mynx-qpcr-workbench flex h-full min-h-0 flex-col gap-3 p-3 sm:p-4 {dragOver ? 'ring-2 ring-accent ring-inset' : ''}"
 >
-  <header class="mynx-page-header flex items-baseline gap-3">
-    <h1 class="mynx-page-title">{t("qpcr.title")}</h1>
-  </header>
+  <h1 class="mynx-page-title sr-only">{t("qpcr.title")}</h1>
 
   <div class="mynx-resizable-two min-h-0 flex-1" style={`--mynx-first-column: ${panelWidths.qpcrSidebar}px`}>
     <!-- ── Steps rail ─────────────────────────────────────────────────────── -->
     <aside class="mynx-card mynx-step-rail flex flex-col gap-1 p-2">
-      {#each [1, 2, 3, 4] as item (item)}
+      <label class="mynx-qpcr-stage-picker">
+        <span class="sr-only">{t("layout.workflowStage")}</span>
+        <select class="mynx-input w-full" value={step} onchange={(event) => (step = Number(event.currentTarget.value))}>
+          {#each stepLabelKeys as key, index (key)}
+            <option value={index + 1}>{index + 1}. {t(key)}</option>
+          {/each}
+        </select>
+      </label>
+      {#each stepLabelKeys as key, index (key)}
+        {@const item = index + 1}
         <button
           type="button"
           class="flex items-center gap-2 rounded-md border px-2 py-1.5 text-left mynx-step-button {step ===
@@ -1065,13 +1085,7 @@
             {item}
           </span>
           <span class="mynx-truncate flex-1 text-callout font-medium">
-            {item === 1
-              ? t("qpcr.stepFile")
-              : item === 2
-                ? t("qpcr.stepTransform")
-                : item === 3
-                  ? t("qpcr.stepCalc")
-                  : t("qpcr.stepPlot")}
+            {t(key)}
           </span>
           {#if item === 1 && qpcr.loadPhase !== "idle"}
             {@render phaseBadge(qpcr.loadPhase)}
@@ -1090,7 +1104,7 @@
         </button>
       {/each}
 
-      <div class="mt-2 flex flex-col gap-1 border-t border-border pt-2">
+      <div class="mynx-qpcr-file-summary mt-2 flex flex-col gap-1 border-t border-border pt-2">
         <span class="text-footnote font-semibold text-text-secondary">
           {t("qpcr.fileInfo")}
         </span>
@@ -1158,7 +1172,8 @@
               </div>
             {/if}
             <div class="flex flex-wrap items-center gap-2">
-              <button type="button" class="mynx-btn" onclick={() => void pickFile()}>
+              <button type="button" class="mynx-btn {hasFile ? '' : 'mynx-btn-primary'}" onclick={() => void pickFile()}
+                disabled={qpcr.loadPhase === "running"}>
                 <IconFolderOpen size={14} stroke={1.75} aria-hidden="true" />
                 {t("qpcr.open")}
               </button>
@@ -1166,7 +1181,7 @@
                 <button
                   type="button"
                   class="mynx-btn mynx-btn-danger ml-auto"
-                  onclick={clearWorkbook}
+                  onclick={() => (clearWorkbookOpen = true)}
                   disabled={qpcr.loadPhase === "running"}
                 >
                   <IconTrash size={14} stroke={1.75} aria-hidden="true" />
@@ -1745,9 +1760,10 @@
                       </div>
                     {/each}
                   </div>
+                  <p class="mynx-table-hint text-footnote text-text-secondary">{t("layout.tableScrollHint")}</p>
                   <!-- Intentional keyboard target for horizontal result-table scrolling. -->
                   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-                  <div class="max-w-full overflow-auto rounded-md border border-border" tabindex="0" role="region" aria-label={t("qpcr.previewResultTableAria")}>
+                  <div class="mynx-scroll-region max-w-full overflow-auto rounded-md border border-border" tabindex="0" role="region" aria-label={t("qpcr.previewResultTableAria")}>
                     <table class="w-full min-w-[360px] border-separate border-spacing-0 text-left text-footnote">
                       <caption class="sr-only">{t("qpcr.previewResult")}: {resultPreviewSeries.geneName}</caption>
                       <thead class="bg-surface-2 text-text-secondary">
@@ -2248,7 +2264,11 @@
                 {t("qpcr.resetDefaults")}
               </button>
             </div>
-            {#if qpcr.plotPhase === "error" && qpcr.plotMessage}
+            {#if plotRunning}
+              <p class="min-w-0 break-words text-callout text-text-secondary" role="status">
+                {qpcr.plotLogs.at(-1)?.message ?? t("qpcr.plotPreparing")}
+              </p>
+            {:else if qpcr.plotPhase === "error" && qpcr.plotMessage}
               <p
                 class="rounded-md border border-danger/40 bg-danger/10 p-2 text-callout text-danger"
                 role="alert"

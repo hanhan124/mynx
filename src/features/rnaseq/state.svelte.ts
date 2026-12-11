@@ -86,6 +86,7 @@ export interface RnaSeqState {
   matrixFormat: MatrixFormat;
   // Run
   status: RunPhase;
+  runIssueKey: string | null;
   logs: LogLine[];
   jobId: number | null;
   // Results
@@ -256,6 +257,7 @@ export const rnaseq = $state<RnaSeqState>({
   importSourcePath: "",
   matrixFormat: "counts_matrix",
   status: "idle",
+  runIssueKey: null,
   logs: [],
   jobId: null,
   resultDir: "",
@@ -879,13 +881,10 @@ async function finishSuccessfulRun(result: RunResult, outputBase: string, keepAu
  * Runs the engine with the selected steps. The config snapshot carries the
  * `steps` field exactly like the legacy runner did.
  */
-export async function startRun(steps: string[]): Promise<void> {
-  if (rnaseq.status === "running") return;
-  const failure = runValidationFailure(steps);
-  if (failure) {
-    pushToast("error", t(failure));
-    return;
-  }
+export async function startRun(steps: string[]): Promise<boolean> {
+  if (rnaseq.status === "running") return false;
+  rnaseq.runIssueKey = runValidationFailure(steps);
+  if (rnaseq.runIssueKey) return false;
   rnaseq.logs = [];
   rnaseq.status = "running";
   rnaseq.jobId = null;
@@ -915,11 +914,14 @@ export async function startRun(steps: string[]): Promise<void> {
     if (result.status === "done") {
       const outputBase = runCfg.output_dir.trim() || (await defaultOutputBase());
       await finishSuccessfulRun(result, outputBase, auto);
-      pushToast("success", t("rnaseq.runDoneToast"));
+      if (app.route !== "/rnaseq") pushToast("success", t("rnaseq.runDoneToast"));
+      return true;
     } else if (result.status === "cancelled") {
-      pushToast("info", t("rnaseq.runCancelledToast"));
+      if (app.route !== "/rnaseq") pushToast("info", t("rnaseq.runCancelledToast"));
     } else {
-      pushToast("error", t("rnaseq.runFailedToast", { code: result.exitCode }));
+      const message = t("rnaseq.runFailedToast", { code: result.exitCode });
+      appendLog({ v: RNASEQ_WIRE_VERSION, tsMs: Date.now(), level: "error", message });
+      if (app.route !== "/rnaseq") pushToast("error", message);
     }
   } catch (err) {
     appendLog({
@@ -929,8 +931,9 @@ export async function startRun(steps: string[]): Promise<void> {
       message: detailOf(err),
     });
     rnaseq.status = "failed";
-    pushToast("error", localizedError(err));
+    if (app.route !== "/rnaseq") pushToast("error", localizedError(err));
   }
+  return false;
 }
 
 function newestRunningRunJob(tasks: readonly TaskRecord[]): number | null {
@@ -976,18 +979,19 @@ export function selectSample(sample: string): void {
  * Plots is no longer locked behind running DE first so users can configure
  * heatmap / PCA / volcano settings ahead of time.
  */
-export function goStep(step: StepId): boolean {
-  if (
+export function canGoStep(step: StepId): boolean {
+  return !(
     step !== "import" &&
     step !== "history" &&
     step !== "enrich" &&
     step !== "results" &&
     !rnaseq.config.data_file &&
     !(step === "plots" && rnaseq.hasResult)
-  ) {
-    pushToast("info", t("rnaseq.goImportFirst"));
-    return false;
-  }
+  );
+}
+
+export function goStep(step: StepId): boolean {
+  if (!canGoStep(step)) return false;
   rnaseq.step = step;
   rnaseq.selectedSample = "";
   if (step === "history") void loadHistory();

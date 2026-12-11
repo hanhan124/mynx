@@ -5,7 +5,7 @@ import type { ConvertOptions } from "../../lib/contracts/generated/image/Convert
 import type { ImagePreview } from "../../lib/contracts/generated/image/ImagePreview.js";
 import type { ImageTransformOptions } from "../../lib/contracts/generated/image/ImageTransformOptions.js";
 import { settingsLoad, settingsSave } from "../../app/tauri.js";
-import { pushToast } from "../../app/state.svelte";
+import { app, pushToast } from "../../app/state.svelte";
 import { t } from "../../app/i18n.svelte";
 import {
   cancelImageConvert,
@@ -465,8 +465,9 @@ export interface ImageState {
   running: boolean;
   cancelling: boolean;
   cancelRequested: boolean;
-  progress: number | null;
-  progressText: string;
+  progressTotal: number;
+  conversionError: string;
+  watermarkSkipped: boolean;
   jobId: number | null;
 }
 
@@ -483,8 +484,9 @@ export const imageState = $state<ImageState>({
   running: false,
   cancelling: false,
   cancelRequested: false,
-  progress: null,
-  progressText: "",
+  progressTotal: 0,
+  conversionError: "",
+  watermarkSkipped: false,
   jobId: null,
 });
 
@@ -849,31 +851,25 @@ function applyThumbnail(
  * Conversion run + event stream.
  * ------------------------------------------------------------------------- */
 
-const totals = { total: 0, done: 0 };
-
 export function handleConvertEvent(event: ConvertEvent): void {
   if (event.kind === "started") {
     imageState.results = [];
-    totals.total = event.total;
-    totals.done = 0;
+    imageState.progressTotal = event.total;
     return;
   }
   if (event.kind === "item") {
-    totals.done += 1;
     const at = imageState.results.findIndex((item) => item.index > event.index);
     if (at < 0) imageState.results.push(event);
     else imageState.results.splice(at, 0, event);
-    const { total, done } = totals;
-    imageState.progress = total > 0 ? Math.round((done / total) * 100) : 0;
-    imageState.progressText = `${t("imgconv.converting")} (${done}/${total})…`;
     return;
   }
   imageState.summary = event;
+  imageState.watermarkSkipped = !event.watermarkApplied && imageState.settings.watermarkOn;
   imageState.running = false;
   imageState.cancelling = false;
   imageState.cancelRequested = false;
-  imageState.progress = null;
   imageState.jobId = null;
+  if (app.route === "/image") return;
   if (event.status === "cancelled") {
     pushToast("info", t("imgconv.cancelled"));
   } else if (event.ok === 0 && event.failed === 0) {
@@ -895,11 +891,12 @@ export async function runConversion(explicitFiles?: string[]): Promise<void> {
   imageState.results = [];
   imageState.summary = null;
   imageState.running = true;
+  imageState.progressTotal = 0;
+  imageState.conversionError = "";
+  imageState.watermarkSkipped = false;
   if (imageState.previewLoading) invalidatePreview();
   imageState.cancelling = false;
   imageState.cancelRequested = false;
-  imageState.progress = 0;
-  imageState.progressText = `${t("imgconv.converting")} (0/${files.length})…`;
   const options = buildConvertOptions(imageState.settings, files);
   try {
     const jobId = await startImageConvert(options, handleConvertEvent);
@@ -912,8 +909,10 @@ export async function runConversion(explicitFiles?: string[]): Promise<void> {
     imageState.jobId = null;
     imageState.cancelling = false;
     imageState.cancelRequested = false;
-    imageState.progress = null;
-    pushToast("error", `${t("imgconv.failed")}: ${detailOf(error)}`);
+    imageState.conversionError = detailOf(error);
+    if (app.route !== "/image") {
+      pushToast("error", t("imgconv.conversionError", { detail: imageState.conversionError }));
+    }
   }
 }
 

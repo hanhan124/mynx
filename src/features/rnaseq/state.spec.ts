@@ -552,11 +552,12 @@ describe("run validation", () => {
     expect(runValidationFailure(["heatmap"])).toBeNull();
   });
 
-  it("blocks startRun with a toast when validation fails", async () => {
-    await startRun(["de"]);
+  it("blocks startRun and exposes the validation issue to the workbench", async () => {
+    expect(await startRun(["de"])).toBe(false);
     expect(rnaseq.status).toBe("idle");
     expect(mocks.rnaseqRun).not.toHaveBeenCalled();
-    expect(lastToast()?.level).toBe("error");
+    expect(rnaseq.runIssueKey).toBe("rnaseq.errDataRequired");
+    expect(lastToast()).toBeUndefined();
   });
 });
 
@@ -780,7 +781,7 @@ describe("step gating", () => {
     expect(goStep("design")).toBe(false);
     expect(goStep("plots")).toBe(false);
     expect(rnaseq.step).toBe("import");
-    expect(lastToast()?.level).toBe("info");
+    expect(lastToast()).toBeUndefined();
     rnaseq.config.data_file = "C:\\data\\norm.csv";
     expect(goStep("design")).toBe(true);
     expect(rnaseq.step).toBe("design");

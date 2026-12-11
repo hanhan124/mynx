@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { DropdownMenu } from "bits-ui";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import IconChartDots from "@tabler/icons-svelte/icons/chart-dots";
   import IconChevronDown from "@tabler/icons-svelte/icons/chevron-down";
@@ -41,6 +42,7 @@
   } from "./model.js";
   import {
     cancelRun,
+    canGoStep,
     checkRDependencies,
     goStep,
     importCounts,
@@ -92,7 +94,7 @@
   let logEl: HTMLDivElement | null = $state(null);
   let logDrawerOpen = $state(false);
   let runMenuOpen = $state(false);
-  let configMenuOpen = $state(false);
+  const hasLockedStage = $derived(STAGES.some(({ id }) => !canGoStep(id)));
   let historyModalOpen = $state(false);
   let rDepsModalOpen = $state(false);
 
@@ -147,8 +149,8 @@
           if (rnaseq.step === "import") {
             const path = payload.paths.find((item) => /\.(csv|tsv|txt|xlsx)$/i.test(item));
             if (path) {
-              void importCounts(path).catch((err: unknown) => {
-                pushToast("error", t("rnaseq.importFailed", { detail: detailOf(err) }));
+              void importCounts(path).catch(() => {
+                // The import panel renders the error recorded by importCounts.
               });
             }
           } else if (rnaseq.step === "enrich") {
@@ -173,10 +175,6 @@
       if (unlisten) unlisten();
     };
   });
-
-  function detailOf(err: unknown): string {
-    return err instanceof Error ? err.message : String(err);
-  }
 
   function runLabel(phase: RunPhase): string {
     switch (phase) {
@@ -203,14 +201,12 @@
 
   async function runAll(): Promise<void> {
     runMenuOpen = false;
-    await startRun(["de", "heatmap", "plots"]);
-    if (rnaseq.status === "done") rnaseq.step = "results";
+    if (await startRun(["de", "heatmap", "plots"])) rnaseq.step = "results";
   }
 
   async function runDe(): Promise<void> {
     runMenuOpen = false;
-    await startRun(["de"]);
-    if (rnaseq.status === "done") rnaseq.step = "results";
+    if (await startRun(["de"])) rnaseq.step = "results";
   }
 
   async function runPlotsOnly(): Promise<void> {
@@ -228,7 +224,6 @@
   }
 
   async function browseResult(): Promise<void> {
-    configMenuOpen = false;
     const dir = await pickOpenDir({ title: t("rnaseq.loadResult") });
     if (!dir) return;
     const ok = await loadResultDir(dir);
@@ -256,13 +251,7 @@
     }
   }
 
-  function closeMenus(): void {
-    runMenuOpen = false;
-    configMenuOpen = false;
-  }
 </script>
-
-<svelte:window onclick={closeMenus} />
 
 {#snippet stageIcon(id: Exclude<StepId, "history">)}
   {#if id === "import"}
@@ -279,7 +268,7 @@
 {/snippet}
 
 <section class="rna-workbench flex h-full min-h-0 flex-col gap-3 p-3 sm:p-4">
-  <h1 class="mynx-page-title">{t("rnaseq.title")}</h1>
+  <h1 class="mynx-page-title sr-only">{t("rnaseq.title")}</h1>
 
   {#if !rnaseq.configReady}
     <div class="mynx-card flex items-center gap-2 p-4 text-callout text-text-secondary">
@@ -288,10 +277,22 @@
     </div>
   {:else}
     <header class="mynx-card shrink-0">
-      <nav
-        aria-label={t("rnaseq.title")}
-        class="rna-stages grid gap-1 p-2"
-      >
+      <div class="rna-stage-picker p-2">
+        <select
+          class="mynx-input w-full"
+          aria-label={t("layout.workflowStage")}
+          aria-describedby={hasLockedStage ? "rna-stage-requirement" : undefined}
+          value={rnaseq.step}
+          onchange={(event) => goStep(event.currentTarget.value as StepId)}
+        >
+          {#each STAGES as stage, index (stage.id)}
+            <option value={stage.id} disabled={!canGoStep(stage.id)}>
+              {index + 1}. {t(stage.labelKey)}
+            </option>
+          {/each}
+        </select>
+      </div>
+      <nav aria-label={t("layout.workflowStage")} class="rna-stages gap-1 p-2">
         {#each STAGES as stage, idx (stage.id)}
           {@const active = rnaseq.step === stage.id}
           {@const ready = stageReady(stage.id)}
@@ -301,6 +302,8 @@
               ? 'bg-selected font-semibold text-accent'
               : 'text-text-secondary hover:bg-hover hover:text-text'}"
             aria-current={active ? "step" : undefined}
+            disabled={!canGoStep(stage.id)}
+            aria-describedby={!canGoStep(stage.id) ? "rna-stage-requirement" : undefined}
             onclick={() => goStep(stage.id)}
           >
             <span class="mynx-num text-caption2" aria-hidden="true">{idx + 1}</span>
@@ -316,6 +319,11 @@
           </button>
         {/each}
       </nav>
+      {#if hasLockedStage}
+        <p id="rna-stage-requirement" class="px-3 pb-2 text-footnote text-text-secondary">
+          {t("rnaseq.goImportFirst")}
+        </p>
+      {/if}
 
       <div class="flex flex-wrap items-center gap-1.5 border-t border-separator px-2 py-1.5">
         <!-- R Environment Status Pill -->
@@ -354,65 +362,29 @@
           <span class="hidden sm:inline">{t("rnaseq.history")}</span>
         </button>
 
-        <!-- Config / Load Result Dropdown -->
-        <div class="relative" onclick={(e) => e.stopPropagation()} role="none">
-          <button
-            type="button"
-            class="mynx-btn h-8 gap-1 px-2.5 text-footnote"
-            aria-haspopup="menu"
-            aria-expanded={configMenuOpen}
-            aria-label={t("rnaseq.configMenu")}
-            title={t("rnaseq.configMenu")}
-            onclick={() => {
-              configMenuOpen = !configMenuOpen;
-              runMenuOpen = false;
-            }}
-          >
+        <DropdownMenu.Root>
+          <DropdownMenu.Trigger class="mynx-btn h-8 gap-1 px-2.5 text-footnote" aria-label={t("rnaseq.configMenu")}>
             <IconSettings size={14} stroke={1.75} aria-hidden="true" />
             <span class="hidden sm:inline">{t("rnaseq.configMenu")}</span>
             <IconChevronDown size={12} stroke={1.75} aria-hidden="true" />
-          </button>
-          {#if configMenuOpen}
-            <div
-              role="menu"
-              class="absolute right-0 z-30 mt-1 flex w-48 flex-col rounded-xl border border-border bg-elevated p-1 shadow-lg"
-            >
-              <button
-                type="button"
-                role="menuitem"
-                class="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-callout hover:bg-hover"
-                onclick={() => void browseResult()}
-              >
+          </DropdownMenu.Trigger>
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content class="mynx-popover rna-command-menu" align="end" sideOffset={4}>
+              <DropdownMenu.Item class="rna-command" onSelect={() => void browseResult()}>
                 <IconFolderOpen size={14} stroke={1.75} aria-hidden="true" />
                 {t("rnaseq.loadResult")}
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                class="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-callout hover:bg-hover"
-                onclick={() => {
-                  configMenuOpen = false;
-                  void loadConfigFromDialog();
-                }}
-              >
+              </DropdownMenu.Item>
+              <DropdownMenu.Item class="rna-command" onSelect={() => void loadConfigFromDialog()}>
                 <IconFileImport size={14} stroke={1.75} aria-hidden="true" />
                 {t("rnaseq.loadConfig")}
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                class="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-callout hover:bg-hover"
-                onclick={() => {
-                  configMenuOpen = false;
-                  void saveConfigToDialog();
-                }}
-              >
+              </DropdownMenu.Item>
+              <DropdownMenu.Item class="rna-command" onSelect={() => void saveConfigToDialog()}>
                 <IconDeviceFloppy size={14} stroke={1.75} aria-hidden="true" />
                 {t("rnaseq.saveConfig")}
-              </button>
-            </div>
-          {/if}
-        </div>
+              </DropdownMenu.Item>
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
+        </DropdownMenu.Root>
 
         <!-- Unified Run Split Button / Cancel -->
         {#if running}
@@ -425,77 +397,39 @@
             <span>{t("common.cancel")}</span>
             <span class="mynx-mono mynx-num text-footnote opacity-85">{elapsedSec}s</span>
           </button>
-        {:else}
-          <div class="relative ms-auto inline-flex items-center" onclick={(e) => e.stopPropagation()} role="none">
-            <button
-              type="button"
-              class="mynx-btn mynx-btn-primary h-8 gap-1.5 rounded-r-none px-3"
-              disabled={!cfg.data_file || !deReady}
-              title={!cfg.data_file
-                ? t("rnaseq.nextHintNeedImport")
-                : !deReady
-                  ? t("rnaseq.nextHintNeedComparisons")
-                  : t("rnaseq.runAll")}
-              onclick={() => void runAll()}
-            >
+        {:else if cfg.data_file && deReady}
+          <div class="ms-auto inline-flex items-center gap-1">
+            <button type="button" class="mynx-btn mynx-btn-primary h-8" onclick={() => void runAll()}>
               <IconPlayerPlay size={14} stroke={1.75} aria-hidden="true" />
-              <span>{t("rnaseq.runAll")}</span>
+              {t("rnaseq.runAll")}
             </button>
-            <button
-              type="button"
-              class="mynx-btn mynx-btn-primary h-8 rounded-l-none border-l border-on-accent/25 px-1.5"
-              disabled={!cfg.data_file || !deReady}
-              aria-label={t("rnaseq.runOptions")}
-              aria-haspopup="menu"
-              aria-expanded={runMenuOpen}
-              onclick={() => {
-                runMenuOpen = !runMenuOpen;
-                configMenuOpen = false;
-              }}
-            >
-              <IconChevronDown size={13} stroke={2} aria-hidden="true" />
-            </button>
-            {#if runMenuOpen}
-              <div
-                role="menu"
-                class="absolute top-full right-0 z-30 mt-1 flex w-48 flex-col rounded-xl border border-border bg-elevated p-1 shadow-lg"
-              >
-                <button
-                  type="button"
-                  role="menuitem"
-                  class="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-callout hover:bg-hover"
-                  onclick={() => void runAll()}
-                >
-                  <IconPlayerPlay size={13} stroke={1.75} aria-hidden="true" />
-                  {t("rnaseq.runAll")}
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  class="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-callout hover:bg-hover"
-                  onclick={() => void runDe()}
-                >
-                  <IconFlask size={13} stroke={1.75} aria-hidden="true" />
-                  {t("rnaseq.runDeOnly")}
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  class="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-callout hover:bg-hover"
-                  onclick={() => void runPlotsOnly()}
-                >
-                  <IconPalette size={13} stroke={1.75} aria-hidden="true" />
-                  {t("rnaseq.runFiguresOnly")}
-                </button>
-              </div>
-            {/if}
+            <DropdownMenu.Root bind:open={runMenuOpen}>
+              <DropdownMenu.Trigger class="mynx-btn h-8 px-2" aria-label={t("rnaseq.runOptions")}>
+                <IconChevronDown size={13} stroke={2} aria-hidden="true" />
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content class="mynx-popover rna-command-menu" align="end" sideOffset={4}>
+                  <DropdownMenu.Item class="rna-command" onSelect={() => void runDe()}>
+                    <IconFlask size={13} stroke={1.75} aria-hidden="true" />
+                    {t("rnaseq.runDeOnly")}
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item class="rna-command" onSelect={() => void runPlotsOnly()}>
+                    <IconPalette size={13} stroke={1.75} aria-hidden="true" />
+                    {t("rnaseq.runFiguresOnly")}
+                  </DropdownMenu.Item>
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
           </div>
         {/if}
       </div>
+      {#if rnaseq.runIssueKey}
+        <p class="border-t border-separator px-3 py-2 text-callout text-danger" role="alert">{t(rnaseq.runIssueKey)}</p>
+      {/if}
     </header>
 
     <!-- ── Full-Width Stage Workspace ───────────────────────────────────── -->
-    <main
+    <div
       bind:this={mainEl}
       class="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto pr-0.5 pb-1"
     >
@@ -510,38 +444,23 @@
       {:else}
         <EnrichStep />
       {/if}
-    </main>
+    </div>
 
     <!-- ── Slim Collapsible Bottom Run Progress & Log Drawer ────────────── -->
-    {#if rnaseq.logs.length > 0 || running}
+    {#if rnaseq.status !== "idle"}
       <footer class="mynx-card flex flex-col">
         <div class="flex flex-wrap items-center gap-2 px-3 py-1.5">
-          <span class="mynx-badge {RUN_BADGE[rnaseq.status]}">{runLabel(rnaseq.status)}</span>
+          <div class="flex items-center gap-2" role="status">
+            <span class="mynx-badge {RUN_BADGE[rnaseq.status]}">{runLabel(rnaseq.status)}</span>
+            {#if running && pipeStage !== "idle" && pipeStage !== "done"}
+              <span class="text-footnote font-semibold">
+                {t(PIPELINE_STEPS.find(({ id }) => id === pipeStage)?.labelKey ?? "status.running")}
+              </span>
+            {/if}
+          </div>
           {#if running}
             <span class="mynx-mono mynx-num text-footnote text-text-secondary">{elapsedSec}s</span>
           {/if}
-
-          <!-- Structured 4-stage pipeline indicator -->
-          <div class="hidden items-center gap-1.5 text-footnote md:flex">
-            {#each PIPELINE_STEPS as ps, idx (ps.id)}
-              {@const curIdx =
-                pipeStage === "done"
-                  ? 99
-                  : PIPELINE_STEPS.findIndex((x) => x.id === pipeStage)}
-              <span
-                class={idx < curIdx
-                  ? "font-medium text-success"
-                  : idx === curIdx && running
-                    ? "font-semibold text-accent"
-                    : "text-text-tertiary"}
-              >
-                {t(ps.labelKey)}
-              </span>
-              {#if idx < PIPELINE_STEPS.length - 1}
-                <span class="text-text-tertiary" aria-hidden="true">→</span>
-              {/if}
-            {/each}
-          </div>
 
           {#if rnaseq.logs.length > 0}
             <span class="mynx-truncate min-w-0 flex-1 text-footnote text-text-secondary">
@@ -660,15 +579,43 @@
   }
 
   .rna-stages {
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+    display: none;
   }
 
   .rna-stage > :global(svg) {
     flex: none;
   }
 
+  .rna-stage:disabled {
+    opacity: 0.65;
+  }
+
+  :global(.rna-command-menu) {
+    min-inline-size: 12rem;
+    padding: 0.25rem;
+  }
+
+  :global(.rna-command) {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.5rem;
+    border-radius: var(--mynx-radius-control);
+    font-size: var(--text-callout);
+    cursor: pointer;
+  }
+
+  :global(.rna-command[data-highlighted]) {
+    background: var(--color-selected);
+  }
+
   @container rna-workbench (inline-size >= 38rem) {
+    .rna-stage-picker {
+      display: none;
+    }
+
     .rna-stages {
+      display: grid;
       grid-template-columns: repeat(5, minmax(0, 1fr));
     }
   }

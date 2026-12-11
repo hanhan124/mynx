@@ -166,6 +166,7 @@
   let presetName = $state("");
   let deleteTarget = $state<{ id: string; name: string } | null>(null);
   let rDialogOpen = $state(false);
+  let catalogOpen = $state(false);
   let runValidation = $state<RunValidation | null>(null);
   // Keep collapsed sections light on each page mount; restore their controls on first open.
   let mountedInspectorSections = $state(["layout"]);
@@ -349,7 +350,10 @@
 
   async function pickOutputDir(): Promise<void> {
     const picked = await openDialog({ directory: true, multiple: false });
-    if (typeof picked === "string") updateConfig({ outputDir: picked });
+    if (typeof picked === "string") {
+      if (runValidation?.key === "charts.errNeedOutput") runValidation = null;
+      updateConfig({ outputDir: picked });
+    }
   }
 
   async function downloadSample(): Promise<void> {
@@ -551,9 +555,12 @@
 
   async function submitGeneration(): Promise<void> {
     runValidation = validateRunInputs(chartState.cfg, chartState.manifest, chartState.imported);
-    if (runValidation?.roleKey) {
-      await tick();
-      document.getElementById(roleInputId(runValidation.roleKey))?.focus();
+    if (runValidation) {
+      if (runValidation.roleKey) {
+        await tick();
+        document.getElementById(roleInputId(runValidation.roleKey))?.focus();
+      }
+      return;
     }
     await runGeneration();
   }
@@ -561,65 +568,7 @@
   const DEFAULT_FIELD_COLOR = "#0A84FF";
 </script>
 
-{#snippet fieldLabel(label: string, required?: boolean)}
-  <span class="flex items-center gap-1 text-callout font-medium">
-    <span class="mynx-truncate">{label}</span>
-    {#if required}
-      <span class="shrink-0 text-caption2 text-danger">{t("charts.roleRequired")}</span>
-    {/if}
-  </span>
-{/snippet}
-
-<section
-  class="flex min-h-full flex-col gap-3 p-4 {dragOver ? 'ring-2 ring-accent ring-inset' : ''}"
->
-  <header class="mynx-page-header flex shrink-0 flex-wrap items-baseline gap-3">
-    <h1 class="mynx-page-title">{t("nav.charts")}</h1>
-    <div class="flex w-full min-w-0 flex-wrap items-center gap-2 xl:ml-auto xl:w-auto">
-      {#if chartState.rFound === false}
-        <button type="button" class="mynx-btn mynx-btn-danger" onclick={askInstallR}>
-          <IconDownload size={14} stroke={1.75} aria-hidden="true" />
-          {t("charts.installRButton")}
-        </button>
-      {/if}
-      <span
-        class="mynx-chip {chartState.rFound === false ? 'text-danger' : ''}"
-        role="status"
-        title={chartState.rFound === false ? t("charts.rMissing") : t("charts.rReady")}
-      >
-        {chartState.rFound === null
-          ? t("charts.rChecking")
-          : chartState.rFound
-            ? t("charts.rReady")
-            : t("charts.rMissing")}
-      </span>
-      <button type="button" class="mynx-btn" onclick={openPresetDialog} disabled={savePresetDisabled}>
-        <IconDeviceFloppy size={14} stroke={1.75} aria-hidden="true" />
-        {t("charts.savePreset")}
-      </button>
-      <button type="button" class="mynx-btn" onclick={() => void pickPresetsImport()} disabled={running}>
-        <IconUpload size={14} stroke={1.75} aria-hidden="true" />
-        {t("charts.importPresets")}
-      </button>
-      <button type="button" class="mynx-btn" onclick={() => void pickPresetsExport()} disabled={running}>
-        <IconDownload size={14} stroke={1.75} aria-hidden="true" />
-        {t("charts.exportPresets")}
-      </button>
-      <button type="button" class="mynx-btn" onclick={() => void pickZipPackage()} disabled={running}>
-        <IconFileImport size={14} stroke={1.75} aria-hidden="true" />
-        {t("charts.templatePackage")}
-      </button>
-    </div>
-  </header>
-
-  <!-- Stacked rows need their content height; flex-1/min-h-0 squeezed them into
-       the remaining viewport and let their contents overlap the following rows. -->
-  <div
-    class="mynx-resizable-three shrink-0 items-start"
-    style={`--mynx-first-column: ${panelWidths.chartsCatalog}px; --mynx-third-column: ${panelWidths.chartsInspector}px`}
-  >
-    <!-- ── Left: template catalog ─────────────────────────────────────── -->
-    <div class="mynx-card flex min-w-0 flex-col">
+{#snippet catalog()}
       <div class="flex items-center gap-2 border-b border-border px-3 py-2">
         <span class="text-callout font-semibold">{t("charts.templates")}</span>
         <span class="mynx-chip">{visibleTemplates.length}/{chartTemplates.length}</span>
@@ -688,6 +637,7 @@
                   disabled={running}
                   onclick={() => {
                     runValidation = null;
+                    catalogOpen = false;
                     void selectTemplate(item.id);
                   }}
                 >
@@ -709,6 +659,79 @@
           </ul>
         {/if}
       </div>
+{/snippet}
+
+{#snippet fieldLabel(label: string, required?: boolean)}
+  <span class="flex items-center gap-1 text-callout font-medium">
+    <span class="mynx-truncate">{label}</span>
+    {#if required}
+      <span class="shrink-0 text-caption2 text-danger">{t("charts.roleRequired")}</span>
+    {/if}
+  </span>
+{/snippet}
+
+<Modal bind:open={catalogOpen} title={t("charts.chooseTemplate")} width={540}>
+  {@render catalog()}
+</Modal>
+
+<section
+  class="mynx-chart-workbench flex min-h-full flex-col gap-3 p-3 sm:p-4 {dragOver ? 'ring-2 ring-accent ring-inset' : ''}"
+>
+  <header class="mynx-page-header flex shrink-0 flex-wrap items-baseline gap-3">
+    <h1 class="mynx-page-title">{t("nav.charts")}</h1>
+    <div class="flex w-full min-w-0 flex-wrap items-center gap-2 xl:ml-auto xl:w-auto">
+      {#if chartState.rFound === false}
+        <button type="button" class="mynx-btn mynx-btn-danger" onclick={askInstallR}>
+          <IconDownload size={14} stroke={1.75} aria-hidden="true" />
+          {t("charts.installRButton")}
+        </button>
+      {/if}
+      <span
+        class="mynx-chip {chartState.rFound === false ? 'text-danger' : ''}"
+        role="status"
+        title={chartState.rFound === false ? t("charts.rMissing") : t("charts.rReady")}
+      >
+        {chartState.rFound === null
+          ? t("charts.rChecking")
+          : chartState.rFound
+            ? t("charts.rReady")
+            : t("charts.rMissing")}
+      </span>
+      <button type="button" class="mynx-btn" onclick={openPresetDialog} disabled={savePresetDisabled}>
+        <IconDeviceFloppy size={14} stroke={1.75} aria-hidden="true" />
+        {t("charts.savePreset")}
+      </button>
+      <button type="button" class="mynx-btn" onclick={() => void pickPresetsImport()} disabled={running}>
+        <IconUpload size={14} stroke={1.75} aria-hidden="true" />
+        {t("charts.importPresets")}
+      </button>
+      <button type="button" class="mynx-btn" onclick={() => void pickPresetsExport()} disabled={running}>
+        <IconDownload size={14} stroke={1.75} aria-hidden="true" />
+        {t("charts.exportPresets")}
+      </button>
+      <button type="button" class="mynx-btn" onclick={() => void pickZipPackage()} disabled={running}>
+        <IconFileImport size={14} stroke={1.75} aria-hidden="true" />
+        {t("charts.templatePackage")}
+      </button>
+    </div>
+  </header>
+
+  <!-- Stacked rows need their content height; flex-1/min-h-0 squeezed them into
+       the remaining viewport and let their contents overlap the following rows. -->
+  <div
+    class="mynx-resizable-three shrink-0 items-start"
+    style={`--mynx-first-column: ${panelWidths.chartsCatalog}px; --mynx-third-column: ${panelWidths.chartsInspector}px`}
+  >
+    <div class="mynx-chart-catalog mynx-card flex min-w-0 flex-col">
+      {@render catalog()}
+    </div>
+    <div class="mynx-chart-compact mynx-card flex min-w-0 flex-wrap items-center gap-2 px-3 py-2">
+      <span class="mynx-truncate min-w-0 flex-1 text-callout font-semibold" title={templateCopy.name}>
+        {templateCopy.name}
+      </span>
+      <button type="button" class="mynx-btn shrink-0" disabled={running} onclick={() => (catalogOpen = true)}>
+        {t("charts.chooseTemplate")}
+      </button>
     </div>
 
     <ColumnResizeHandle
@@ -722,7 +745,7 @@
 
     <!-- ── Center: data + mapping + run ───────────────────────────────── -->
     <div class="flex min-w-0 flex-col gap-3">
-      <div class="mynx-card flex shrink-0 flex-col">
+      <div class="mynx-card mynx-content-surface flex shrink-0 flex-col">
         <div class="flex items-center gap-2 border-b border-border px-3 py-2">
           <IconFileSpreadsheet size={15} stroke={1.75} aria-hidden="true" />
           <span class="text-callout font-semibold">{t("charts.dataPanel")}</span>
@@ -743,13 +766,15 @@
               <span class="mynx-truncate block text-callout font-medium">
                 {cfg.filePath ? baseName(cfg.filePath) : t("charts.noFile")}
               </span>
-              <span class="mynx-truncate block text-footnote text-text-secondary">
-                {cfg.filePath || t("charts.dropHint")}
-              </span>
+              {#if cfg.filePath}
+                <span class="block text-footnote text-text-secondary"><CopyableText text={cfg.filePath} /></span>
+              {:else}
+                <span class="block text-footnote text-text-secondary">{t("charts.dropHint")}</span>
+              {/if}
             </span>
           </div>
           <div class="flex flex-wrap items-center gap-2">
-            <button type="button" class="mynx-btn" onclick={() => void pickData()} disabled={running}>
+            <button type="button" class="mynx-btn {cfg.filePath ? '' : 'mynx-btn-primary'}" onclick={() => void pickData()} disabled={running}>
               <IconUpload size={14} stroke={1.75} aria-hidden="true" />
               {t("charts.importData")}
             </button>
@@ -788,7 +813,10 @@
           {#if imported}
             <div class="flex flex-col gap-1">
               <span class="text-callout font-medium">{t("charts.preview")}</span>
-              <div class="max-h-44 overflow-auto rounded-md border border-border">
+              <p class="mynx-table-hint text-footnote text-text-secondary">{t("layout.tableScrollHint")}</p>
+              <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+              <div class="mynx-scroll-region max-h-44 overflow-auto rounded-md border border-border"
+                role="region" aria-label={t("charts.dataPanel")} tabindex="0">
                 <table class="w-full border-collapse text-footnote">
                   <thead>
                     <tr class="sticky top-0 bg-surface-2 text-left text-text-secondary">
@@ -923,13 +951,17 @@
               aria-label={t("charts.progress")}
             ></progress>
           {/if}
-          <p class="text-callout text-text-secondary">
-            {chartState.runPhase === "idle" && !chartState.lastResult ? t("charts.runReady") : runStatusText}
-          </p>
+          {#if runValidation && !runValidation.roleKey}
+            <p class="text-callout text-danger" role="alert">{t(runValidation.key, runValidation.values)}</p>
+          {:else}
+            <p class="text-callout text-text-secondary" role="status">
+              {chartState.runPhase === "idle" && !chartState.lastResult ? t("charts.runReady") : runStatusText}
+            </p>
+          {/if}
           <div class="flex items-center gap-2">
             <button
               type="button"
-              class="mynx-btn mynx-btn-primary min-w-0 flex-1"
+              class="mynx-btn min-w-0 flex-1 {cfg.filePath && cfg.outputDir ? 'mynx-btn-primary' : ''}"
               onclick={submitGeneration}
               disabled={running || chartState.importing}
             >

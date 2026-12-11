@@ -1600,35 +1600,10 @@ html[data-theme="graphite"] {
     gap: 0.75rem;
   }
 
-  @media (min-width: 1024px) {
-    .mynx-resizable-two {
-      grid-template-columns: minmax(180px, var(--mynx-first-column, 240px)) 28px minmax(0, 1fr);
-      gap: 0;
-    }
-
-    .mynx-resizable-two > .mynx-column-resizer {
-      display: block;
-    }
-  }
-
   .mynx-resizable-three {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: 0.75rem;
-  }
-
-  @media (min-width: 1280px) {
-    .mynx-resizable-three {
-      grid-template-columns:
-        minmax(220px, var(--mynx-first-column, 280px)) 28px
-        minmax(320px, 1fr) 28px
-        minmax(240px, var(--mynx-third-column, 340px));
-      gap: 0;
-    }
-
-    .mynx-resizable-three > .mynx-column-resizer {
-      display: block;
-    }
   }
 
   .mynx-column-resizer {
@@ -2321,15 +2296,14 @@ html[data-theme="graphite"] {
   html[data-ui-style] .mynx-btn-primary:hover:not(:disabled),
   html[data-ui-style][data-theme="graphite"] .mynx-btn-primary,
   html[data-ui-style][data-theme="graphite"] .mynx-btn-primary:hover:not(:disabled) {
-    background:
-      linear-gradient(to bottom, rgb(255 255 255 / 14%), rgb(255 255 255 / 0%)),
-      var(--color-accent);
-    color: var(--color-on-accent);
+    background: var(--mynx-primary-fill, var(--color-accent));
+    color: var(--mynx-primary-ink, var(--color-on-accent));
     box-shadow: inset 0 0 0 0.5px rgb(0 0 0 / 12%), 0 1px 2px color-mix(in srgb, var(--color-accent) 35%, transparent);
   }
 
-  html[data-ui-style] .mynx-btn-primary:active:not(:disabled) {
-    background: var(--color-accent-hover);
+  html[data-ui-style] .mynx-btn-primary:active:not(:disabled),
+  html[data-ui-style][data-theme="graphite"] .mynx-btn-primary:active:not(:disabled) {
+    background: color-mix(in srgb, var(--mynx-primary-fill) 90%, black);
   }
 
   /* Destructive: red label on a normal bezel; the action keeps its confirm. */
@@ -2956,7 +2930,10 @@ html[data-ui-style] .mynx-page-header > .mynx-page-title {
 }
 
 html[data-ui-style] .mynx-page-header:not(:has(> :not(.mynx-page-title))) {
-  display: none;
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: clip;
 }
 
 html[data-ui-style] .mynx-page-header {
@@ -3112,6 +3089,7 @@ html[data-ui-style] .mynx-settings-icon--about { --tile: #8e8e93; }
 /* Pane: transparent fieldset, legend as pane title, children as inset
    groups, footnotes below the groups. */
 html[data-ui-style] .mynx-form {
+  border-color: transparent;
   background: transparent;
   box-shadow: none;
   backdrop-filter: none;
@@ -3714,4 +3692,90 @@ html[data-ui-style] .mynx-qpcr-batchbar {
   html[data-ui-style] :is(.mynx-card, .mynx-navrail, .mynx-modal-panel, .mynx-toast, .mynx-task-drawer, .mynx-toolbar-group) {
     border: 1px solid CanvasText;
   }
+}
+
+/* Workspace content surfaces stay stable as the window material changes. */
+html[data-ui-style] .mynx-card.mynx-content-surface {
+  background: var(--color-surface);
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+html[data-ui-style] .mynx-btn.mynx-btn-primary:disabled {
+  background: var(--color-surface-2);
+  color: var(--color-text-secondary);
+  box-shadow: none;
+}
+
+.mynx-workspace .mynx-scroll-region {
+  scrollbar-color: var(--color-text-secondary) var(--color-surface-2);
+}
+
+.mynx-scroll-region:focus-visible {
+  outline-offset: -2px;
+}
+
+@media (max-width: 520px) {
+  .mynx-titlebar .mynx-titlebar-btn:not(.mynx-titlebar-tool) {
+    inline-size: 32px;
+  }
+}
+
+.mynx-qpcr-workbench { container: qpcr-workbench / inline-size; }
+.mynx-chart-workbench { container: chart-workbench / inline-size; }
+
+.mynx-qpcr-workbench .mynx-step-rail > :is(.mynx-step-button, .mynx-qpcr-file-summary),
+.mynx-chart-workbench .mynx-chart-catalog {
+  display: none;
+}
+
+.mynx-resizable-two {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+@container qpcr-workbench (inline-size >= 51rem) {
+  .mynx-resizable-two {
+    grid-template-columns: minmax(180px, var(--mynx-first-column, 240px)) 28px minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    gap: 0;
+  }
+  .mynx-qpcr-workbench .mynx-step-rail > :is(.mynx-step-button, .mynx-qpcr-file-summary) {
+    display: flex;
+  }
+  .mynx-qpcr-stage-picker { display: none; }
+  .mynx-resizable-two > .mynx-column-resizer { display: block; }
+}
+
+@container chart-workbench (inline-size >= 60rem) {
+  .mynx-resizable-three {
+    grid-template-columns:
+      minmax(0, min(var(--mynx-first-column), 27cqi)) 28px
+      minmax(0, 1fr) 28px
+      minmax(0, min(var(--mynx-third-column), 32cqi));
+    gap: 0;
+  }
+  .mynx-chart-workbench .mynx-chart-compact { display: none; }
+  .mynx-chart-workbench .mynx-chart-catalog { display: flex; }
+  .mynx-resizable-three > .mynx-column-resizer { display: block; }
+}
+
+.mynx-table-hint { display: none; }
+
+@media (max-width: 960px) {
+  .mynx-table-hint { display: block; }
+}
+
+html[data-ui-style] .mynx-btn-primary {
+  --mynx-primary-fill: color-mix(in srgb, var(--color-accent) 78%, black);
+}
+
+html[data-ui-style][data-theme="graphite"] .mynx-btn-primary {
+  --mynx-primary-fill: color-mix(in srgb, var(--color-accent) 58%, black);
+  --mynx-primary-ink: var(--color-text);
+}
+
+.mynx-progress:indeterminate {
+  appearance: auto;
+  accent-color: var(--color-accent);
 }

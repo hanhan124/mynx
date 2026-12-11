@@ -43,7 +43,7 @@
   }
 </script>
 
-<nav
+<nav id="mynx-primary-sidebar"
   class="mynx-navrail flex shrink-0 flex-col gap-1.5 px-1.5 py-2 {expanded
     ? 'items-stretch'
     : 'items-center'}"

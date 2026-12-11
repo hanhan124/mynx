@@ -192,21 +192,21 @@
   const DEFAULT_CHART_COLOR = "#2f6fed";
 </script>
 
-<section class="mynx-settings mx-auto flex w-full max-w-[980px] flex-col gap-5 p-6">
+<section class="mynx-settings mx-auto flex w-full max-w-[980px] flex-col gap-4 p-3 sm:p-6">
   <header class="mynx-page-header flex flex-col gap-1">
     <h1 class="mynx-page-title">{t("settings.title")}</h1>
   </header>
 
-  <div class="flex flex-col gap-5 min-[720px]:flex-row min-[720px]:items-start">
+  <div class="mynx-settings-layout flex flex-col gap-4">
   <nav
-    class="mynx-settings-nav flex shrink-0 flex-row gap-1 overflow-x-auto min-[720px]:w-48 min-[720px]:flex-col"
+    class="mynx-settings-nav grid shrink-0 grid-cols-2 gap-1"
     aria-label={t("settings.title")}
   >
     {#each SETTINGS_SECTIONS as section (section.id)}
       {@const SectionIcon = section.icon}
       <button
         type="button"
-        class="mynx-settings-nav-item flex shrink-0 items-center gap-2 rounded-(--mynx-radius-control) px-3 py-2 text-left text-callout {settingsSection === section.id
+        class="mynx-settings-nav-item flex min-w-0 items-center gap-2 rounded-(--mynx-radius-control) px-3 py-2 text-left text-callout {settingsSection === section.id
           ? 'bg-selected font-semibold text-text'
           : 'text-text-secondary hover:bg-hover hover:text-text'}"
         aria-current={settingsSection === section.id ? "true" : undefined}
@@ -215,7 +215,7 @@
         <span class="mynx-settings-icon mynx-settings-icon--{section.id}" aria-hidden="true">
           <SectionIcon size={15} stroke={1.7} />
         </span>
-        <span class="min-w-0 truncate">{t(section.labelKey)}</span>
+        <span class="min-w-0 [overflow-wrap:anywhere]">{t(section.labelKey)}</span>
       </button>
     {/each}
   </nav>
@@ -225,7 +225,7 @@
   <fieldset class="mynx-card mynx-form flex flex-col gap-3 p-4" disabled={saving}>
     <legend class="px-1 text-body font-semibold">{t("settings.appearance")}</legend>
 
-    <div class="grid grid-cols-3 gap-2" role="radiogroup" aria-label={t("theme.title")}>
+    <div class="mynx-theme-options grid gap-2" role="radiogroup" aria-label={t("theme.title")}>
       {#each THEME_OPTIONS as option (option.id)}
         {@const selected = app.theme === option.id}
         <label class="mynx-card flex cursor-pointer flex-col gap-0.5 p-3 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-accent {cardClass(selected)}">
@@ -244,7 +244,7 @@
 
     <div class="flex flex-col gap-2">
       <span class="text-callout font-medium">{t("uiStyle.title")}</span>
-      <div class="grid grid-cols-2 gap-2" role="radiogroup" aria-label={t("uiStyle.title")}>
+      <div class="mynx-style-options grid gap-2" role="radiogroup" aria-label={t("uiStyle.title")}>
         {#each UI_STYLE_OPTIONS as option (option.id)}
           {@const selected = app.uiStyle === option.id}
           <label class="mynx-card flex cursor-pointer flex-col gap-1.5 p-3 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-accent {cardClass(selected)}">
@@ -273,25 +273,16 @@
       </div>
     </div>
 
-    <div class="grid grid-cols-2 gap-2" role="radiogroup" aria-label={t("settings.language")}>
-      {#each LANGUAGE_OPTIONS as option (option.id)}
-        {@const selected = app.language === option.id}
-        <label class="mynx-card flex cursor-pointer items-center justify-between p-3 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-accent {cardClass(selected)}">
-          <span class="text-callout font-medium">{t(option.labelKey)}</span>
-          <input
-            type="radio"
-            name="mynx-language"
-            class="sr-only"
-            checked={selected}
-            onchange={() => pickLanguage(option.id)}
-          />
-          {#if selected}
-            <IconCheck size={15} stroke={2} class="shrink-0 text-accent" aria-hidden="true" />
-          {/if}
-        </label>
-      {/each}
-    </div>
-
+    <div class="mynx-form-rows flex flex-col">
+      <label class="flex flex-wrap items-center justify-between gap-2">
+        <span class="text-callout font-medium">{t("settings.language")}</span>
+        <select class="mynx-input" value={app.language}
+          onchange={(event) => pickLanguage(event.currentTarget.value === "en" ? "en" : "zh")}>
+          {#each LANGUAGE_OPTIONS as option (option.id)}
+            <option value={option.id}>{t(option.labelKey)}</option>
+          {/each}
+        </select>
+      </label>
     <div class="flex items-center gap-2">
       <span class="flex-1">
         <span class="block text-callout font-medium">{t("settings.chartColor")}</span>
@@ -303,6 +294,7 @@
         onchange={(event) => pickChartColor(event.currentTarget.value)}
         aria-label={t("settings.chartColor")}
       />
+    </div>
     </div>
   </fieldset>
   {/if}
@@ -405,3 +397,17 @@
   </div>
   </div>
 </section>
+
+<style>
+  .mynx-settings { container: settings / inline-size; }
+
+  @container settings (inline-size >= 22rem) {
+    .mynx-theme-options { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .mynx-style-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+
+  @container settings (inline-size >= 42rem) {
+    .mynx-settings-layout { flex-direction: row; align-items: start; }
+    .mynx-settings-nav { display: flex; flex-direction: column; inline-size: 12rem; }
+  }
+</style>

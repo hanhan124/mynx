@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import type { UnlistenFn } from "@tauri-apps/api/event";
+  import IconLayoutSidebar from "@tabler/icons-svelte/icons/layout-sidebar";
   import IconHelp from "@tabler/icons-svelte/icons/help";
   import IconListCheck from "@tabler/icons-svelte/icons/list-check";
   import IconPinned from "@tabler/icons-svelte/icons/pinned";
@@ -16,6 +17,12 @@
   import { app, toggleAlwaysOnTop } from "../app/state.svelte";
   import { t } from "../app/i18n.svelte";
   import * as client from "../app/tauri.js";
+
+  let {
+    sidebarExpanded,
+    onToggleSidebar,
+  }: { sidebarExpanded: boolean; onToggleSidebar: () => void } = $props();
+  const sidebarLabel = $derived(t(sidebarExpanded ? "layout.collapseSidebar" : "layout.expandSidebar"));
 
   let maximized = $state(false);
   let windowFocused = $state(true);
@@ -108,6 +115,8 @@
   const windowTitle = $derived(
     ROUTE_TITLES[app.route] ? t(ROUTE_TITLES[app.route]) : "Mynx",
   );
+  const compactTitle = $derived(app.route === "/rnaseq" ? "RNA-seq" :
+    app.route === "/image" ? t("nav.imageShort") : windowTitle);
   // Every UI style uses the macOS 27 toolbar: inset capsule tools and the
   // page title. Windows keeps its 46px caption buttons (see below).
   const toolBtnClass = "mynx-titlebar-btn mynx-titlebar-tool";
@@ -172,10 +181,24 @@
     class="flex min-w-0 flex-1 items-center gap-3 {chromeMac ? 'px-3' : 'px-4'}"
     data-tauri-drag-region
   >
+    <button
+      type="button"
+      class="{toolBtnClass} shrink-0"
+      onclick={onToggleSidebar}
+      aria-label={sidebarLabel}
+      title={sidebarLabel}
+      aria-controls="mynx-primary-sidebar"
+      aria-expanded={sidebarExpanded}
+    >
+      <IconLayoutSidebar size={17} stroke={1.7} aria-hidden="true" />
+    </button>
     {#if !chromeMac && app.route !== "/"}
-      <img src="/mynx.svg" alt="" class="h-7 w-7" data-tauri-drag-region />
+      <img src="/mynx.svg" alt="" class="h-7 w-7 max-[520px]:hidden" data-tauri-drag-region />
     {/if}
-    <span class={titleClass} data-tauri-drag-region>{windowTitle}</span>
+    <span class={titleClass} title={windowTitle} data-tauri-drag-region>
+      <span class="max-[520px]:hidden" data-tauri-drag-region>{windowTitle}</span>
+      <span class="hidden max-[520px]:inline" data-tauri-drag-region>{compactTitle}</span>
+    </span>
   </div>
 
   <div class="flex shrink-0 items-stretch">
