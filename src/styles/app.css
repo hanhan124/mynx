@@ -2120,8 +2120,9 @@ html[data-theme="graphite"] {
     --mynx-navrail-inset: 8px;
   }
 
-  .mynx-titlebar-home-logo {
-    inline-size: var(--mynx-navrail-surface-width);
+  .mynx-titlebar-brand-slot {
+    /* The 56px surface is centered at the rail's 64px resize minimum. */
+    inline-size: 56px;
     margin-inline-start: var(--mynx-navrail-inset);
   }
 

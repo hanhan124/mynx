@@ -171,8 +171,8 @@
     </div>
   {/if}
 
-  {#if !chromeMac && app.route === "/"}
-    <span class="mynx-titlebar-home-logo grid shrink-0 place-items-center" data-tauri-drag-region>
+  {#if !chromeMac}
+    <span class="mynx-titlebar-brand-slot grid shrink-0 place-items-center" data-tauri-drag-region>
       <img src="/mynx.svg" alt="" class="h-7 w-7" data-tauri-drag-region />
     </span>
   {/if}
@@ -192,9 +192,6 @@
     >
       <IconLayoutSidebar size={17} stroke={1.7} aria-hidden="true" />
     </button>
-    {#if !chromeMac && app.route !== "/"}
-      <img src="/mynx.svg" alt="" class="h-7 w-7 max-[520px]:hidden" data-tauri-drag-region />
-    {/if}
     <span class={titleClass} title={windowTitle} data-tauri-drag-region>
       <span class="max-[520px]:hidden" data-tauri-drag-region>{windowTitle}</span>
       <span class="hidden max-[520px]:inline" data-tauri-drag-region>{compactTitle}</span>
