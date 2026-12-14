@@ -84,6 +84,7 @@ config_from_json <- function(path) {
   }
   has_key <- function(nm) nm %in% names(x)
   cfg <- list(
+    data_file         = x$data_file,
     output_dir        = x$output_dir,
     steps             = vec(x$steps),
     sample_labels     = named_chr(x$sample_labels),
@@ -112,6 +113,19 @@ merge_ui_config <- function(CONFIG, ui) {
   for (nm in intersect(merge_keys, names(ui))) {
     if (is.null(CONFIG[[nm]])) CONFIG[[nm]] <- list()
     CONFIG[[nm]] <- modifyList(CONFIG[[nm]], ui[[nm]])
+  }
+  # GUI 传入 overall_heatmap 时若未显式提供 options，清除脚本内置硬编码覆盖，让全局 heatmap 样式生效
+  if (!is.null(ui$overall_heatmap) && !("options" %in% names(ui$overall_heatmap))) {
+    CONFIG$overall_heatmap$options <- list()
+  }
+  # modifyList(keep.null = FALSE) 会忽略显式传入的 NULL，需要手动同步可空字段
+  if (!is.null(ui$overall_heatmap) && "n_clusters" %in% names(ui$overall_heatmap) &&
+      is.null(ui$overall_heatmap$n_clusters)) {
+    CONFIG$overall_heatmap$n_clusters <- NULL
+  }
+  if (!is.null(ui$heatmap) && "group_legend_title" %in% names(ui$heatmap) &&
+      is.null(ui$heatmap$group_legend_title)) {
+    CONFIG$heatmap$group_legend_title <- NULL
   }
   # 显式传入空数组 marker_genes = [] 时不回落到参考脚本的默认 RPE 基因
   if (!is.null(ui$overall_heatmap) && "marker_genes" %in% names(ui$overall_heatmap) &&
@@ -432,9 +446,13 @@ write_table <- function(df, file) {
 }
 
 # edgeR >= 4.4 把 calcNormFactors 改名为 normLibSizes,这里两种版本都兼容
-norm_lib <- function(y) {
-  if (exists("normLibSizes", envir = asNamespace("edgeR"), inherits = FALSE)) edgeR::normLibSizes(y)
-  else edgeR::calcNormFactors(y)
+norm_lib <- function(y, method = "TMM") {
+  m <- nz(method, "TMM")
+  if (!(m %in% c("TMM", "TMMwsp", "RLE", "upperquartile", "none")))
+    stop("Unsupported normalization method: ", m,
+         ". Choose TMM, TMMwsp, RLE, upperquartile, or none", call. = FALSE)
+  if (exists("normLibSizes", envir = asNamespace("edgeR"), inherits = FALSE)) edgeR::normLibSizes(y, method = m)
+  else edgeR::calcNormFactors(y, method = m)
 }
 
 # 检查依赖包;缺包时直接给出安装命令,不自动安装
@@ -443,6 +461,7 @@ check_dependencies <- function(cfg) {
            "ComplexHeatmap", "circlize", "RColorBrewer", "viridisLite", "ggplot2", "ggrepel",
            "ragg")     # ragg:出图用,灰度抗锯齿文字;缺了会退回 cairo(字有彩边)
   if (cfg$de$shrink %in% c("apeglm", "ashr")) req <- c(req, cfg$de$shrink)
+  if (identical(cfg$de$method, "limma_voom")) req <- c(req, "limma")
   miss <- req[!vapply(req, requireNamespace, logical(1), quietly = TRUE)]
   if (length(miss)) {
     bioc <- intersect(miss, c("DESeq2", "edgeR", "SummarizedExperiment", "ComplexHeatmap", "apeglm"))
@@ -467,14 +486,31 @@ read_counts <- function(cfg) {
   sep <- if (grepl("\\.(tsv|txt)(\\.gz)?$", file, ignore.case = TRUE)) "\t" else ","
   df  <- utils::read.table(file, header = TRUE, sep = sep, quote = "\"", comment.char = "",
                            check.names = FALSE, stringsAsFactors = FALSE, fileEncoding = "UTF-8-BOM")
+  if (ncol(df) < 2L) {
+    stop("Count file must contain a gene column and at least one sample column", call. = FALSE)
+  }
+  if (nrow(df) < 1L) stop("Count file contains no gene rows", call. = FALSE)
   gcol <- inp$gene_col
   if (is.character(gcol)) gcol <- match(gcol, colnames(df))
   if (is.na(gcol) || gcol < 1 || gcol > ncol(df)) stop("input$gene_col not found in count file", call. = FALSE)
   genes <- trimws(as.character(df[[gcol]]))
-  mat   <- as.matrix(df[, -gcol, drop = FALSE])
+  sample_names <- trimws(colnames(df)[-gcol])
+  if (anyNA(sample_names) || any(!nzchar(sample_names))) {
+    stop("Sample column names must be non-empty", call. = FALSE)
+  }
+  duplicate_samples <- unique(sample_names[duplicated(sample_names)])
+  if (length(duplicate_samples)) {
+    stop("Duplicate sample column names: ", paste(duplicate_samples, collapse = ", "), call. = FALSE)
+  }
+  mat <- as.matrix(df[, -gcol, drop = FALSE])
+  colnames(mat) <- sample_names
   if (!is.numeric(mat)) stop("Non-numeric values in count columns", call. = FALSE)
-  if (anyNA(mat)) { warn("NA counts found; set to 0"); mat[is.na(mat)] <- 0 }
+  if (anyNA(mat)) stop("Count matrix contains missing or non-numeric values; missing counts cannot be treated as zero", call. = FALSE)
+  if (any(!is.finite(mat))) stop("Count matrix contains non-finite values; counts must be finite numbers", call. = FALSE)
   if (any(mat < 0)) stop("Negative counts found", call. = FALSE)
+  zero_library <- colnames(mat)[colSums(mat) <= 0]
+  if (length(zero_library)) stop("Zero-total count samples cannot be normalized: ",
+                                 paste(zero_library, collapse = ", "), call. = FALSE)
   msg("Read ", nrow(mat), " rows x ", ncol(mat), " samples from ", basename(file))
   list(genes = genes, mat = mat)
 }
@@ -490,7 +526,109 @@ round_counts <- function(mat, how = "round") {
   out
 }
 
-# 返回以基因名为行名的整数矩阵。顺序:去空名 -> 合并重名(在原始计数上) -> 取整
+# iDEP 风格物种注释包映射与基因 ID 自动转换(Ensembl / Entrez / Symbol 互转)
+IDEP_ORG_PKGS <- list(
+  human     = "org.Hs.eg.db",
+  mouse     = "org.Mm.eg.db",
+  rat       = "org.Rn.eg.db",
+  fly       = "org.Dm.eg.db",
+  zebrafish = "org.Dr.eg.db",
+  worm      = "org.Ce.eg.db",
+  yeast     = "org.Sc.sgd.db",
+  chicken   = "org.Gg.eg.db",
+  plant     = "org.At.tair.db"
+)
+
+convert_gene_ids_idep <- function(genes, species = "none", target_id_type = "symbol") {
+  sp <- tolower(trimws(as.character(nz(species, "none"))))
+  if (!nzchar(sp) || sp == "none") return(genes)
+  pkg <- IDEP_ORG_PKGS[[sp]]
+  if (is.null(pkg)) {
+    warn("Unsupported species for ID conversion: '", sp, "'; keeping original gene IDs")
+    return(genes)
+  }
+  if (!requireNamespace(pkg, quietly = TRUE) || !requireNamespace("AnnotationDbi", quietly = TRUE)) {
+    warn("Package '", pkg, "' or 'AnnotationDbi' not installed; skipping automatic gene ID conversion")
+    return(genes)
+  }
+  clean_g <- trimws(as.character(genes))
+  non_empty <- clean_g[!is.na(clean_g) & nzchar(clean_g)]
+  if (!length(non_empty)) return(genes)
+
+  # 自动识别源 ID 类型(Ensembl / Entrez / Symbol)
+  looks_ens <- grepl("^ENS[A-Z]*G[0-9]+(?:\\.[0-9]+)?$", non_empty, ignore.case = TRUE)
+  looks_ent <- grepl("^[0-9]+$", non_empty)
+  ens_ratio <- mean(looks_ens)
+  ent_ratio <- mean(looks_ent)
+  if ((ens_ratio > 0 && ens_ratio < 1) || (ent_ratio > 0 && ent_ratio < 1) ||
+      (ens_ratio > 0 && ent_ratio > 0)) {
+    stop("Mixed or inconsistent gene ID types detected; normalize the count matrix to one ID type before automatic conversion", call. = FALSE)
+  }
+  from_type <- if (ens_ratio == 1) "ENSEMBL" else if (ent_ratio == 1) "ENTREZID" else "SYMBOL"
+  tgt <- tolower(trimws(as.character(nz(target_id_type, "symbol"))))
+  if (!tgt %in% c("symbol", "ensembl", "entrez")) {
+    stop("target_id_type must be one of: symbol, ensembl, entrez", call. = FALSE)
+  }
+  to_type <- switch(tgt, ensembl = "ENSEMBL", entrez = "ENTREZID", "SYMBOL")
+
+  if (identical(from_type, to_type)) {
+    if (identical(from_type, "ENSEMBL")) {
+      return(sub("\\.[0-9]+$", "", clean_g))
+    }
+    msg("Gene IDs already match target type (", to_type, "); no conversion needed")
+    return(genes)
+  }
+
+  lookup <- if (identical(from_type, "ENSEMBL")) sub("\\.[0-9]+$", "", clean_g) else clean_g
+  valid_lookup <- !is.na(lookup) & nzchar(lookup)
+  db_obj <- get(pkg, envir = asNamespace(pkg))
+  mapped <- tryCatch(
+    suppressMessages(AnnotationDbi::mapIds(
+      db_obj,
+      keys = unique(lookup[valid_lookup]),
+      column = to_type,
+      keytype = from_type,
+      multiVals = "list"
+    )),
+    error = function(e) {
+      warn("Gene ID conversion (", from_type, " -> ", to_type, ") failed: ", conditionMessage(e))
+      NULL
+    }
+  )
+  if (is.null(mapped)) return(genes)
+  mapped_values <- lapply(seq_along(lookup), function(index) {
+    if (!valid_lookup[index]) return(character())
+    key <- lookup[[index]]
+    values <- mapped[[key]]
+    values <- unique(as.character(values[!is.na(values) & nzchar(values)]))
+    values
+  })
+  ambiguous <- lengths(mapped_values) > 1L
+  if (any(ambiguous)) {
+    examples <- unique(lookup[ambiguous])
+    stop(sprintf("Gene ID conversion is ambiguous for %d IDs (e.g. %s). Resolve these IDs or turn off automatic conversion.",
+                 sum(ambiguous), paste(utils::head(examples, 5L), collapse = ", ")), call. = FALSE)
+  }
+  converted <- vapply(mapped_values, function(values) {
+    if (length(values) == 1L) values[[1L]] else NA_character_
+  }, character(1))
+  ok <- !is.na(converted) & nzchar(converted)
+  synthetic <- grepl("^unnamed_[0-9]+$", clean_g)
+  unmapped <- valid_lookup & !ok & !synthetic
+  if (any(unmapped)) {
+    examples <- unique(clean_g[unmapped])
+    stop(sprintf("Gene ID conversion could not map %d IDs (e.g. %s); automatic conversion would create mixed ID types. Resolve IDs or turn off automatic conversion.",
+                 sum(unmapped), paste(utils::head(examples, 5L), collapse = ", ")), call. = FALSE)
+  }
+  out <- clean_g
+  out[ok] <- converted[ok]
+  mappable <- sum(valid_lookup & !synthetic)
+  msg(sprintf("Gene ID conversion (%s | %s -> %s): %d / %d mapped (%.1f%%)",
+              sp, from_type, to_type, sum(ok), mappable, 100 * sum(ok) / max(1, mappable)))
+  out
+}
+
+# 返回以基因名为行名的整数矩阵。顺序:去空名 -> 可选 ID 转换(iDEP) -> 合并重名(在原始计数上) -> 取整
 clean_counts <- function(cfg) {
   inp <- cfg$input
   x <- read_counts(cfg)
@@ -502,6 +640,10 @@ clean_counts <- function(cfg) {
       msg("Dropping ", sum(bad), " rows with empty gene name")
       genes <- genes[!bad]; mat <- mat[!bad, , drop = FALSE]
     } else genes[bad] <- paste0("unnamed_", seq_len(sum(bad)))
+  }
+
+  if (isTRUE(inp$convert_gene_ids) && !identical(tolower(nz(inp$species, "none")), "none")) {
+    genes <- convert_gene_ids_idep(genes, inp$species, nz(inp$target_id_type, "symbol"))
   }
 
   dup <- duplicated(genes) | duplicated(genes, fromLast = TRUE)
@@ -519,18 +661,30 @@ clean_counts <- function(cfg) {
   } else rownames(mat) <- genes
 
   mat <- round_counts(mat, inp$rounding)
+  if (any(!is.finite(mat)) || any(mat > .Machine$integer.max)) {
+    stop("Rounded counts exceed R's supported integer range (2,147,483,647); check duplicate-gene sums and input units", call. = FALSE)
+  }
   storage.mode(mat) <- "integer"
+  zero_library <- colnames(mat)[colSums(mat) <= 0]
+  if (length(zero_library)) stop("Zero-total count samples cannot be normalized: ",
+                                 paste(zero_library, collapse = ", "), call. = FALSE)
   msg("Final matrix: ", nrow(mat), " genes x ", ncol(mat), " samples; ",
       sum(rowSums(mat) == 0), " all-zero genes kept (filtered later per analysis)")
   mat
 }
 
-# 配置里的样本描述:先尝试当作精确样本名,否则当作正则表达式
+# Sample assignments must use exact matrix column names.
 match_samples <- function(spec, all_samples, what = "group") {
   spec <- as.character(unlist(spec))
-  hit <- if (all(spec %in% all_samples)) spec else grep(paste(spec, collapse = "|"), all_samples, value = TRUE)
-  if (!length(hit)) stop("No samples matched for ", what, ": ", paste(spec, collapse = ", "), call. = FALSE)
-  hit
+  missing <- setdiff(spec, all_samples)
+  if (!length(spec) || anyNA(spec) || any(!nzchar(spec)) || length(missing)) {
+    unmatched <- if (length(missing)) missing else spec
+    stop("Sample assignments for ", what,
+         " must exactly match count-matrix column names. Unmatched: ",
+         paste(unmatched, collapse = ", "), call. = FALSE)
+  }
+  if (anyDuplicated(spec)) stop("Duplicate sample assignments for ", what, call. = FALSE)
+  spec
 }
 
 # 生成样本表(sample, group, [batch]),组的顺序即配置里的顺序
@@ -543,8 +697,13 @@ build_sample_table <- function(cfg, all_samples) {
   dups <- st$sample[duplicated(st$sample)]
   if (length(dups)) stop("Samples assigned to more than one group: ", paste(unique(dups), collapse = ", "), call. = FALSE)
   st$batch <- NA_character_
+  assigned_batch_samples <- character()
   for (b in names(cfg$batch)) {
     s <- match_samples(cfg$batch[[b]], all_samples, paste0("batch '", b, "'"))
+    overlap <- intersect(assigned_batch_samples, s)
+    if (length(overlap)) stop("Samples assigned to more than one batch: ",
+                              paste(overlap, collapse = ", "), call. = FALSE)
+    assigned_batch_samples <- c(assigned_batch_samples, s)
     st$batch[st$sample %in% s] <- b
   }
   if (all(is.na(st$batch))) st$batch <- NULL
@@ -565,7 +724,7 @@ build_sample_table <- function(cfg, all_samples) {
 #   引擎输出: data.frame(gene, ave_expr, log2FC, pvalue, padj)
 # =============================================================================
 
-# 低表达基因过滤(默认 edgeR::filterByExpr)
+# 低表达基因过滤(默认 edgeR::filterByExpr; 支持 iDEP 的 min_cpm)
 filter_genes <- function(counts, grp, f, design = NULL) {
   keep <- switch(f$method,
     filterByExpr = {
@@ -575,21 +734,72 @@ filter_genes <- function(counts, grp, f, design = NULL) {
       else edgeR::filterByExpr(y, design = design, min.count = f$min_count,
                                min.total.count = f$min_total_count)
     },
+    min_cpm   = {
+      y <- edgeR::DGEList(counts, group = grp)
+      cpm_mat <- edgeR::cpm(y)
+      rowSums(cpm_mat >= nz(f$min_cpm, 0.5)) >= nz(f$min_samples, 2)
+    },
     min_count = rowSums(counts >= f$min_count) >= f$min_samples,
     none      = rep(TRUE, nrow(counts)),
-    stop("de$filter$method must be filterByExpr | min_count | none", call. = FALSE))
-  if (sum(keep) < 10) stop("Only ", sum(keep), " genes pass the expression filter", call. = FALSE)
+    stop("de$filter$method must be filterByExpr | min_cpm | min_count | none", call. = FALSE))
+  if (!any(keep)) stop("No genes pass the expression filter; review the filter settings or input counts", call. = FALSE)
   keep
 }
 
-# 批次与分组完全混杂时设计矩阵不满秩,此时舍弃批次项并警告
+# 批次与分组完全混杂时设计矩阵不满秩;停止运行,不静默舍弃批次项
 usable_batch <- function(grp, batch, use) {
   if (is.null(batch) || !isTRUE(use)) return(NULL)
   batch <- droplevels(factor(batch))
   if (nlevels(batch) < 2) return(NULL)
   d <- model.matrix(~ batch + grp)
-  if (qr(d)$rank < ncol(d)) { warn("Batch is confounded with group in this comparison; batch term dropped"); return(NULL) }
+  if (qr(d)$rank < ncol(d)) stop("Batch and group are confounded in this comparison; disable batch adjustment only if an unadjusted analysis is scientifically justified", call. = FALSE)
   batch
+}
+
+validate_design_matrix <- function(design, label) {
+  rank <- qr(design)$rank
+  if (rank < ncol(design)) stop(label, " design is rank deficient; simplify the design or remove the confounded covariate", call. = FALSE)
+  residual_df <- nrow(design) - rank
+  if (residual_df < 1L) stop(label, " design has no residual degrees of freedom; replicate or simplify the design", call. = FALSE)
+  invisible(residual_df)
+}
+
+validate_pca_components <- function(pcs, available, label) {
+  valid <- is.numeric(pcs) && length(pcs) == 2L && all(is.finite(pcs)) &&
+    all(pcs >= 1) && all(pcs == as.integer(pcs)) && !anyDuplicated(pcs) &&
+    all(pcs <= available)
+  if (!valid) {
+    stop("PCA '", label, "': pcs must be two distinct positive integers no greater than the ",
+         available, " non-zero components", call. = FALSE)
+  }
+  as.integer(pcs)
+}
+
+edger_adjusted_p <- function(table) {
+  column <- if ("FDR" %in% names(table)) "FDR" else if ("FWER" %in% names(table)) "FWER" else NULL
+  if (is.null(column)) stop("edgeR did not return an adjusted-P column (expected FDR or FWER)", call. = FALSE)
+  table[[column]]
+}
+
+fit_deseq2_model <- function(dds, fit_type, label) {
+  ft <- nz(fit_type, "parametric")
+  if (!(ft %in% c("parametric", "local", "mean"))) ft <- "parametric"
+  dds <- tryCatch(DESeq2::DESeq(dds, fitType = ft, quiet = TRUE), error = function(e) {
+    if (!identical(ft, "local")) {
+      warn(label, " dispersion fit ('", ft, "') failed (", conditionMessage(e), "); retrying with fitType='local'")
+      local_result <- tryCatch(DESeq2::DESeq(dds, fitType = "local", quiet = TRUE), error = identity)
+      if (!inherits(local_result, "error")) return(local_result)
+      e <- local_result
+    }
+    gene_wise_message <- "all gene-wise dispersion estimates are within 2 orders of magnitude"
+    if (!grepl(gene_wise_message, conditionMessage(e), fixed = TRUE)) stop(e)
+    warn(label, " dispersion trend could not be estimated; using DESeq2 gene-wise dispersion estimates as documented for this boundary case")
+    dds <- DESeq2::estimateSizeFactors(dds)
+    gene_wise <- DESeq2::estimateDispersionsGeneEst(dds, quiet = TRUE)
+    DESeq2::dispersions(gene_wise) <- SummarizedExperiment::mcols(gene_wise)$dispGeneEst
+    DESeq2::nbinomWaldTest(gene_wise, quiet = TRUE)
+  })
+  dds
 }
 
 # ---- 引擎 1:DESeq2(有重复,Wald 检验) ----
@@ -597,28 +807,42 @@ de_deseq2 <- function(counts, grp, batch, de) {
   cd <- data.frame(group = grp, row.names = colnames(counts))
   if (!is.null(batch)) cd$batch <- batch
   design <- if (is.null(batch)) ~ group else ~ batch + group
-  keep <- filter_genes(counts, grp, de$filter, model.matrix(design, cd))
-  dds <- DESeq2::DESeqDataSetFromMatrix(counts[keep, ], cd, design)
-  dds <- tryCatch(DESeq2::DESeq(dds, quiet = TRUE), error = function(e) {
-    warn("Parametric dispersion fit failed (", conditionMessage(e), "); retrying with fitType='local'")
-    DESeq2::DESeq(dds, fitType = "local", quiet = TRUE)
-  })
-  res <- DESeq2::results(dds, contrast = c("group", "Case", "Control"), alpha = de$padj)
+  design_mat <- model.matrix(design, cd)
+  validate_design_matrix(design_mat, "DESeq2")
+  keep <- filter_genes(counts, grp, de$filter, design_mat)
+  dds <- DESeq2::DESeqDataSetFromMatrix(counts[keep, , drop = FALSE], cd, design)
+  dds <- fit_deseq2_model(dds, de$fit_type, "DESeq2")
+  p_adj <- nz(de$p_adjust_method, "BH")
+  if (!(p_adj %in% c("BH", "BY", "bonferroni", "holm", "fdr"))) p_adj <- "BH"
+  ind_filt <- !identical(de$independent_filtering, FALSE)
+  cooks_cut <- if (identical(de$cooks_cutoff, FALSE)) FALSE else TRUE
+  lfc_thr <- if (isTRUE(de$lfc_threshold_test)) abs(nz(de$log2fc, 0)) else 0
+  res <- DESeq2::results(dds, contrast = c("group", "Case", "Control"), alpha = de$padj,
+                         lfcThreshold = lfc_thr, pAdjustMethod = p_adj,
+                         independentFiltering = ind_filt, cooksCutoff = cooks_cut)
   lfc_raw <- res$log2FoldChange
-  if (!identical(de$shrink, "none"))
-    res <- DESeq2::lfcShrink(dds, coef = "group_Case_vs_Control", type = de$shrink, res = res, quiet = TRUE)
-  out <- data.frame(gene = rownames(res), ave_expr = res$baseMean, log2FC = res$log2FoldChange,
+  lfc_estimate <- lfc_raw
+  if (!identical(de$shrink, "none")) {
+    shrunk <- DESeq2::lfcShrink(dds, coef = "group_Case_vs_Control", type = de$shrink, res = res,
+                                lfcThreshold = 0, quiet = TRUE)
+    lfc_estimate <- shrunk$log2FoldChange
+  }
+  out <- data.frame(gene = rownames(res), ave_expr = res$baseMean, log2FC = lfc_estimate,
+                    stat = if ("stat" %in% colnames(res)) as.numeric(res$stat) else NA_real_,
                     pvalue = res$pvalue, padj = res$padj, stringsAsFactors = FALSE)
   if (!identical(de$shrink, "none")) out$log2FC_unshrunk <- lfc_raw
   attr(out, "norm") <- DESeq2::counts(dds, normalized = TRUE)
   attr(out, "norm_label") <- "mean_normalized_count"
   attr(out, "disp_df") <- tryCatch({
     mc <- SummarizedExperiment::mcols(dds)
+    n_rows <- nrow(dds)
+    fitted_vals <- if (is.null(mc$dispFit) || length(mc$dispFit) != n_rows) rep(NA_real_, n_rows) else as.numeric(mc$dispFit)
+    gene_est_vals <- if (is.null(mc$dispGeneEst) || length(mc$dispGeneEst) != n_rows) rep(NA_real_, n_rows) else as.numeric(mc$dispGeneEst)
     data.frame(
       engine   = "deseq2",
       x        = rowMeans(DESeq2::counts(dds, normalized = TRUE)),
-      gene_est = as.numeric(mc$dispGeneEst),
-      fitted   = as.numeric(mc$dispFit),
+      gene_est = gene_est_vals,
+      fitted   = fitted_vals,
       final    = as.numeric(DESeq2::dispersions(dds)),
       stringsAsFactors = FALSE
     )
@@ -631,14 +855,22 @@ de_edger_qlf <- function(counts, grp, batch, de) {
   cd <- data.frame(group = grp, row.names = colnames(counts))
   if (!is.null(batch)) cd$batch <- batch
   design <- model.matrix(if (is.null(batch)) ~ group else ~ batch + group, cd)
+  validate_design_matrix(design, "edgeR QL")
   y <- edgeR::DGEList(counts, group = grp)
   y <- y[filter_genes(counts, grp, de$filter, design), , keep.lib.sizes = FALSE]
-  y <- norm_lib(y)
+  y <- norm_lib(y, nz(de$norm_method, "TMM"))
   y <- edgeR::estimateDisp(y, design)
   fit <- edgeR::glmQLFit(y, design, robust = TRUE)
-  tt  <- edgeR::topTags(edgeR::glmQLFTest(fit, coef = "groupCase"), n = Inf, sort.by = "none")$table
+  lfc_thr <- if (isTRUE(de$lfc_threshold_test)) abs(nz(de$log2fc, 0)) else 0
+  qlf <- if (lfc_thr > 0) edgeR::glmTreat(fit, coef = "groupCase", lfc = lfc_thr)
+         else edgeR::glmQLFTest(fit, coef = "groupCase")
+  p_adj <- nz(de$p_adjust_method, "BH")
+  if (!(p_adj %in% c("BH", "BY", "bonferroni", "holm", "fdr"))) p_adj <- "BH"
+  tt  <- edgeR::topTags(qlf, n = Inf, sort.by = "none", adjust.method = p_adj)$table
+  stat_vec <- if ("F" %in% colnames(tt)) sign(tt$logFC) * sqrt(pmax(as.numeric(tt$F), 0))
+              else sign(tt$logFC) * (-log10(pmax(tt$PValue, 1e-300)))
   out <- data.frame(gene = rownames(tt), ave_expr = 2^tt$logCPM, log2FC = tt$logFC,
-                    pvalue = tt$PValue, padj = tt$FDR, stringsAsFactors = FALSE)
+                    stat = stat_vec, pvalue = tt$PValue, padj = edger_adjusted_p(tt), stringsAsFactors = FALSE)
   attr(out, "norm") <- edgeR::cpm(y)
   attr(out, "norm_label") <- "mean_cpm"
   attr(out, "disp_df") <- tryCatch({
@@ -654,17 +886,55 @@ de_edger_qlf <- function(counts, grp, batch, de) {
   out
 }
 
+# ---- 引擎 2b:limma-voom(iDEP 第三种有重复引擎,适合大样本与异方差计数) ----
+de_limma_voom <- function(counts, grp, batch, de) {
+  if (!requireNamespace("limma", quietly = TRUE)) {
+    stop("Package 'limma' is required for limma-voom; install with BiocManager::install('limma')", call. = FALSE)
+  }
+  cd <- data.frame(group = grp, row.names = colnames(counts))
+  if (!is.null(batch)) cd$batch <- batch
+  design <- model.matrix(if (is.null(batch)) ~ group else ~ batch + group, cd)
+  validate_design_matrix(design, "limma-voom")
+  y <- edgeR::DGEList(counts, group = grp)
+  y <- y[filter_genes(counts, grp, de$filter, design), , keep.lib.sizes = FALSE]
+  y <- norm_lib(y, nz(de$norm_method, "TMM"))
+  v <- limma::voom(y, design, plot = FALSE)
+  fit <- limma::lmFit(v, design)
+  p_adj <- nz(de$p_adjust_method, "BH")
+  if (!(p_adj %in% c("BH", "BY", "bonferroni", "holm", "fdr"))) p_adj <- "BH"
+  lfc_thr <- if (isTRUE(de$lfc_threshold_test)) abs(nz(de$log2fc, 0)) else 0
+  if (lfc_thr > 0) {
+    fit2 <- limma::treat(fit, lfc = lfc_thr)
+    tt <- limma::topTreat(fit2, coef = "groupCase", number = Inf, sort.by = "none", adjust.method = p_adj)
+  } else {
+    fit2 <- limma::eBayes(fit, robust = TRUE)
+    tt <- limma::topTable(fit2, coef = "groupCase", number = Inf, sort.by = "none", adjust.method = p_adj)
+  }
+  out <- data.frame(gene = rownames(tt), ave_expr = 2^tt$AveExpr, log2FC = tt$logFC,
+                    stat = if ("t" %in% colnames(tt)) as.numeric(tt$t) else NA_real_,
+                    pvalue = tt$P.Value, padj = tt$adj.P.Val, stringsAsFactors = FALSE)
+  attr(out, "norm") <- edgeR::cpm(y)
+  attr(out, "norm_label") <- "mean_cpm"
+  attr(out, "disp_df") <- NULL
+  out
+}
+
 # ---- 引擎 3:edgeR exactTest + 固定离散度(无重复路径) ----
 # 任一组只有 1 个样本时无法从数据估计变异,按 edgeR 用户手册"无重复"一节的做法,
 # 使用人为指定的 BCV(dispersion = bcv^2)。得到的 P 值只能用于探索性排序,不能当严格统计显著性。
 de_edger_noreplicate <- function(counts, grp, de) {
+  if (length(de$bcv) != 1L || !is.finite(de$bcv) || de$bcv <= 0)
+    stop("Fixed BCV must be a finite number greater than zero", call. = FALSE)
   y <- edgeR::DGEList(counts, group = grp)
   y <- y[filter_genes(counts, grp, de$filter), , keep.lib.sizes = FALSE]
-  y <- norm_lib(y)
+  y <- norm_lib(y, nz(de$norm_method, "TMM"))
   et <- edgeR::exactTest(y, pair = c("Control", "Case"), dispersion = de$bcv^2)
-  tt <- edgeR::topTags(et, n = Inf, sort.by = "none")$table
+  p_adj <- nz(de$p_adjust_method, "BH")
+  if (!(p_adj %in% c("BH", "BY", "bonferroni", "holm", "fdr"))) p_adj <- "BH"
+  tt <- edgeR::topTags(et, n = Inf, sort.by = "none", adjust.method = p_adj)$table
   out <- data.frame(gene = rownames(tt), ave_expr = 2^tt$logCPM, log2FC = tt$logFC,
-                    pvalue = tt$PValue, padj = tt$FDR, stringsAsFactors = FALSE)
+                    stat = NA_real_,
+                    pvalue = tt$PValue, padj = edger_adjusted_p(tt), stringsAsFactors = FALSE)
   attr(out, "norm") <- edgeR::cpm(y)
   attr(out, "norm_label") <- "mean_cpm"
   attr(out, "disp_df") <- tryCatch({
@@ -687,18 +957,190 @@ choose_mode <- function(n_case, n_ctrl, mode = "auto") {
   if (n_case >= 2 && n_ctrl >= 2) "replicate" else "noreplicate"
 }
 
+validate_fixed_bcv_batch <- function(batch, use_batch) {
+  levels <- if (is.null(batch)) character() else unique(stats::na.omit(as.character(batch)))
+  if (isTRUE(use_batch) && length(levels) > 1L) {
+    stop("Fixed-BCV comparisons cannot adjust for multiple batch levels. Disable batch only when an unadjusted analysis is scientifically justified.", call. = FALSE)
+  }
+  invisible(levels)
+}
+
 classify_regulation <- function(padj, log2fc, padj_cut, lfc_cut) {
   r <- rep("NS", length(padj))
-  sig <- !is.na(padj) & padj < padj_cut        # padj 为 NA(被过滤)一律视为不显著
+  r[is.na(padj)] <- "NA"
+  sig <- !is.na(padj) & padj < padj_cut
   r[sig & log2fc >=  lfc_cut] <- "Up"
   r[sig & log2fc <= -lfc_cut] <- "Down"
   r
 }
 
-# 跑单个比较:每个比较只用其两组样本单独建模,与配置里其他组无关
-run_comparison <- function(cmp, counts, st, cfg) {
+# ---- 全局联合建模(iDEP / DESeq2 官方多组推荐路径):共享全部有重复样本的离散度 ----
+fit_global_de_model <- function(counts, st, de) {
+  grp_sizes <- table(st$group)
+  rep_groups <- names(grp_sizes)[grp_sizes >= 2L]
+  if (length(rep_groups) < 3L) return(NULL) # 仅 2 组时全局与两两等价
+  sub_st <- st[as.character(st$group) %in% rep_groups, , drop = FALSE]
+  samples <- sub_st$sample
+  sub <- counts[, samples, drop = FALSE]
+  # 使用安全的内部编码 G1..Gk 避免中文/空格组名在公式与对比向量中出错
+  g_levels <- rep_groups
+  g_codes  <- paste0("G", seq_along(g_levels))
+  names(g_codes) <- g_levels
+  grp_f <- factor(unname(g_codes[as.character(sub_st$group)]), levels = g_codes)
+  batch <- if ("batch" %in% names(sub_st)) usable_batch(grp_f, sub_st$batch, de$use_batch) else NULL
+  cd <- data.frame(group = grp_f, row.names = samples)
+  if (!is.null(batch)) cd$batch <- batch
+  design_formula <- if (is.null(batch)) ~ 0 + group else ~ 0 + group + batch
+  design_mat <- model.matrix(design_formula, cd)
+  validate_design_matrix(design_mat, "Global multi-group")
+  keep <- filter_genes(sub, grp_f, de$filter, design_mat)
+  msg("Global multi-group DE model (", de$method, "): ", length(rep_groups), " replicate groups, ",
+      length(samples), " samples, ", sum(keep), " genes passed filter")
+
+  if (identical(de$method, "deseq2")) {
+    d_form <- if (is.null(batch)) ~ group else ~ batch + group
+    dds <- DESeq2::DESeqDataSetFromMatrix(sub[keep, , drop = FALSE], cd, d_form)
+    dds <- fit_deseq2_model(dds, de$fit_type, "Global DESeq2")
+    disp_df <- tryCatch({
+      mc <- SummarizedExperiment::mcols(dds)
+      n_rows <- nrow(dds)
+      fitted_vals <- if (is.null(mc$dispFit) || length(mc$dispFit) != n_rows) rep(NA_real_, n_rows) else as.numeric(mc$dispFit)
+      gene_est_vals <- if (is.null(mc$dispGeneEst) || length(mc$dispGeneEst) != n_rows) rep(NA_real_, n_rows) else as.numeric(mc$dispGeneEst)
+      data.frame(
+        engine   = "deseq2",
+        x        = rowMeans(DESeq2::counts(dds, normalized = TRUE)),
+        gene_est = gene_est_vals,
+        fitted   = fitted_vals,
+        final    = as.numeric(DESeq2::dispersions(dds)),
+        stringsAsFactors = FALSE
+      )
+    }, error = function(e) NULL)
+    return(list(method = "deseq2", dds = dds, norm = DESeq2::counts(dds, normalized = TRUE),
+                norm_label = "mean_normalized_count", disp_df = disp_df,
+                g_codes = g_codes, has_batch = !is.null(batch)))
+  }
+
+  if (identical(de$method, "edger")) {
+    y <- edgeR::DGEList(sub[keep, , drop = FALSE], group = grp_f)
+    y <- norm_lib(y, nz(de$norm_method, "TMM"))
+    y <- edgeR::estimateDisp(y, design_mat)
+    fit <- edgeR::glmQLFit(y, design_mat, robust = TRUE)
+    disp_df <- tryCatch({
+      data.frame(
+        engine  = "edger",
+        x       = as.numeric(y$AveLogCPM),
+        tagwise = sqrt(as.numeric(y$tagwise.dispersion)),
+        trended = sqrt(as.numeric(y$trended.dispersion)),
+        common  = sqrt(rep(as.numeric(y$common.dispersion)[1], nrow(y))),
+        stringsAsFactors = FALSE
+      )
+    }, error = function(e) NULL)
+    return(list(method = "edger", fit = fit, design = design_mat, norm = edgeR::cpm(y),
+                norm_label = "mean_cpm", disp_df = disp_df,
+                g_codes = g_codes, has_batch = !is.null(batch)))
+  }
+
+  if (identical(de$method, "limma_voom")) {
+    if (!requireNamespace("limma", quietly = TRUE)) {
+      stop("Package 'limma' is required for limma-voom; install with BiocManager::install('limma')", call. = FALSE)
+    }
+    y <- edgeR::DGEList(sub[keep, , drop = FALSE], group = grp_f)
+    y <- norm_lib(y, nz(de$norm_method, "TMM"))
+    v <- limma::voom(y, design_mat, plot = FALSE)
+    fit <- limma::lmFit(v, design_mat)
+    return(list(method = "limma_voom", fit = fit, design = design_mat, norm = edgeR::cpm(y),
+                norm_label = "mean_cpm", disp_df = NULL,
+                g_codes = g_codes, has_batch = !is.null(batch)))
+  }
+  NULL
+}
+
+extract_global_contrast <- function(gmod, case_grp, ctrl_grp, de) {
+  c_case <- unname(gmod$g_codes[case_grp])
+  c_ctrl <- unname(gmod$g_codes[ctrl_grp])
+  p_adj <- nz(de$p_adjust_method, "BH")
+  if (!(p_adj %in% c("BH", "BY", "bonferroni", "holm", "fdr"))) p_adj <- "BH"
+  lfc_thr <- if (isTRUE(de$lfc_threshold_test)) abs(nz(de$log2fc, 0)) else 0
+
+  if (identical(gmod$method, "deseq2")) {
+    ind_filt <- !identical(de$independent_filtering, FALSE)
+    cooks_cut <- if (identical(de$cooks_cutoff, FALSE)) FALSE else TRUE
+    res <- DESeq2::results(gmod$dds, contrast = c("group", c_case, c_ctrl), alpha = de$padj,
+                           lfcThreshold = lfc_thr, pAdjustMethod = p_adj,
+                           independentFiltering = ind_filt, cooksCutoff = cooks_cut)
+    lfc_raw <- res$log2FoldChange
+    lfc_estimate <- lfc_raw
+    if (!identical(de$shrink, "none")) {
+      sh_type <- de$shrink
+      if (identical(sh_type, "apeglm")) {
+        # apeglm 需要对比组为基准水平,用 ashr 回退或重设 ref 水平
+        dds_ref <- gmod$dds
+        dds_ref$group <- stats::relevel(dds_ref$group, ref = c_ctrl)
+        dds_ref <- DESeq2::nbinomWaldTest(dds_ref, quiet = TRUE)
+        coef_nm <- paste0("group_", c_case, "_vs_", c_ctrl)
+        shrunk <- DESeq2::lfcShrink(dds_ref, coef = coef_nm, type = "apeglm", res = res,
+                                    lfcThreshold = 0, quiet = TRUE)
+      } else {
+        shrunk <- DESeq2::lfcShrink(gmod$dds, contrast = c("group", c_case, c_ctrl), type = sh_type,
+                                    res = res, lfcThreshold = 0, quiet = TRUE)
+      }
+      lfc_estimate <- shrunk$log2FoldChange
+    }
+    out <- data.frame(gene = rownames(res), ave_expr = res$baseMean, log2FC = lfc_estimate,
+                      stat = if ("stat" %in% colnames(res)) as.numeric(res$stat) else NA_real_,
+                      pvalue = res$pvalue, padj = res$padj, stringsAsFactors = FALSE)
+    if (!identical(de$shrink, "none")) out$log2FC_unshrunk <- lfc_raw
+  } else if (identical(gmod$method, "edger")) {
+    cn <- colnames(gmod$design)
+    con <- rep(0, length(cn)); names(con) <- cn
+    con[paste0("group", c_case)] <- 1
+    con[paste0("group", c_ctrl)] <- -1
+    qlf <- if (lfc_thr > 0) edgeR::glmTreat(gmod$fit, contrast = con, lfc = lfc_thr)
+           else edgeR::glmQLFTest(gmod$fit, contrast = con)
+    tt <- edgeR::topTags(qlf, n = Inf, sort.by = "none", adjust.method = p_adj)$table
+    stat_vec <- if ("F" %in% colnames(tt)) sign(tt$logFC) * sqrt(pmax(as.numeric(tt$F), 0))
+                else sign(tt$logFC) * (-log10(pmax(tt$PValue, 1e-300)))
+    out <- data.frame(gene = rownames(tt), ave_expr = 2^tt$logCPM, log2FC = tt$logFC,
+                      stat = stat_vec, pvalue = tt$PValue, padj = edger_adjusted_p(tt), stringsAsFactors = FALSE)
+  } else {
+    cn <- colnames(gmod$design)
+    con <- rep(0, length(cn)); names(con) <- cn
+    con[paste0("group", c_case)] <- 1
+    con[paste0("group", c_ctrl)] <- -1
+    fit_c <- limma::contrasts.fit(gmod$fit, contrasts = con)
+    if (lfc_thr > 0) {
+      fit2 <- limma::treat(fit_c, lfc = lfc_thr)
+      tt <- limma::topTreat(fit2, coef = 1, number = Inf, sort.by = "none", adjust.method = p_adj)
+    } else {
+      fit2 <- limma::eBayes(fit_c, robust = TRUE)
+      tt <- limma::topTable(fit2, coef = 1, number = Inf, sort.by = "none", adjust.method = p_adj)
+    }
+    out <- data.frame(gene = rownames(tt), ave_expr = 2^tt$AveExpr, log2FC = tt$logFC,
+                      stat = if ("t" %in% colnames(tt)) as.numeric(tt$t) else NA_real_,
+                      pvalue = tt$P.Value, padj = tt$adj.P.Val, stringsAsFactors = FALSE)
+  }
+  attr(out, "norm") <- gmod$norm
+  attr(out, "norm_label") <- gmod$norm_label
+  attr(out, "disp_df") <- gmod$disp_df
+  out
+}
+
+# 跑单个比较:支持全局联合建模(iDEP 推荐)或两两子集建模,单重复比较始终走固定 BCV 路径
+run_comparison <- function(cmp, counts, st, cfg, global_model = NULL) {
   # 比较里除 name/case/control/mode 之外的字段,覆盖全局 de 设置
-  de <- modifyList(cfg$de, cmp[setdiff(names(cmp), c("name", "case", "control", "mode"))])
+  overrides <- setdiff(names(cmp), c("name", "case", "control", "mode"))
+  de <- modifyList(cfg$de, cmp[overrides])
+  adjust_method <- nz(de$p_adjust_method, "BH")
+  supported_adjust_methods <- c("BH", "BY", "bonferroni", "holm", "fdr")
+  if (!adjust_method %in% supported_adjust_methods) {
+    stop("Unsupported p-adjustment method: ", adjust_method,
+         ". Choose one of: ", paste(supported_adjust_methods, collapse = ", "), call. = FALSE)
+  }
+  norm_method <- nz(de$norm_method, "TMM")
+  if (!norm_method %in% c("TMM", "TMMwsp", "RLE", "upperquartile", "none")) {
+    stop("Unsupported normalization method: ", norm_method,
+         ". Choose TMM, TMMwsp, RLE, upperquartile, or none", call. = FALSE)
+  }
   for (g in c(cmp$case, cmp$control))
     if (!g %in% levels(st$group)) stop("Comparison '", cmp$name, "': unknown group '", g,
                                        "'. Known: ", paste(levels(st$group), collapse = ", "), call. = FALSE)
@@ -713,19 +1155,41 @@ run_comparison <- function(cmp, counts, st, cfg) {
   grp <- factor(c(rep("Control", length(s_ctrl)), rep("Case", length(s_case))), levels = c("Control", "Case"))
   sub <- counts[, samples, drop = FALSE]
 
+  if (isTRUE(de$lfc_threshold_test) &&
+      (length(de$log2fc) != 1L || !is.numeric(de$log2fc) ||
+       !is.finite(de$log2fc) || de$log2fc < 0)) {
+    stop("Effect-size test threshold must be one finite non-negative log2FC value", call. = FALSE)
+  }
+
   if (mode == "replicate") {
     if (length(s_case) < 2 || length(s_ctrl) < 2)
       stop("Comparison '", cmp$name, "': replicate path needs >= 2 samples per group", call. = FALSE)
-    batch <- if ("batch" %in% names(st)) usable_batch(grp, st[samples, "batch"], de$use_batch) else NULL
-    res <- if (identical(de$method, "edger")) de_edger_qlf(sub, grp, batch, de)
-           else if (identical(de$method, "deseq2")) de_deseq2(sub, grp, batch, de)
-           else stop("de$method must be deseq2 | edger", call. = FALSE)
-    method_used <- paste0(de$method, if (!is.null(batch)) "+batch" else "")
+    can_use_global <- !is.null(global_model) &&
+      length(overrides) == 0 &&
+      cmp$case %in% names(global_model$g_codes) &&
+      cmp$control %in% names(global_model$g_codes)
+    if (can_use_global) {
+      res <- extract_global_contrast(global_model, cmp$case, cmp$control, de)
+      method_used <- paste0(de$method, if (isTRUE(global_model$has_batch)) "+batch" else "", " (global)")
+    } else {
+      batch <- if ("batch" %in% names(st)) usable_batch(grp, st[samples, "batch"], de$use_batch) else NULL
+      res <- if (identical(de$method, "edger")) de_edger_qlf(sub, grp, batch, de)
+             else if (identical(de$method, "limma_voom")) de_limma_voom(sub, grp, batch, de)
+             else if (identical(de$method, "deseq2")) de_deseq2(sub, grp, batch, de)
+             else stop("de$method must be deseq2 | edger | limma_voom", call. = FALSE)
+      method_used <- paste0(de$method, if (!is.null(batch)) "+batch" else "")
+    }
   } else {
-    if (length(s_case) > 1 || length(s_ctrl) > 1)
+    if (isTRUE(de$lfc_threshold_test)) {
+      stop("Effect-size threshold testing is not supported by the exploratory fixed-BCV path; disable lfc_threshold_test", call. = FALSE)
+    }
+    if (length(s_case) == 1 || length(s_ctrl) == 1)
       warn("Comparison '", cmp$name, "': unbalanced replication; the single-sample side gives no variance ",
            "estimate, so a fixed BCV of ", de$bcv, " is used for all genes")
-    if ("batch" %in% names(st) && isTRUE(de$use_batch)) warn("Batch is not modelled on the no-replicate path")
+    else
+      warn("Comparison '", cmp$name, "': fixed-BCV exploratory mode was explicitly selected despite replicated groups")
+    comparison_batch <- if ("batch" %in% names(st)) st[samples, "batch"] else NULL
+    validate_fixed_bcv_batch(comparison_batch, de$use_batch)
     res <- de_edger_noreplicate(sub, grp, de)
     method_used <- sprintf("edgeR exactTest (BCV=%s)", de$bcv)
   }
@@ -746,18 +1210,35 @@ run_comparison <- function(cmp, counts, st, cfg) {
        summary = data.frame(comparison = cmp$name, case = cmp$case, control = cmp$control,
                             n_case = length(s_case), n_control = length(s_ctrl), path = mode,
                             method = method_used, genes_tested = nrow(res),
+                            p_adjust_method = nz(de$p_adjust_method, "BH"),
                             padj_cutoff = de$padj, log2fc_cutoff = de$log2fc,
                             Up = tab[["Up"]], Down = tab[["Down"]], stringsAsFactors = FALSE))
+}
+
+validate_comparison_names <- function(names) {
+  invalid <- is.na(names) | !nzchar(trimws(names)) | trimws(names) != names |
+    grepl("[/\\\\:*?\"<>|[:cntrl:]]", names) | grepl("..", names, fixed = TRUE) |
+    grepl("[. ]$", names) | nchar(names, type = "chars") > 120L
+  if (any(invalid)) {
+    stop("Comparison names must be non-empty file-safe names (no path separators, control characters, '..', or trailing dot/space)", call. = FALSE)
+  }
+  invisible(names)
 }
 
 run_all_comparisons <- function(cfg, counts, st, out_dir) {
   cmps <- cfg$comparisons
   if (is.null(cmps) || !length(cmps)) { warn("No `comparisons` defined; skipping DE"); return(invisible(NULL)) }
   nms <- vapply(cmps, function(x) as.character(x$name), "")
+  validate_comparison_names(nms)
   if (anyDuplicated(nms)) stop("Duplicate comparison names", call. = FALSE)
   de_dir <- ensure_dir(out_dir, "DE")
+  global_model <- NULL
+  if (identical(nz(cfg$de$modeling_scope, "global"), "global")) {
+    global_model <- fit_global_de_model(counts, st, cfg$de)
+    if (is.null(global_model)) msg("Global modeling is unnecessary for fewer than three replicated groups; using the equivalent pairwise model")
+  }
   sums <- lapply(cmps, function(cmp) {
-    r <- run_comparison(cmp, counts, st, cfg)
+    r <- run_comparison(cmp, counts, st, cfg, global_model = global_model)
     write_table(r$result, file.path(de_dir, paste0("DE_", cmp$name, ".csv")))
     if (!is.null(r$disp_df) && nrow(r$disp_df) > 0) {
       write_table(r$disp_df, file.path(de_dir, paste0("dispersion_", cmp$name, ".csv")))
@@ -767,6 +1248,82 @@ run_all_comparisons <- function(cfg, counts, st, out_dir) {
   sums <- do.call(rbind, sums)
   write_table(sums, file.path(de_dir, "DE_summary.csv"))
   invisible(sums)
+}
+
+new_analysis_revision <- local({
+  sequence <- 0L
+  function() {
+    sequence <<- sequence + 1L
+    timestamp <- gsub(".", "_", format(Sys.time(), "%Y%m%d_%H%M%OS6"), fixed = TRUE)
+    paste0("analysis_", timestamp, "_", Sys.getpid(), "_", sequence)
+  }
+})
+
+new_render_revision <- local({
+  sequence <- 0L
+  function() {
+    sequence <<- sequence + 1L
+    timestamp <- gsub(".", "_", format(Sys.time(), "%Y%m%d_%H%M%OS6"), fixed = TRUE)
+    paste0("render_", timestamp, "_", Sys.getpid(), "_", sequence)
+  }
+})
+
+write_analysis_provenance <- function(cfg, comparisons, out_dir) {
+  revision <- new_analysis_revision()
+  provenance_dir <- ensure_dir(out_dir, "provenance", revision)
+  config_path <- file.path(provenance_dir, "analysis_params.json")
+  jsonlite::write_json(cfg, config_path, auto_unbox = TRUE, pretty = TRUE,
+                       null = "null", dataframe = "rows", digits = NA)
+  params_candidates <- c(file.path(out_dir, "prepared", "params.json"), .params_file)
+  user_config <- NULL
+  for (params_path in params_candidates) {
+    if (is.null(params_path) || is.na(params_path) || !nzchar(params_path) || !file.exists(params_path)) next
+    user_config <- tryCatch(
+      jsonlite::fromJSON(params_path, simplifyVector = FALSE, simplifyDataFrame = FALSE,
+                         simplifyMatrix = FALSE),
+      error = function(e) NULL
+    )
+    if (is.list(user_config)) break
+    user_config <- NULL
+  }
+  if (is.null(user_config)) {
+    user_config <- cfg
+    warn("Could not read the full params.json; provenance contains only the effective R configuration")
+  }
+  input_path <- nz(cfg$data_file, cfg$input$count_file)
+  cleaned_counts <- file.path(out_dir, "data", "counts_clean_integer.csv")
+  md5_if_file <- function(path) if (length(path) == 1L && !is.na(path) && file.exists(path)) unname(tools::md5sum(path)) else NA_character_
+  manifest <- list(
+    v = 1L,
+    revision = revision,
+    created_at_utc = format(Sys.time(), "%Y-%m-%dT%H:%M:%OS6Z", tz = "UTC"),
+    input_md5 = md5_if_file(input_path),
+    cleaned_counts_md5 = md5_if_file(cleaned_counts),
+    config = user_config,
+    effective_config = cfg,
+    effective_comparisons = comparisons,
+    session_info = capture.output(sessionInfo())
+  )
+  script_arg <- grep("^--file=", commandArgs(trailingOnly = FALSE), value = TRUE)
+  engine_source <- if (length(script_arg)) sub("^--file=", "", script_arg[[1L]]) else ""
+  if (nzchar(engine_source) && file.exists(engine_source)) {
+    engine_snapshot <- file.path(provenance_dir, "rnaseq_engine.R")
+    if (file.copy(engine_source, engine_snapshot, overwrite = TRUE)) {
+      manifest$engine_snapshot <- basename(engine_snapshot)
+      manifest$engine_md5 <- unname(tools::md5sum(engine_snapshot))
+    } else {
+      warn("Could not copy the engine source into provenance; replay requires the matching rnaseq_engine.R separately")
+    }
+  } else {
+    warn("Could not resolve the running engine source; replay requires the matching rnaseq_engine.R separately")
+  }
+  analysis_path <- file.path(provenance_dir, "analysis.json")
+  jsonlite::write_json(manifest, analysis_path, auto_unbox = TRUE, pretty = TRUE,
+                       null = "null", dataframe = "rows", digits = NA)
+  latest_path <- file.path(out_dir, "provenance", "latest.json")
+  jsonlite::write_json(list(v = 1L, revision = revision), latest_path,
+                       auto_unbox = TRUE, pretty = TRUE)
+  msg("Analysis provenance saved: provenance/", revision)
 }
 
 # =============================================================================
@@ -798,8 +1355,15 @@ heatmap_color_fun <- function(mat, opts) {
   n <- 11
   cols <- palette_colors(opts$palette, n)
   if (isTRUE(opts$reverse_palette)) cols <- rev(cols)
-  if (identical(opts$scale, "row")) brk <- seq(-opts$zlim, opts$zlim, length.out = n)
-  else { q <- stats::quantile(mat, c(0.01, 0.99), na.rm = TRUE); brk <- seq(q[[1]], q[[2]], length.out = n) }
+  if (identical(opts$scale, "row")) {
+    zl <- if (is.numeric(opts$zlim) && length(opts$zlim) == 1 && is.finite(opts$zlim) && opts$zlim > 0) opts$zlim else 2
+    brk <- seq(-zl, zl, length.out = n)
+  } else {
+    q <- stats::quantile(mat, c(0.01, 0.99), na.rm = TRUE)
+    if (!all(is.finite(q))) q <- c(-1, 1)
+    if (q[[1]] >= q[[2]]) q <- c(q[[1]] - 1, q[[2]] + 1)
+    brk <- seq(q[[1]], q[[2]], length.out = n)
+  }
   circlize::colorRamp2(brk, cols)
 }
 
@@ -810,17 +1374,41 @@ discrete_colors <- function(levels, palette, override = NULL) {
   cols
 }
 
-# 画图用表达量(基因 x 样本):默认 DESeq2 vst(blind=TRUE),或 edgeR log-CPM
+# 画图用表达量(基因 x 样本):默认 DESeq2 vst(blind=TRUE),支持 rlog 与 edgeR log-CPM
 compute_expression <- function(counts, st, transform = "vst") {
   m <- counts[rowSums(counts[, st$sample, drop = FALSE]) > 0, st$sample, drop = FALSE]
   if (transform == "vst") {
     msg("Computing VST on ", nrow(m), " genes x ", ncol(m), " samples")
-    v <- tryCatch(suppressMessages(DESeq2::vst(m, blind = TRUE)),
-                  error = function(e) suppressMessages(DESeq2::varianceStabilizingTransformation(m, blind = TRUE)))
+    v <- tryCatch(
+      suppressMessages(DESeq2::vst(m, blind = TRUE)),
+      error = function(e) tryCatch(
+        suppressMessages(DESeq2::varianceStabilizingTransformation(m, blind = TRUE)),
+        error = function(e2) {
+          warn("VST failed (", conditionMessage(e2), "); falling back to log-CPM")
+          edgeR::cpm(norm_lib(edgeR::DGEList(m)), log = TRUE, prior.count = 2)
+        }
+      )
+    )
+    as.matrix(v)
+  } else if (transform == "rlog") {
+    msg("Computing rlog on ", nrow(m), " genes x ", ncol(m), " samples")
+    v <- tryCatch(
+      suppressMessages(DESeq2::rlog(m, blind = TRUE)),
+      error = function(e) {
+        warn("rlog failed (", conditionMessage(e), "); falling back to VST")
+        tryCatch(
+          suppressMessages(DESeq2::varianceStabilizingTransformation(m, blind = TRUE)),
+          error = function(e2) {
+            warn("VST fallback also failed (", conditionMessage(e2), "); falling back to log-CPM")
+            edgeR::cpm(norm_lib(edgeR::DGEList(m)), log = TRUE, prior.count = 2)
+          }
+        )
+      }
+    )
     as.matrix(v)
   } else if (transform == "logcpm") {
     edgeR::cpm(norm_lib(edgeR::DGEList(m)), log = TRUE, prior.count = 2)
-  } else stop("heatmap$transform must be vst | logcpm", call. = FALSE)
+  } else stop("heatmap$transform must be vst | rlog | logcpm", call. = FALSE)
 }
 
 # 选样本:条目可以是组名(展开为该组全部样本)或样本名
@@ -857,17 +1445,44 @@ manual_width <- function(opts, size) {
   w
 }
 
-# 保存为 pdf/png/svg(pdf 用 cairo_pdf 以正确显示非 ASCII 字符)
+# 保存为 pdf/png/svg/tiff(pdf 用 cairo_pdf 以正确显示非 ASCII 字符)
 save_heatmap <- function(ht, file_base, opts, size) {
   w <- manual_width(opts, size)
   h <- resolve_height(opts, size)
   for (fmt in opts$formats) {
     f <- paste0(file_base, ".", fmt)
-    if (fmt == "pdf") grDevices::cairo_pdf(f, width = w, height = h)
-    else if (fmt == "png") grDevices::png(f, width = w, height = h, units = "in", res = opts$dpi, type = "cairo")
-    else if (fmt == "svg") grDevices::svg(f, width = w, height = h)
-    else stop("Unsupported format: ", fmt, call. = FALSE)
-    tryCatch(ComplexHeatmap::draw(ht, merge_legend = TRUE), finally = grDevices::dev.off())
+    use_tmp <- FALSE
+    target <- f
+    if (fmt == "pdf") {
+      grDevices::cairo_pdf(f, width = w, height = h)
+    } else if (fmt == "png") {
+      grDevices::png(f, width = w, height = h, units = "in", res = opts$dpi, type = "cairo")
+    } else if (fmt == "svg") {
+      grDevices::svg(f, width = w, height = h)
+    } else if (fmt == "tiff") {
+      use_tmp <- TRUE
+      target <- tempfile(fileext = ".tiff")
+      if (requireNamespace("ragg", quietly = TRUE)) {
+        ragg::agg_tiff(filename = target, width = w, height = h, units = "in", res = opts$dpi,
+                       compression = "lzw", background = "white")
+      } else {
+        grDevices::tiff(filename = target, width = w, height = h, units = "in", res = opts$dpi,
+                        compression = "lzw", type = "cairo", bg = "white")
+      }
+    } else stop("Unsupported format: ", fmt, call. = FALSE)
+    tryCatch({
+      lp <- nz(opts$legend_pos, "right")
+      if (identical(lp, "none")) {
+        ComplexHeatmap::draw(ht, show_heatmap_legend = FALSE, show_annotation_legend = FALSE)
+      } else {
+        if (!(lp %in% c("right", "left", "top", "bottom"))) lp <- "right"
+        ComplexHeatmap::draw(ht, heatmap_legend_side = lp, annotation_legend_side = lp, merge_legend = TRUE)
+      }
+    }, finally = grDevices::dev.off())
+    if (use_tmp) {
+      if (!file.copy(target, f, overwrite = TRUE)) stop("cannot write ", f, call. = FALSE)
+      unlink(target)
+    }
   }
   nr <- nz(size$n_rows, 0)
   msg("   saved ", basename(file_base), " (", paste(opts$formats, collapse = "/"), "; ",
@@ -884,11 +1499,17 @@ resolve_height <- function(opts, size) {
     return(max(2, rm * nr / 25.4))                                     # 毫米 -> 英寸,至少 2 英寸(留出坐标轴/图例)
   h <- nz(opts$height, NULL)
   if (!is.null(h) && is.finite(h) && h > 0) return(h)
-  size$height
+  lp <- nz(opts$legend_pos, "right")
+  extra_h <- if (lp %in% c("top", "bottom")) 0.5 else 0
+  size$height + extra_h
 }
 
 # 小工具:NULL 时取默认值;样本显示名映射(只改显示,不改数据对应关系)
 nz <- function(x, default) if (is.null(x)) default else x
+font_face <- function(bold = FALSE, italic = FALSE) {
+  b <- isTRUE(bold); it <- isTRUE(italic)
+  if (b && it) "bold.italic" else if (b) "bold" else if (it) "italic" else "plain"
+}
 # 样本标签在上还是在下:只认 "top",其余一律 bottom
 col_names_side <- function(opts) if (identical(opts$column_names_side, "top")) "top" else "bottom"
 
@@ -980,15 +1601,28 @@ build_heatmap <- function(mat, st, opts, row_group = NULL, n_clusters = NULL, co
                           marker_genes = NULL) {
   mat <- mat[, st$sample, drop = FALSE]
   if (identical(opts$scale, "row")) {
-    sdv <- apply(mat, 1, stats::sd)
-    if (any(sdv == 0)) {                      # 零方差基因无法做 Z-score
-      warn(sum(sdv == 0), " genes have zero variance in the plotted samples; removed")
-      keep <- sdv > 0; mat <- mat[keep, , drop = FALSE]; row_group <- row_group[keep]
+    if (ncol(mat) < 2L) {
+      warn("Fewer than 2 samples in heatmap; skipping row Z-score scaling")
+    } else {
+      sdv <- apply(mat, 1, stats::sd)
+      zero_sd <- is.na(sdv) | sdv == 0
+      if (any(zero_sd)) {                      # 零方差基因无法做 Z-score
+        warn(sum(zero_sd), " genes have zero variance in the plotted samples; removed")
+        keep <- !zero_sd; mat <- mat[keep, , drop = FALSE]; row_group <- row_group[keep]
+      }
+      if (nrow(mat) < 1L) {
+        warn("No non-zero-variance genes left to plot; heatmap skipped")
+        return(NULL)
+      }
+      mat <- t(scale(t(mat)))
+      zl <- if (is.numeric(opts$zlim) && length(opts$zlim) == 1 && is.finite(opts$zlim) && opts$zlim > 0) opts$zlim else 2
+      mat[mat > zl] <- zl; mat[mat < -zl] <- -zl   # 截断极值,色阶更清晰
     }
-    mat <- t(scale(t(mat)))
-    mat[mat > opts$zlim] <- opts$zlim; mat[mat < -opts$zlim] <- -opts$zlim   # 截断极值,色阶更清晰
   }
-  if (nrow(mat) < 1) stop("No genes left to plot", call. = FALSE)
+  if (nrow(mat) < 1L) {
+    warn("No genes left to plot; heatmap skipped")
+    return(NULL)
+  }
   cl_rows <- isTRUE(opts$cluster_rows) && nrow(mat) > 1
   cl_cols <- isTRUE(opts$cluster_columns) && ncol(mat) > 1
   max_rc  <- nz(opts$max_cluster_rows, 5000)
@@ -1006,16 +1640,37 @@ build_heatmap <- function(mat, st, opts, row_group = NULL, n_clusters = NULL, co
   }
   if (!is.null(n_clusters) && !is.null(row_group)) warn("Gene groups are given; n_clusters ignored")
   if (!is.null(n_clusters) && is.null(row_group)) {       # 自动分簇:仅在没有给定基因分组时生效
+    k_eff <- suppressWarnings(as.integer(n_clusters))
+    if (is.na(k_eff) || k_eff < 2L) {
+      n_clusters <- NULL
+    } else if (k_eff > nrow(mat)) {
+      if (nrow(mat) >= 2L) {
+        warn("n_clusters (", k_eff, ") exceeds plotted genes (", nrow(mat), "); reduced to ", nrow(mat))
+        n_clusters <- nrow(mat)
+      } else {
+        warn("Only ", nrow(mat), " gene available for heatmap; disabling row clustering into ", k_eff, " clusters")
+        n_clusters <- NULL
+      }
+    } else {
+      n_clusters <- k_eff
+    }
+  }
+  if (!is.null(n_clusters) && is.null(row_group)) {
     kc <- if (big) cluster_rows_big(mat, n_clusters, rdist, opts$cluster_method, opts$n_fine_blocks)
           else cluster_rows_k(mat, n_clusters, rdist, opts$cluster_method)
     mat <- mat[kc$order, , drop = FALSE]; row_group <- kc$group
   } else if (big) {
-    # 给了基因分组但基因太多:保留给定的簇顺序,只把每个簇内部重新排序
-    o <- unlist(lapply(unique(row_group), function(g) {
-      i <- which(row_group == g)
-      if (length(i) <= 1) i else order_within(mat, i, rdist, opts$cluster_method, opts$n_fine_blocks)
-    }))
-    mat <- mat[o, , drop = FALSE]; row_group <- row_group[o]
+    if (!is.null(row_group)) {
+      # 给了基因分组但基因太多:保留给定的簇顺序,只把每个簇内部重新排序
+      o <- unlist(lapply(unique(row_group), function(g) {
+        i <- which(row_group == g)
+        if (length(i) <= 1) i else order_within(mat, i, rdist, opts$cluster_method, opts$n_fine_blocks)
+      }))
+      mat <- mat[o, , drop = FALSE]; row_group <- row_group[o]
+    } else {
+      o <- order_within(mat, seq_len(nrow(mat)), rdist, opts$cluster_method, opts$n_fine_blocks)
+      mat <- mat[o, , drop = FALSE]
+    }
   }
 
   # 标记基因:只保留实际画出来的(零方差被剔除的基因没有行可标)
@@ -1065,9 +1720,21 @@ build_heatmap <- function(mat, st, opts, row_group = NULL, n_clusters = NULL, co
                              fontface = if (isTRUE(opts$row_names_italic)) "italic" else "plain"),
       link_width = grid::unit(6, "mm"))
   }
+  label_on_bar <- !identical(opts$cluster_label_on_bar, FALSE)
+  eff_bar_w <- bar_w
   if (!is.null(rsplit)) {
     bar <- list()
-    if (nrow(mat) > 2000) {
+    if (label_on_bar) {
+      # 默认把 C1/C2/C3 簇名直接印在对应簇色块上(anno_block)
+      eff_bar_w <- if (isTRUE(opts$show_row_title)) max(bar_w, 7) else bar_w
+      bar$Gene_group <- ComplexHeatmap::anno_block(
+        which = "row",
+        gp = grid::gpar(fill = unname(rcols), col = NA),
+        labels = if (isTRUE(opts$show_row_title)) levels(rsplit) else NULL,
+        labels_gp = grid::gpar(col = "white", fontsize = nz(opts$font_size, 9), fontface = "bold"),
+        labels_rot = nz(opts$row_title_rot, 0),
+        width = grid::unit(eff_bar_w, "mm"))
+    } else if (nrow(mat) > 2000) {
       # 基因很多时逐行画色块会出现抗锯齿白缝,改为每个簇画一个整块
       bar$Gene_group <- ComplexHeatmap::anno_block(which = "row", gp = grid::gpar(fill = unname(rcols), col = NA),
                                                    width = grid::unit(bar_w, "mm"))
@@ -1090,27 +1757,53 @@ build_heatmap <- function(mat, st, opts, row_group = NULL, n_clusters = NULL, co
   # 顶部标题:show_title = FALSE 时不写(整体热图默认关掉「N genes」)
   if (identical(opts$show_title, FALSE)) title <- NULL
 
-  legend_title <- if (identical(opts$scale, "row")) "Z-score" else opts$transform
+  legend_title <- if (!is.null(opts$legend_title) && nzchar(trimws(as.character(opts$legend_title)))) {
+    as.character(opts$legend_title)
+  } else if (identical(opts$scale, "row")) "Z-score" else opts$transform
+  lp <- nz(opts$legend_pos, "right")
+  hm_leg_param <- if (lp %in% c("top", "bottom")) list(direction = "horizontal") else list()
+  cb_col <- if (!is.null(opts$cell_border_color) && nzchar(trimws(as.character(opts$cell_border_color)))) {
+    as.character(opts$cell_border_color)
+  } else NA
+  hm_rect_gp <- if (is.na(cb_col)) grid::gpar(col = NA) else grid::gpar(col = cb_col, lwd = 0.4)
+  hm_cell_fun <- NULL
+  if (isTRUE(opts$show_cell_values) && nrow(mat) <= 80 && ncol(mat) <= 30) {
+    val_sz <- max(4.5, nz(opts$font_size, 9) - 2.5)
+    hm_cell_fun <- function(j, i, x, y, width, height, fill) {
+      v <- mat[i, j]
+      if (is.finite(v)) {
+        grid::grid.text(sprintf("%.2f", v), x, y, gp = grid::gpar(fontsize = val_sz))
+      }
+    }
+  }
+  rn_side <- if (identical(opts$row_names_side, "left")) "left" else "right"
+  rgap <- nz(opts$row_gap_mm, 1.0)
+  cgap <- nz(opts$column_gap_mm, 1.0)
   ht <- ComplexHeatmap::Heatmap(
     mat, name = legend_title, col = heatmap_color_fun(mat, opts), column_title = title,
+    rect_gp = hm_rect_gp, cell_fun = hm_cell_fun,
+    heatmap_legend_param = hm_leg_param,
     top_annotation = top, left_annotation = left, right_annotation = right,
     cluster_rows = cl_rows, cluster_columns = cl_cols,
     show_row_dend = !identical(opts$show_row_dend, FALSE), show_column_dend = !identical(opts$show_column_dend, FALSE),
     clustering_distance_rows = rdist, clustering_distance_columns = opts$column_distance,
     clustering_method_rows = opts$cluster_method, clustering_method_columns = opts$cluster_method,
     row_split = rsplit, cluster_row_slices = FALSE, row_title_rot = nz(opts$row_title_rot, 0),
+    row_gap = grid::unit(rgap, "mm"), column_gap = grid::unit(cgap, "mm"),
+    row_title = if (!is.null(rsplit) && label_on_bar) NULL else if (!is.null(rsplit)) levels(rsplit) else character(0),
     row_title_side = title_side,      # 簇名(C1..Ck)默认跟着色块走;可用 options$row_title_side 单独指定
-    # show_row_title = FALSE 时不写簇名:字号设 0(不占宽度,也不会留下空白)
-    row_title_gp = grid::gpar(fontsize = if (isTRUE(opts$show_row_title)) opts$font_size + 1 else 0,
+    # show_row_title = FALSE 或簇名已印在色块上时不外挂簇名:字号设 0(不占宽度,也不会留下空白)
+    row_title_gp = grid::gpar(fontsize = if (isTRUE(opts$show_row_title) && !label_on_bar) opts$font_size + 1 else 0,
                               fontface = "bold"),
     column_split = if (isTRUE(opts$column_split_by_group)) grp else NULL, cluster_column_slices = FALSE,
-    show_row_names = show_rows, show_column_names = isTRUE(opts$show_column_names),
+    show_row_names = show_rows, row_names_side = rn_side, show_column_names = isTRUE(opts$show_column_names),
     column_labels = map_labels(colnames(mat), col_labels), column_names_rot = nz(opts$column_names_rot, 90),
     column_names_side = col_names_side(opts),
     column_names_centered = (nz(opts$column_names_rot, 90) %% 180 == 0),
-    row_names_gp = grid::gpar(fontsize = opts$font_size,
-                              fontface = if (isTRUE(opts$row_names_italic)) "italic" else "plain"),
-    column_names_gp = grid::gpar(fontsize = opts$font_size),
+    row_names_gp = grid::gpar(fontsize = nz(opts$row_names_size, opts$font_size),
+                              fontface = font_face(opts$row_names_bold, opts$row_names_italic)),
+    column_names_gp = grid::gpar(fontsize = nz(opts$column_names_size, opts$font_size),
+                                 fontface = font_face(opts$column_names_bold, opts$column_names_italic)),
     use_raster = if (is.null(opts$use_raster)) nrow(mat) > 2000 else isTRUE(opts$use_raster),
     raster_quality = nz(opts$raster_quality, 1),   # 栅格超采样倍数:1 起,2~4 可明显减少横纹(文件不变大)
     border = !identical(opts$border, FALSE))
@@ -1118,9 +1811,9 @@ build_heatmap <- function(mat, st, opts, row_group = NULL, n_clusters = NULL, co
        size = c(default_size(nrow(mat), ncol(mat), show_rows, col_w_for(colnames(mat), col_labels, opts),
                              extra_w = if (!is.null(mk)) 1.3 else 0),
                 list(n_rows = nrow(mat),
-                     # 右侧需要预留的宽度:色块(若在右侧)+ 簇名文字(若在右侧)
-                     bar_w_mm = (if (identical(bar_side, "right") && !is.null(rsplit)) bar_w else 0) +
-                                (if (identical(title_side, "right") && !is.null(rsplit))
+                     # 右侧需要预留的宽度:色块(若在右侧)+ 簇名文字(仅外挂时)
+                     bar_w_mm = (if (identical(bar_side, "right") && !is.null(rsplit)) eff_bar_w else 0) +
+                                (if (identical(title_side, "right") && !is.null(rsplit) && !label_on_bar)
                                    nz(opts$cluster_title_w_mm, 8) else 0))))
 }
 
@@ -1131,6 +1824,8 @@ build_heatmap <- function(mat, st, opts, row_group = NULL, n_clusters = NULL, co
 # 单张图的样式 = 全局 heatmap 样式 + 该图 options 覆盖
 job_options <- function(cfg, job) {
   o <- modifyList(cfg$heatmap, if (is.null(job$options)) list() else job$options)
+  if (!is.null(job$legend_pos)) o$legend_pos <- job$legend_pos
+  if (!is.null(job$cluster_bar_side)) o$cluster_bar_side <- job$cluster_bar_side
   # 统一粗细开关:bar_thickness 非 NULL 时,纵向色块与横向色块同时改为该值(毫米)
   if (!is.null(o$bar_thickness)) {
     o$group_bar_height  <- o$bar_thickness
@@ -1162,12 +1857,40 @@ deg_genes_from_files <- function(cfg, out_dir, comparisons, max_genes) {
   unique(d$gene)[seq_len(min(max_genes, length(unique(d$gene))))]
 }
 
+select_top_variable_genes <- function(expression, top_n) {
+  if (nrow(expression) == 0L || ncol(expression) == 0L) {
+    warn("No genes or samples are available for the overall heatmap; skipped")
+    return(character())
+  }
+  variance <- matrixStats::rowVars(expression)
+  names(variance) <- rownames(expression)
+  variance <- variance[is.finite(variance)]
+  if (length(variance) == 0L) {
+    warn("No finite gene variances are available for the overall heatmap; skipped")
+    return(character())
+  }
+  take_all <- is.null(top_n) ||
+    (is.character(top_n) && length(top_n) == 1L && tolower(top_n) == "all") ||
+    (is.numeric(top_n) && length(top_n) == 1L && is.infinite(top_n))
+  if (take_all) return(names(sort(variance, decreasing = TRUE)))
+  count <- suppressWarnings(as.integer(top_n))
+  if (length(count) != 1L || is.na(count) || count < 1L) {
+    warn("Invalid overall heatmap top_n; using 1 gene")
+    count <- 1L
+  }
+  names(sort(variance, decreasing = TRUE))[seq_len(min(count, length(variance)))]
+}
+
 run_overall_heatmap <- function(cfg, counts, st, expr, out_dir) {
   oc <- cfg$overall_heatmap
   if (!isTRUE(oc$enabled)) return(invisible(NULL))
   hm_dir <- ensure_dir(out_dir, "heatmap")
   opts <- job_options(cfg, oc)
   sub  <- st[select_samples(oc$samples, st), , drop = FALSE]   # 样本顺序 = samples 里的顺序(默认 groups 顺序)
+  if (nrow(sub) < 2L) {
+    warn("Overall heatmap needs at least 2 selected samples; skipped")
+    return(invisible(NULL))
+  }
   expr <- expr[, sub$sample, drop = FALSE]
   labs <- resolve_labels(oc$column_labels, cfg)
 
@@ -1176,17 +1899,26 @@ run_overall_heatmap <- function(cfg, counts, st, expr, out_dir) {
     if (!length(genes)) { warn("No DEGs available for the overall heatmap; skipped"); return(invisible(NULL)) }
     msg("Overall heatmap: ", length(genes), " DEGs")
   } else {
-    # 先(可选)按表达量过滤,再按方差从大到小取 top_n 个基因;top_n = "all" / NULL 取全部
+    # 先(可选)按与差异分析一致的低表达过滤规则过滤,再按方差从大到小取 top_n 个基因
     g <- droplevels(sub$group)
-    keep <- if (isFALSE(oc$expressed_only)) rep(TRUE, nrow(expr)) else
-      edgeR::filterByExpr(edgeR::DGEList(counts[rownames(expr), sub$sample], group = g),
-                          group = g, min.count = cfg$de$filter$min_count,
-                          min.total.count = cfg$de$filter$min_total_count)
-    v <- matrixStats::rowVars(expr[keep, , drop = FALSE]); names(v) <- rownames(expr)[keep]
-    tn <- oc$top_n
-    take_all <- is.null(tn) || (is.character(tn) && tolower(tn) == "all") || (is.numeric(tn) && is.infinite(tn))
-    genes <- names(sort(v, decreasing = TRUE))[seq_len(if (take_all) length(v) else min(as.integer(tn), length(v)))]
-    msg("Overall heatmap: ", if (take_all) "all " else "top ", length(genes), " genes by variance (of ", sum(keep),
+    if (isFALSE(oc$expressed_only)) {
+      keep <- rep(TRUE, nrow(expr))
+    } else {
+      keep <- tryCatch(
+        filter_genes(counts[rownames(expr), sub$sample, drop = FALSE], g, cfg$de$filter),
+        error = function(error) {
+          if (grepl("No genes pass the expression filter", conditionMessage(error), fixed = TRUE)) {
+            warn("No expressed genes pass the overall heatmap filter; skipped")
+            return(NULL)
+          }
+          stop(error)
+        }
+      )
+      if (is.null(keep)) return(invisible(NULL))
+    }
+    genes <- select_top_variable_genes(expr[keep, sub$sample, drop = FALSE], oc$top_n)
+    if (!length(genes)) return(invisible(NULL))
+    msg("Overall heatmap: ", if (identical(genes, rownames(expr)[keep])) "all " else "top ", length(genes), " genes by variance (of ", sum(keep),
         if (isFALSE(oc$expressed_only)) " non-zero)" else " expressed)")
   }
 
@@ -1204,50 +1936,77 @@ run_overall_heatmap <- function(cfg, counts, st, expr, out_dir) {
   }
   b <- build_heatmap(expr[genes, , drop = FALSE], sub, opts, n_clusters = oc$n_clusters, col_labels = labs,
                      title = sprintf("%s genes", length(genes)), marker_genes = markers)
-  save_heatmap(b$ht, file.path(hm_dir, paste0("heatmap_", oc$name)), opts, b$size)
-  out <- data.frame(gene = rownames(b$mat), b$mat, check.names = FALSE)
-  if (!is.null(b$row_group)) out <- cbind(gene_cluster = b$row_group, out)
-  write_table(out, file.path(hm_dir, paste0("heatmap_", oc$name, "_matrix.csv")))
+  if (!is.null(b)) {
+    save_heatmap(b$ht, file.path(hm_dir, paste0("heatmap_", oc$name)), opts, b$size)
+    out <- data.frame(gene = rownames(b$mat), b$mat, check.names = FALSE)
+    if (!is.null(b$row_group)) out <- cbind(gene_cluster = b$row_group, out)
+    write_table(out, file.path(hm_dir, paste0("heatmap_", oc$name, "_matrix.csv")))
+  }
 
-  # 样本相关性热图(Pearson,基于同一批基因的表达量);cluster_columns = FALSE 时行列都保持样本顺序
+  # 样本相关性热图(支持 Pearson / Spearman,基于同一批基因的表达量);cluster_columns = FALSE 时行列都保持样本顺序
   if (isTRUE(oc$sample_correlation)) {
-    cm <- stats::cor(expr[genes, ], method = "pearson")
-    n <- 9; cols <- palette_colors(oc$correlation_palette, n)
-    rng <- range(cm[upper.tri(cm)])
-    cf <- circlize::colorRamp2(seq(rng[1], 1, length.out = n), cols)
-    cl <- isTRUE(opts$cluster_columns) && ncol(cm) > 1
-    used  <- unique(as.character(sub$group))
-    gcols <- discrete_colors(levels(st$group), opts$group_palette, opts$group_colors)[used]
-    ht <- ComplexHeatmap::Heatmap(cm, name = "Pearson r", col = cf,
-            cluster_rows = cl, cluster_columns = cl,
-            clustering_distance_rows = "pearson", clustering_distance_columns = "pearson",
-            clustering_method_rows = opts$cluster_method, clustering_method_columns = opts$cluster_method,
-            row_labels = map_labels(rownames(cm), labs), column_labels = map_labels(colnames(cm), labs),
-            column_names_rot = nz(opts$column_names_rot, 90), column_names_centered = (nz(opts$column_names_rot, 90) %% 180 == 0),
-            column_names_side = col_names_side(opts),
-            top_annotation = ComplexHeatmap::HeatmapAnnotation(
-              Group = factor(as.character(sub$group), levels = used), col = list(Group = gcols),
-              show_annotation_name = isTRUE(oc$correlation_show_annotation_name),
-              annotation_legend_param = legend_param(opts, "Group"),
-              simple_anno_size = grid::unit(nz(opts$group_bar_height, 5), "mm")),
-            row_names_gp = grid::gpar(fontsize = opts$font_size),
-            column_names_gp = grid::gpar(fontsize = opts$font_size), border = TRUE)
-    # 尺寸:correlation_size 优先;否则按样本数自动(平方图,3 个样本约 3 x 3 英寸)
-    cs <- oc$correlation_size
-    if (!is.null(cs)) {
-      cs <- suppressWarnings(as.numeric(cs))
-      if (length(cs) != 2 || any(!is.finite(cs)) || any(cs <= 0))
-        stop("overall_heatmap$correlation_size must be c(width, height) in inches, e.g. c(3.2, 3)", call. = FALSE)
-      cw <- cs[1]; ch <- cs[2]
+    if (length(genes) < 2L || nrow(sub) < 2L) {
+      warn("Sample correlation heatmap needs at least 2 genes and 2 samples; skipped")
     } else {
-      s <- min(7, max(3, 1.0 + 0.16 * ncol(cm)))
-      cw <- s + 0.9; ch <- s
+      corr_method <- if (identical(oc$correlation_method, "spearman")) "spearman" else "pearson"
+      cm <- suppressWarnings(stats::cor(expr[genes, sub$sample, drop = FALSE], method = corr_method))
+      if (!is.matrix(cm) || any(!is.finite(cm))) {
+        warn("Sample correlation matrix contains non-finite values; skipped")
+      } else {
+        write_table(data.frame(sample = rownames(cm), cm, check.names = FALSE),
+                    file.path(hm_dir, paste0("sample_correlation_", oc$name, "_matrix.csv")))
+        writeLines(corr_method, file.path(hm_dir, paste0("sample_correlation_", oc$name, "_method.txt")),
+                   useBytes = TRUE)
+        n <- 9; cols <- palette_colors(oc$correlation_palette, n)
+        rng <- range(cm[upper.tri(cm)])
+        if (!all(is.finite(rng)) || rng[1] >= 1) rng <- c(0, 1)
+        cf <- circlize::colorRamp2(seq(rng[1], 1, length.out = n), cols)
+        cl <- isTRUE(opts$cluster_columns) && ncol(cm) > 1
+        used  <- unique(as.character(sub$group))
+        gcols <- discrete_colors(levels(st$group), opts$group_palette, opts$group_colors)[used]
+        corr_cell_fun <- NULL
+        if (isTRUE(oc$correlation_show_numbers) && ncol(cm) <= 30) {
+          num_sz <- max(4.5, nz(opts$font_size, 9) - 2)
+          corr_cell_fun <- function(j, i, x, y, width, height, fill) {
+            grid::grid.text(sprintf("%.2f", cm[i, j]), x, y, gp = grid::gpar(fontsize = num_sz))
+          }
+        }
+        corr_name <- if (corr_method == "spearman") "Spearman rho" else "Pearson r"
+        ht <- ComplexHeatmap::Heatmap(cm, name = corr_name, col = cf,
+                cell_fun = corr_cell_fun,
+                cluster_rows = cl, cluster_columns = cl,
+                clustering_distance_rows = corr_method, clustering_distance_columns = corr_method,
+                clustering_method_rows = opts$cluster_method, clustering_method_columns = opts$cluster_method,
+                row_labels = map_labels(rownames(cm), labs), column_labels = map_labels(colnames(cm), labs),
+                column_names_rot = nz(opts$column_names_rot, 90), column_names_centered = (nz(opts$column_names_rot, 90) %% 180 == 0),
+                column_names_side = col_names_side(opts),
+                top_annotation = ComplexHeatmap::HeatmapAnnotation(
+                  Group = factor(as.character(sub$group), levels = used), col = list(Group = gcols),
+                  show_annotation_name = isTRUE(oc$correlation_show_annotation_name),
+                  annotation_legend_param = legend_param(opts, "Group"),
+                  simple_anno_size = grid::unit(nz(opts$group_bar_height, 5), "mm")),
+                row_names_gp = grid::gpar(fontsize = nz(opts$column_names_size, opts$font_size),
+                                          fontface = font_face(opts$column_names_bold, opts$column_names_italic)),
+                column_names_gp = grid::gpar(fontsize = nz(opts$column_names_size, opts$font_size),
+                                             fontface = font_face(opts$column_names_bold, opts$column_names_italic)), border = TRUE)
+        # 尺寸:correlation_size 优先;否则按样本数自动(平方图,3 个样本约 3 x 3 英寸)
+        cs <- oc$correlation_size
+        if (!is.null(cs)) {
+          cs <- suppressWarnings(as.numeric(cs))
+          if (length(cs) != 2 || any(!is.finite(cs)) || any(cs <= 0))
+            stop("overall_heatmap$correlation_size must be c(width, height) in inches, e.g. c(3.2, 3)", call. = FALSE)
+          cw <- cs[1]; ch <- cs[2]
+        } else {
+          s <- min(7, max(3, 1.0 + 0.16 * ncol(cm)))
+          cw <- s + 0.9; ch <- s
+        }
+        # 样本相关性热图是方形的,宽高只由上面两个值决定;这里屏蔽全局 width/height/row_mm,
+        # 否则为整体热图设的 width/height 会把它一起拉大或拉变形
+        sc_opts <- opts; sc_opts$width <- NULL; sc_opts$height <- NULL; sc_opts$row_mm <- NULL
+        save_heatmap(ht, file.path(hm_dir, paste0("sample_correlation_", oc$name)), sc_opts,
+                     list(width = cw, height = ch))
+      }
     }
-    # 样本相关性热图是方形的,宽高只由上面两个值决定;这里屏蔽全局 width/height/row_mm,
-    # 否则为整体热图设的 width/height 会把它一起拉大或拉变形
-    sc_opts <- opts; sc_opts$width <- NULL; sc_opts$height <- NULL; sc_opts$row_mm <- NULL
-    save_heatmap(ht, file.path(hm_dir, paste0("sample_correlation_", oc$name)), sc_opts,
-                 list(width = cw, height = ch))
   }
   invisible(TRUE)
 }
@@ -1289,6 +2048,10 @@ run_selected_heatmaps <- function(cfg, st, expr, out_dir) {
     })
     if (is.null(gs) || !nrow(gs)) next
     sub <- st[select_samples(job$samples, st), , drop = FALSE]   # 样本顺序 = samples 里的顺序(默认 groups 顺序)
+    if (nrow(sub) < 2L) {
+      warn("Selected heatmap '", job$name, "' needs at least 2 selected samples; skipped")
+      next
+    }
     grouped <- any(!is.na(gs$group))
     if (grouped) { gs$group[is.na(gs$group)] <- "Other"; gs <- gs[order(match(gs$group, unique(gs$group))), ] }
     else gs$group <- NULL
@@ -1296,6 +2059,7 @@ run_selected_heatmaps <- function(cfg, st, expr, out_dir) {
                        row_group = if (grouped) gs$group else NULL, n_clusters = job$n_clusters,
                        col_labels = resolve_labels(job$column_labels, cfg),
                        title = if (is.null(job$title)) job$name else job$title)
+    if (is.null(b)) next
     save_heatmap(b$ht, file.path(hm_dir, paste0("heatmap_", job$name)), opts, b$size)
     out <- data.frame(gene = rownames(b$mat), b$mat, check.names = FALSE)
     if (!is.null(b$row_group)) out <- cbind(gene_group = b$row_group, out)
@@ -1346,12 +2110,62 @@ open_bitmap <- function(f, w, h, dpi) {
   }
 }
 
+# 根据 plots$plot_theme 与 plots$show_grid 生成基础 ggplot2 主题
+make_plot_theme <- function(plots, base_size = NULL, base_family = NULL) {
+  bs <- nz(base_size, nz(plots$base_size, 7))
+  fam <- nz(base_family, nz(plots$font_family, "Arial"))
+  pt <- nz(plots$plot_theme, "bw")
+  th <- switch(pt,
+    classic  = ggplot2::theme_classic(base_size = bs, base_family = fam),
+    minimal  = ggplot2::theme_minimal(base_size = bs, base_family = fam),
+    light    = ggplot2::theme_light(base_size = bs, base_family = fam),
+    linedraw = ggplot2::theme_linedraw(base_size = bs, base_family = fam),
+    ggplot2::theme_bw(base_size = bs, base_family = fam)
+  )
+  grid_mode <- nz(plots$show_grid, "major")
+  if (identical(grid_mode, "none")) {
+    th <- th + ggplot2::theme(panel.grid.major = ggplot2::element_blank(),
+                              panel.grid.minor = ggplot2::element_blank())
+  } else if (identical(grid_mode, "major")) {
+    th <- th + ggplot2::theme(panel.grid.minor = ggplot2::element_blank())
+  }
+  th
+}
+
+# 统一应用全局字体排版(X/Y 轴标题与刻度、主标题、图例字号、粗体/斜体)
+apply_plot_typography <- function(p, plots) {
+  if (is.null(plots)) return(p)
+  th <- list()
+  t_sz <- plots$title_size
+  t_face <- font_face(nz(plots$title_bold, TRUE), nz(plots$title_italic, FALSE))
+  if (!is.null(t_sz) || !identical(t_face, "bold")) {
+    th$plot.title <- ggplot2::element_text(size = t_sz, face = t_face)
+  }
+  at_sz <- plots$axis_title_size
+  at_face <- font_face(nz(plots$axis_title_bold, FALSE), nz(plots$axis_title_italic, FALSE))
+  if (!is.null(at_sz) || !identical(at_face, "plain")) {
+    th$axis.title <- ggplot2::element_text(size = at_sz, face = at_face)
+  }
+  ax_sz <- plots$axis_text_size
+  ax_face <- font_face(nz(plots$axis_text_bold, FALSE), nz(plots$axis_text_italic, FALSE))
+  if (!is.null(ax_sz) || !identical(ax_face, "plain")) {
+    th$axis.text <- ggplot2::element_text(size = ax_sz, face = ax_face)
+  }
+  if (!is.null(plots$legend_text_size)) {
+    th$legend.text <- ggplot2::element_text(size = plots$legend_text_size)
+    th$legend.title <- ggplot2::element_text(size = plots$legend_text_size)
+  }
+  if (length(th)) p <- p + do.call(ggplot2::theme, th)
+  p
+}
+
 # 保存 ggplot 图:width_mm/height_mm 是画布上限;实际画布 = 坐标框 + 图例/轴标题 + 留白,
 # 因此文字永远不会被画布边缘切掉(旧做法固定画布,框一挤就把图例或轴标题挤到画布外)。
 # square = TRUE 时坐标框取正方形,边长由「宽 - 左右装饰」与「高 - 上下装饰」中较小者决定。
 save_plot <- function(p, file_base, plots, width_mm, height_mm, square = FALSE) {
   fmts <- nz(plots$formats, "png"); dpi <- nz(plots$dpi, 300)
   pad  <- nz(plots$plot_pad_mm, 2)
+  p <- apply_plot_typography(p, plots)
   # plot.margin 会计入 gtable,所以先定好边距,下面量到的装饰尺寸就包含了它
   p <- p + ggplot2::theme(plot.margin = ggplot2::margin(pad, pad, pad, pad, "mm"))
 
@@ -1384,6 +2198,21 @@ save_plot <- function(p, file_base, plots, width_mm, height_mm, square = FALSE) 
     } else if (fmt == "pdf") {
       grDevices::cairo_pdf(f, width = w, height = h)
       tryCatch(print(p), finally = grDevices::dev.off())
+    } else if (fmt == "svg") {
+      grDevices::svg(f, width = w, height = h)
+      tryCatch(print(p), finally = grDevices::dev.off())
+    } else if (fmt == "tiff") {
+      tmp <- tempfile(fileext = ".tiff")
+      if (requireNamespace("ragg", quietly = TRUE)) {
+        ragg::agg_tiff(filename = tmp, width = w, height = h, units = "in", res = dpi,
+                       compression = "lzw", background = "white")
+      } else {
+        grDevices::tiff(filename = tmp, width = w, height = h, units = "in", res = dpi,
+                        compression = "lzw", type = "cairo", bg = "white")
+      }
+      tryCatch(print(p), finally = grDevices::dev.off())
+      if (!file.copy(tmp, f, overwrite = TRUE)) stop("cannot write ", f, call. = FALSE)
+      unlink(tmp)
     } else stop("Unsupported format: ", fmt, call. = FALSE)
   }
   msg("   saved ", basename(file_base), " (", paste(fmts, collapse = "/"), "; ",
@@ -1419,14 +2248,11 @@ run_additional_plots <- function(cfg, counts, st, expr, out_dir) {
   has_rep_groups <- max(as.integer(table(groups))) >= 2L
   w <- nz(a$width_mm, 89); h <- nz(a$height_mm, 70)
 
-  ptheme <- ggplot2::theme_bw(base_size = bs, base_family = fam) +
+  ptheme <- make_plot_theme(cfg$plots, bs, fam) +
     ggplot2::theme(
       legend.position = "right",
       legend.key = ggplot2::element_blank(),
       legend.title = ggplot2::element_text(face = "bold"),
-      panel.grid.minor = ggplot2::element_blank(),
-      panel.grid.major = ggplot2::element_line(color = "grey88", linewidth = 0.25),
-      panel.border = ggplot2::element_rect(color = "grey25", fill = NA, linewidth = 0.35),
       axis.ticks = ggplot2::element_line(color = "grey25", linewidth = 0.25),
       plot.title = ggplot2::element_text(face = "bold", size = ggplot2::rel(1.08), margin = ggplot2::margin(b = 5)),
       plot.subtitle = ggplot2::element_text(color = "grey35", margin = ggplot2::margin(b = 4))
@@ -1489,24 +2315,28 @@ run_additional_plots <- function(cfg, counts, st, expr, out_dir) {
       additional_plot(p, cfg, out_dir, "QC", "QC_sample_distance", a, square = TRUE)
     }
     if (additional_on(a, "mds") && ncol(expr) >= 3) {
-      md <- stats::cmdscale(stats::dist(t(expr)), k = 2, eig = TRUE)
-      md_df <- data.frame(MDS1 = md$points[, 1], MDS2 = md$points[, 2],
-                          sample = labels, group = factor(groups, levels = group_levels),
-                          stringsAsFactors = FALSE)
-      p <- ggplot2::ggplot(md_df, ggplot2::aes(MDS1, MDS2, color = group)) +
-        ggplot2::geom_hline(yintercept = 0, linetype = "dashed", linewidth = 0.2, color = "grey65") +
-        ggplot2::geom_vline(xintercept = 0, linetype = "dashed", linewidth = 0.2, color = "grey65") +
-        ggplot2::geom_point(size = 2.2) +
-        do.call(ggrepel::geom_text_repel,
-                c(list(mapping = ggplot2::aes(label = sample), color = "black", size = pt2mm(bs - 1),
-                       family = fam, show.legend = FALSE, max.overlaps = Inf,
-                       segment.size = 0.2, box.padding = 0.35), label_halo(cfg))) +
-        ggplot2::scale_color_manual(values = group_cols, labels = map_labels(group_levels, cfg$group_labels), drop = FALSE) +
-        ggplot2::labs(title = "Multidimensional scaling", x = "MDS1", y = "MDS2", color = "Group") +
-        ptheme +
-        ggplot2::coord_cartesian(clip = "off")
-      additional_plot(p, cfg, out_dir, "PCA", "MDS", a, square = TRUE)
-      write_table(md_df, file.path(ensure_dir(out_dir, "PCA"), "MDS_coordinates.csv"))
+      md <- tryCatch(stats::cmdscale(stats::dist(t(expr)), k = 2, eig = TRUE), error = function(e) NULL)
+      if (is.null(md) || !is.matrix(md$points) || ncol(md$points) < 2L) {
+        warn("MDS could not compute 2 dimensions (rank-deficient sample distances); skipped")
+      } else {
+        md_df <- data.frame(MDS1 = md$points[, 1], MDS2 = md$points[, 2],
+                            sample = labels, group = factor(groups, levels = group_levels),
+                            stringsAsFactors = FALSE)
+        p <- ggplot2::ggplot(md_df, ggplot2::aes(MDS1, MDS2, color = group)) +
+          ggplot2::geom_hline(yintercept = 0, linetype = "dashed", linewidth = 0.2, color = "grey65") +
+          ggplot2::geom_vline(xintercept = 0, linetype = "dashed", linewidth = 0.2, color = "grey65") +
+          ggplot2::geom_point(size = 2.2) +
+          do.call(ggrepel::geom_text_repel,
+                  c(list(mapping = ggplot2::aes(label = sample), color = "black", size = pt2mm(bs - 1),
+                         family = fam, show.legend = FALSE, max.overlaps = Inf,
+                         segment.size = 0.2, box.padding = 0.35), label_halo(cfg))) +
+          ggplot2::scale_color_manual(values = group_cols, labels = map_labels(group_levels, cfg$group_labels), drop = FALSE) +
+          ggplot2::labs(title = "Multidimensional scaling", x = "MDS1", y = "MDS2", color = "Group") +
+          ptheme +
+          ggplot2::coord_cartesian(clip = "off")
+        additional_plot(p, cfg, out_dir, "PCA", "MDS", a, square = TRUE)
+        write_table(md_df, file.path(ensure_dir(out_dir, "PCA"), "MDS_coordinates.csv"))
+      }
     } else if (additional_on(a, "mds")) {
       warn("MDS needs at least 3 samples; skipped")
     }
@@ -1637,14 +2467,33 @@ run_additional_plots <- function(cfg, counts, st, expr, out_dir) {
                        sample = rep(labels, times = length(genes)),
                        group = factor(rep(groups, times = length(genes)), levels = group_levels),
                        stringsAsFactors = FALSE)
-      p <- ggplot2::ggplot(ge, ggplot2::aes(x = group, y = expression, color = group, fill = group))
-      if (has_rep_groups) {
-        p <- p + ggplot2::geom_boxplot(alpha = 0.22, outlier.shape = NA, width = 0.55, linewidth = 0.35) +
-          ggplot2::geom_point(position = ggplot2::position_jitter(width = 0.12, height = 0), size = 1.7, alpha = 0.9)
-      } else {
-        p <- p + ggplot2::geom_point(size = 2.2, alpha = 0.95) +
-          ggplot2::stat_summary(fun = mean, geom = "point", shape = 95, size = 5, color = "black")
+      ge_style <- nz(a$gene_expr_style, "box_jitter")
+      add_ge_layers <- function(plot_obj, jitter_w = 0.12, pt_sz = 1.7) {
+        if (!has_rep_groups) {
+          return(plot_obj + ggplot2::geom_point(size = max(pt_sz, 2.2), alpha = 0.95) +
+                   ggplot2::stat_summary(fun = mean, geom = "point", shape = 95, size = 5, color = "black"))
+        }
+        if (identical(ge_style, "violin_box")) {
+          plot_obj +
+            ggplot2::geom_violin(alpha = 0.22, trim = FALSE, linewidth = 0.3) +
+            ggplot2::geom_boxplot(width = 0.18, outlier.shape = NA, alpha = 0.45, linewidth = 0.3) +
+            ggplot2::geom_point(position = ggplot2::position_jitter(width = jitter_w * 0.7, height = 0), size = max(1.2, pt_sz - 0.3), alpha = 0.85)
+        } else if (identical(ge_style, "bar_sd")) {
+          plot_obj +
+            ggplot2::stat_summary(fun = mean, geom = "col", alpha = 0.42, width = 0.55, linewidth = 0.35) +
+            ggplot2::stat_summary(fun.data = function(x) {
+              m <- mean(x, na.rm = TRUE); s <- stats::sd(x, na.rm = TRUE)
+              if (!is.finite(s)) s <- 0
+              data.frame(y = m, ymin = m - s, ymax = m + s)
+            }, geom = "errorbar", width = 0.22, linewidth = 0.35) +
+            ggplot2::geom_point(position = ggplot2::position_jitter(width = jitter_w * 0.8, height = 0), size = pt_sz, alpha = 0.9)
+        } else {
+          plot_obj +
+            ggplot2::geom_boxplot(alpha = 0.22, outlier.shape = NA, width = 0.55, linewidth = 0.35) +
+            ggplot2::geom_point(position = ggplot2::position_jitter(width = jitter_w, height = 0), size = pt_sz, alpha = 0.9)
+        }
       }
+      p <- add_ge_layers(ggplot2::ggplot(ge, ggplot2::aes(x = group, y = expression, color = group, fill = group)), 0.12, 1.7)
       p <- p +
         ggplot2::facet_wrap(~gene, scales = "free_y") +
         ggplot2::scale_color_manual(values = group_cols, labels = map_labels(group_levels, cfg$group_labels), drop = FALSE) +
@@ -1680,15 +2529,7 @@ run_additional_plots <- function(cfg, counts, st, expr, out_dir) {
           }
           if (length(notes)) sub_annot <- paste(notes, collapse = " | ")
         }
-        pg <- ggplot2::ggplot(z, ggplot2::aes(x = group, y = expression, color = group, fill = group))
-        if (has_rep_groups) {
-          pg <- pg + ggplot2::geom_boxplot(alpha = 0.2, outlier.shape = NA, width = 0.5, linewidth = 0.35) +
-            ggplot2::geom_point(position = ggplot2::position_jitter(width = 0.08, height = 0), size = 2.0, alpha = 0.9) +
-            ggplot2::stat_summary(fun = mean, geom = "point", shape = 95, size = 5, color = "black")
-        } else {
-          pg <- pg + ggplot2::geom_point(size = 2.3, alpha = 0.95) +
-            ggplot2::stat_summary(fun = mean, geom = "point", shape = 95, size = 5, color = "black")
-        }
+        pg <- add_ge_layers(ggplot2::ggplot(z, ggplot2::aes(x = group, y = expression, color = group, fill = group)), 0.08, 2.0)
         pg <- pg +
           ggplot2::scale_color_manual(values = group_cols, labels = map_labels(group_levels, cfg$group_labels), drop = FALSE) +
           ggplot2::scale_fill_manual(values = group_cols, labels = map_labels(group_levels, cfg$group_labels), drop = FALSE) +
@@ -1710,7 +2551,7 @@ run_additional_plots <- function(cfg, counts, st, expr, out_dir) {
         data.frame(comparison = nm,
                    Up = sum(d$regulation == "Up"),
                    Down = sum(d$regulation == "Down"),
-                   NS = sum(d$regulation == "NS"),
+                   NS = sum(d$regulation == "NS", na.rm = TRUE),
                    stringsAsFactors = FALSE)
       }))
       write_table(cnt, file.path(ensure_dir(out_dir, "DEG"), "DEG_summary.csv"))
@@ -1788,7 +2629,10 @@ run_additional_plots <- function(cfg, counts, st, expr, out_dir) {
             cmb <- cmb[rowSums(cmb) > 0, , drop = FALSE]
             names(cmb) <- sn
             allg <- unique(unlist(non_empty))
-            mem <- vapply(sn, function(s) allg %in% non_empty[[s]], logical(length(allg)))
+            mem <- matrix(
+              vapply(sn, function(s) allg %in% non_empty[[s]], logical(length(allg))),
+              nrow = length(allg), ncol = length(sn)
+            )
             cmb$count <- apply(cmb[, sn, drop = FALSE], 1, function(sel) {
               sum(apply(mem, 1, function(row_m) all(row_m == as.logical(sel))))
             })
@@ -1837,6 +2681,21 @@ run_additional_plots <- function(cfg, counts, st, expr, out_dir) {
   invisible(TRUE)
 }
 
+safe_pca_ntop <- function(value, label) {
+  ntop <- suppressWarnings(as.integer(nz(value, 500)))
+  if (length(ntop) != 1L || is.na(ntop) || ntop < 1L) {
+    warn("PCA '", label, "' has invalid ntop; using 1 variable gene")
+    return(1L)
+  }
+  ntop
+}
+
+variable_pca_genes <- function(expression) {
+  variance <- matrixStats::rowVars(expression)
+  names(variance) <- rownames(expression)
+  names(variance[is.finite(variance) & variance > 0])
+}
+
 run_pca <- function(cfg, st, expr, out_dir) {
   jobs <- cfg$plots$pca
   if (is.null(jobs) || !length(jobs)) { msg("No PCA jobs defined; skipped"); return(invisible(NULL)) }
@@ -1854,20 +2713,28 @@ run_pca <- function(cfg, st, expr, out_dir) {
 
     # 取所选样本中方差最大的 ntop 个基因,中心化后做 PCA(与 DESeq2::plotPCA 的做法一致)
     m <- expr[, samples, drop = FALSE]
-    v <- matrixStats::rowVars(m); names(v) <- rownames(m); v <- v[v > 0]
-    ntop <- nz(job$ntop, 500)
-    top  <- names(sort(v, decreasing = TRUE))[seq_len(min(ntop, length(v)))]
-    pc   <- stats::prcomp(t(m[top, , drop = FALSE]), center = TRUE, scale. = FALSE)
+    v <- variable_pca_genes(m)
+    if (!length(v)) {
+      warn("PCA '", job$name, "' has no variable genes in the selected samples; skipped")
+      next
+    }
+    ntop <- safe_pca_ntop(job$ntop, job$name)
+    top <- v[order(matrixStats::rowVars(m[v, , drop = FALSE]), decreasing = TRUE)]
+    top <- top[seq_len(min(ntop, length(top)))]
+    pc   <- stats::prcomp(t(m[top, , drop = FALSE]), center = TRUE, scale. = isTRUE(job$scale_pca))
+    if (!length(pc$sdev) || !is.finite(sum(pc$sdev^2)) || sum(pc$sdev^2) <= 0) {
+      warn("PCA '", job$name, "' has no finite component variance; skipped")
+      next
+    }
     pct  <- 100 * pc$sdev^2 / sum(pc$sdev^2)
-    pcs  <- nz(job$pcs, c(1, 2))
-    if (length(pcs) != 2 || max(pcs) > ncol(pc$x))
-      stop("PCA '", job$name, "': pcs must be two components, each <= ", ncol(pc$x), call. = FALSE)
+    pcs  <- validate_pca_components(nz(job$pcs, c(1, 2)), sum(pc$sdev > 0), job$name)
     msg("   PCA on top ", length(top), " variable genes")
 
     lab  <- map_labels(samples, resolve_labels(job$sample_labels, cfg))   # 点旁显示的样本名,可自定义
     used <- unique(as.character(sub$group))                               # 图例顺序 = 样本出现顺序
     df <- data.frame(Sample = lab, Group = factor(as.character(sub$group), levels = used),
                      PCx = pc$x[, pcs[1]], PCy = pc$x[, pcs[2]], stringsAsFactors = FALSE)
+    if ("batch" %in% names(sub)) df$Batch <- factor(as.character(sub$batch))
     opts <- job_options(cfg, job)
     pal  <- nz(job$palette, nz(cfg$plots$group_palette, "npg"))           # PCA 分组配色,默认 NPG
     cols <- discrete_colors(levels(st$group), pal, opts$group_colors)[used]
@@ -1875,17 +2742,28 @@ run_pca <- function(cfg, st, expr, out_dir) {
     half <- function(v) { m <- max(abs(v)); if (m == 0) 1 else 1.35 * m }
     lx <- half(df$PCx); ly <- half(df$PCy)
     dot <- nz(job$point_size, 2.2)                  # 图例里彩色点的直径(mm)
+    pt_alpha <- max(0.1, min(1, nz(job$point_alpha, 0.95)))
     gap <- nz(cfg$plots$legend_gap_mm, 0.8)         # 点右缘到文字左缘的净间距(mm)
-    p <- ggplot2::ggplot(df, ggplot2::aes(PCx, PCy, color = Group)) +
-      ggplot2::geom_hline(yintercept = 0, linetype = "dashed", linewidth = 0.2, color = "grey55") +
-      ggplot2::geom_vline(xintercept = 0, linetype = "dashed", linewidth = 0.2, color = "grey55") +
-      ggplot2::geom_point(size = nz(job$point_size, 2.2), stroke = 0) +
+    shape_by <- nz(job$shape_by, "none")
+    use_shape_group <- identical(shape_by, "group")
+    use_shape_batch <- identical(shape_by, "batch") && ("Batch" %in% names(df))
+    base_aes <- if (use_shape_group) ggplot2::aes(PCx, PCy, color = Group, shape = Group)
+                else if (use_shape_batch) ggplot2::aes(PCx, PCy, color = Group, shape = Batch)
+                else ggplot2::aes(PCx, PCy, color = Group)
+    p <- ggplot2::ggplot(df, base_aes)
+    if (!identical(job$show_zero_lines, FALSE)) {
+      p <- p +
+        ggplot2::geom_hline(yintercept = 0, linetype = "dashed", linewidth = 0.2, color = "grey55") +
+        ggplot2::geom_vline(xintercept = 0, linetype = "dashed", linewidth = 0.2, color = "grey55")
+    }
+    p <- p +
+      ggplot2::geom_point(size = dot, alpha = pt_alpha, stroke = 0) +
       ggplot2::scale_color_manual(values = cols, breaks = used, labels = map_labels(used, cfg$group_labels), name = NULL) +
       ggplot2::scale_x_continuous(limits = c(-lx, lx), expand = ggplot2::expansion(0)) +
       ggplot2::scale_y_continuous(limits = c(-ly, ly), expand = ggplot2::expansion(0)) +
       ggplot2::labs(x = sprintf("PC%d (%.1f%%)", pcs[1], pct[pcs[1]]),
                     y = sprintf("PC%d (%.1f%%)", pcs[2], pct[pcs[2]]), title = job$title) +
-      ggplot2::theme_bw(base_size = bs, base_family = fam) +
+      make_plot_theme(cfg$plots, bs, fam) +
       ggplot2::theme(legend.position = nz(job$legend_pos, "right"),      # 图例位置:right | bottom | top | none
                      # 绘图区(坐标框)强制正方形:框随较短的一边定宽高,不是整张图正方形
                      aspect.ratio = if (isTRUE(job$square_panel)) 1 else NULL,
@@ -1896,16 +2774,35 @@ run_pca <- function(cfg, st, expr, out_dir) {
                      legend.text = ggplot2::element_text(margin = ggplot2::margin(0, 0, 0, 0, "mm"))) +
       # clip = "off":样本名标签贴到坐标框边缘时不会被裁掉半截
       ggplot2::coord_cartesian(clip = "off")
+    if (use_shape_group) {
+      p <- p + ggplot2::scale_shape_discrete(breaks = used, labels = map_labels(used, cfg$group_labels), name = NULL)
+    }
     if (isTRUE(job$ellipse)) {
       big <- names(which(table(df$Group) >= 4))
-      if (length(big)) p <- p + ggplot2::stat_ellipse(data = df[df$Group %in% big, ], level = 0.95, linewidth = 0.25)
-      else warn("PCA '", job$name, "': no group has >= 4 samples; ellipse skipped")
+      el_lvl <- max(0.5, min(0.99, nz(job$ellipse_level, 0.95)))
+      if (length(big)) {
+        if (isTRUE(job$ellipse_fill)) {
+          p <- p + ggplot2::stat_ellipse(
+            data = df[df$Group %in% big, ],
+            mapping = ggplot2::aes(fill = Group, group = Group),
+            geom = "polygon", alpha = 0.12, level = el_lvl, linewidth = 0.25, show.legend = FALSE
+          ) + ggplot2::scale_fill_manual(values = cols, guide = "none")
+        } else {
+          p <- p + ggplot2::stat_ellipse(
+            data = df[df$Group %in% big, ],
+            mapping = ggplot2::aes(group = Group),
+            level = el_lvl, linewidth = 0.25, show.legend = FALSE
+          )
+        }
+      } else warn("PCA '", job$name, "': no group has >= 4 samples; ellipse skipped")
     }
-    if (!identical(job$label_samples, FALSE))
+    if (!identical(job$label_samples, FALSE)) {
+      pca_lab_sz <- nz(job$label_size, max(4, bs - 1))
       p <- p + do.call(ggrepel::geom_text_repel,
-                       c(list(mapping = ggplot2::aes(label = Sample), color = "black", size = pt2mm(bs - 1),
+                       c(list(mapping = ggplot2::aes(label = Sample), color = "black", size = pt2mm(pca_lab_sz),
                               family = fam, show.legend = FALSE, max.overlaps = Inf,
                               segment.size = 0.2, box.padding = 0.4), label_halo(cfg)))
+    }
 
     save_plot(p, file.path(pdir, job$name), cfg$plots, nz(job$width_mm, 89), nz(job$height_mm, 70),
               square = isTRUE(job$square_panel))
@@ -1965,66 +2862,117 @@ run_volcano <- function(cfg, out_dir) {
     msg("== volcano: ", n)
     cmp <- cfg$comparisons[[match(n, all_nm)]]
     d <- utils::read.csv(f, check.names = FALSE, stringsAsFactors = FALSE)
-    d <- d[!is.na(d$padj) & !is.na(d$log2FC), , drop = FALSE]     # padj 为 NA(被过滤)的基因不画
+    y_metric <- if (identical(vc$y_metric, "pvalue")) "pvalue" else "padj"
+    y_vals <- d[[y_metric]]
+    d <- d[!is.na(y_vals) & !is.na(d$log2FC), , drop = FALSE]
+    if (!nrow(d)) { warn("Volcano '", n, "' has no finite genes to plot; skipped"); next }
     s <- if (!is.null(summ)) summ[summ$comparison == n, , drop = FALSE] else NULL
     has_s    <- !is.null(s) && nrow(s) == 1
     padj_cut <- if (has_s) s$padj_cutoff else cfg$de$padj
     lfc_cut  <- if (has_s) s$log2fc_cutoff else cfg$de$log2fc
-    pos <- d$padj[d$padj > 0]
-    if (length(pos)) d$padj[d$padj == 0] <- min(pos) / 10         # 避免 -log10(0) = Inf
-    d$nlp <- -log10(d$padj)
+    yv <- d[[y_metric]]
+    pos <- yv[yv > 0]
+    if (length(pos)) yv[yv == 0] <- min(pos) / 10                 # 避免 -log10(0) = Inf
+    else yv[yv == 0] <- .Machine$double.xmin
+    d$nlp <- -log10(yv)
     d$regulation <- factor(d$regulation, levels = c("Up", "Down", "NS"))
     cnt <- table(d$regulation)
     d <- d[order(d$regulation, decreasing = TRUE), ]              # NS 先画,显著基因压在上层
-    xm <- max(abs(d$log2FC[is.finite(d$log2FC)]), lfc_cut) * 1.05
+    xm_auto <- max(abs(d$log2FC[is.finite(d$log2FC)]), lfc_cut) * 1.05
+    xm <- if (!is.null(vc$xlim) && is.finite(vc$xlim) && vc$xlim > 0) as.numeric(vc$xlim) else xm_auto
+    yl <- if (!is.null(vc$ylim) && is.finite(vc$ylim) && vc$ylim > 0) c(0, as.numeric(vc$ylim)) else NULL
 
-    sub_txt <- sprintf("adj. P < %g, |log2FC| >= %g", padj_cut, lfc_cut)
+    sub_txt <- sprintf("%s < %g, |log2FC| >= %g", if (y_metric == "pvalue") "P" else "adj. P", padj_cut, lfc_cut)
     if (has_s) sub_txt <- paste0(s$method, " | ", sub_txt)
     if (has_s && identical(s$path, "noreplicate"))
       sub_txt <- paste0(sub_txt, "\nNo replicates: P values are exploratory (fixed dispersion)")
     lp <- nz(vc$legend_pos, "right")                 # 图例位置:right(竖排) | top/bottom(一行) | none
     in_line <- lp %in% c("top", "bottom")
+    pt_sz <- nz(vc$point_size, 0.5)
+    pt_alpha <- max(0.1, min(1, nz(vc$point_alpha, 0.7)))
+    sq_panel <- !identical(vc$square_panel, FALSE)
+    y_lab <- if (y_metric == "pvalue") expression(-log[10]~"("*italic(P)*")") else expression(-log[10]~"(adj."~italic(P)*")")
     p <- ggplot2::ggplot(d, ggplot2::aes(log2FC, nlp, color = regulation)) +
-      ggplot2::geom_point(size = nz(vc$point_size, 0.5), alpha = 0.7, stroke = 0) +
-      ggplot2::geom_vline(xintercept = c(-lfc_cut, lfc_cut), linetype = "dashed", linewidth = 0.2, color = "grey40") +
-      ggplot2::geom_hline(yintercept = -log10(padj_cut), linetype = "dashed", linewidth = 0.2, color = "grey40") +
+      ggplot2::geom_point(size = pt_sz, alpha = pt_alpha, stroke = 0)
+    if (!identical(vc$show_threshold_lines, FALSE)) {
+      p <- p +
+        ggplot2::geom_vline(xintercept = c(-lfc_cut, lfc_cut), linetype = "dashed", linewidth = 0.2, color = "grey40") +
+        ggplot2::geom_hline(yintercept = -log10(padj_cut), linetype = "dashed", linewidth = 0.2, color = "grey40")
+    }
+    p <- p +
       ggplot2::scale_color_manual(values = cols, breaks = names(cols), name = NULL, drop = FALSE,
                                   labels = sprintf("%s (%d)", names(cols), as.integer(cnt[names(cols)]))) +
       # 3% 外扩:点不贴框,框边也留出写基因名的位置(标签不会被挤出画布)
-      ggplot2::scale_x_continuous(limits = c(-xm, xm), expand = ggplot2::expansion(mult = 0.03)) +
+      ggplot2::scale_x_continuous(expand = ggplot2::expansion(mult = 0.03)) +
       ggplot2::scale_y_continuous(expand = ggplot2::expansion(mult = c(0.03, 0.06))) +
-      ggplot2::labs(x = expression(log[2]~"fold change"), y = expression(-log[10]~"(adj."~italic(P)*")"),
+      ggplot2::labs(x = expression(log[2]~"fold change"), y = y_lab,
                     title = paste(map_labels(c(cmp$case, cmp$control), cfg$group_labels), collapse = " vs "),
                     subtitle = if (isTRUE(vc$show_subtitle)) sub_txt else NULL) +
       ggplot2::guides(color = ggplot2::guide_legend(nrow = if (in_line) 1L else NULL,
                                                     override.aes = list(size = 1.8, alpha = 1))) +
-      ggplot2::theme_bw(base_size = bs, base_family = fam) +
-      ggplot2::theme(aspect.ratio = 1, legend.position = lp,
+      make_plot_theme(cfg$plots, bs, fam) +
+      ggplot2::theme(aspect.ratio = if (sq_panel) 1 else NULL, legend.position = lp,
                      legend.margin = ggplot2::margin(0, 0, 0, 0),
                      legend.key.height = grid::unit(2.4, "mm"),
                      legend.key.width = grid::unit(3.2, "mm")) +
       # 图例在上/下方时把它压紧到标题下面;放右侧时不需要这个负边距
       if (in_line) ggplot2::theme(legend.box.margin = ggplot2::margin(-1, 0, 2, 0)) else NULL
 
-    # 标注基因:指定 label_genes,或 padj 最显著的 label_top 个差异基因
-    if (!is.null(vc$label_genes)) {
-      g <- unlist(vc$label_genes)
-      if (any(!g %in% d$gene)) warn("Volcano '", n, "': label genes not in the table: ", paste(setdiff(g, d$gene), collapse = ", "))
-      lab <- d[d$gene %in% g, , drop = FALSE]
-    } else {
+    # 标注基因:支持 auto(仅 Top N)、custom(仅指定基因)、both(Top N + 额外指定基因,默认)
+    custom_genes <- if (!is.null(vc$label_genes)) unique(as.character(unlist(vc$label_genes))) else character(0)
+    custom_genes <- custom_genes[nzchar(trimws(custom_genes))]
+    lmode <- nz(vc$label_mode, if (length(custom_genes) > 0) "both" else "auto")
+    if (!(lmode %in% c("auto", "both", "custom"))) lmode <- "both"
+
+    lab_top <- d[0, , drop = FALSE]
+    if (lmode %in% c("auto", "both")) {
       nl  <- nz(vc$label_top, 10)
-      sig <- d[d$regulation != "NS", , drop = FALSE]
-      lab <- sig[order(sig$padj, -abs(sig$log2FC)), , drop = FALSE]
-      lab <- lab[seq_len(min(nl, nrow(lab))), , drop = FALSE]
+      sig <- d[!is.na(d$regulation) & d$regulation != "NS", , drop = FALSE]
+      if (nrow(sig) > 0 && nl > 0) {
+        ord <- sig[order(sig[[y_metric]], -abs(sig$log2FC)), , drop = FALSE]
+        lab_top <- ord[seq_len(min(nl, nrow(ord))), , drop = FALSE]
+      }
     }
-    if (nrow(lab)) p <- p + do.call(ggrepel::geom_text_repel,
-                                    c(list(data = lab, mapping = ggplot2::aes(label = gene), color = "black",
-                                           size = pt2mm(bs - 1), family = fam, fontface = "italic",
-                                           min.segment.length = 0, max.overlaps = Inf, show.legend = FALSE,
-                                           segment.size = 0.2, box.padding = 0.25), label_halo(cfg)))
+    lab_custom <- d[0, , drop = FALSE]
+    if (lmode %in% c("custom", "both") && length(custom_genes) > 0) {
+      hit <- match(custom_genes, d$gene)
+      ci  <- is.na(hit) & !is.na(match(toupper(custom_genes), toupper(d$gene)))
+      hit[ci] <- match(toupper(custom_genes[ci]), toupper(d$gene))
+      if (anyNA(hit)) warn("Volcano '", n, "': label genes not in the table: ", paste(custom_genes[is.na(hit)], collapse = ", "))
+      matched <- unique(d$gene[hit[!is.na(hit)]])
+      lab_custom <- d[d$gene %in% matched, , drop = FALSE]
+    }
+    if (isTRUE(vc$highlight_custom_genes) && nrow(lab_custom) > 0) {
+      p <- p + ggplot2::geom_point(
+        data = lab_custom, shape = 21, size = pt_sz + 1.5, stroke = 0.5,
+        color = "black", fill = NA, show.legend = FALSE
+      )
+    }
+    lab <- rbind(lab_top, lab_custom)
+    if (nrow(lab) > 0) lab <- lab[!duplicated(lab$gene), , drop = FALSE]
+    if (nrow(lab)) {
+      v_lab_sz <- nz(vc$label_size, max(4, bs - 1))
+      v_lab_face <- if (identical(vc$label_italic, FALSE)) "plain" else "italic"
+      if (isTRUE(vc$label_boxed)) {
+        p <- p + ggrepel::geom_label_repel(
+          data = lab, mapping = ggplot2::aes(label = gene), color = "black", fill = "white",
+          size = pt2mm(v_lab_sz), family = fam, fontface = v_lab_face,
+          min.segment.length = 0, max.overlaps = Inf, show.legend = FALSE,
+          segment.size = 0.2, box.padding = 0.25, label.padding = grid::unit(0.12, "lines"),
+          label.size = 0.2
+        )
+      } else {
+        p <- p + do.call(ggrepel::geom_text_repel,
+                         c(list(data = lab, mapping = ggplot2::aes(label = gene), color = "black",
+                                size = pt2mm(v_lab_sz), family = fam, fontface = v_lab_face,
+                                min.segment.length = 0, max.overlaps = Inf, show.legend = FALSE,
+                                segment.size = 0.2, box.padding = 0.25), label_halo(cfg)))
+      }
+    }
     # clip = "off":基因标签靠近坐标框边缘时不被裁掉半截
-    p <- p + ggplot2::coord_cartesian(clip = "off")
-    save_plot(p, file.path(pdir, paste0("volcano_", n)), cfg$plots, nz(vc$width_mm, 89), nz(vc$height_mm, 100))
+    p <- p + ggplot2::coord_cartesian(xlim = c(-xm, xm), ylim = yl, clip = "off")
+    save_plot(p, file.path(pdir, paste0("volcano_", n)), cfg$plots, nz(vc$width_mm, 89), nz(vc$height_mm, 100),
+              square = sq_panel)
   }
   invisible(TRUE)
 }
@@ -2036,23 +2984,39 @@ run_pipeline <- function(cfg = CONFIG, steps = c("de", "heatmap", "plots")) {
   out_dir <- ensure_dir(cfg$output_dir)
   # 绘图函数在没有打开设备时会在当前目录生成 Rplots.pdf;先开一个空设备接住,结束时关闭
   grDevices::pdf(NULL); on.exit(try(grDevices::graphics.off(), silent = TRUE), add = TRUE)
-  .tk$log_file <- file.path(ensure_dir(out_dir, "logs"), "run.log")
+  render_revision <- if ("de" %in% steps) NULL else new_render_revision()
+  log_name <- if ("de" %in% steps) "run.log" else paste0(render_revision, ".log")
+  .tk$log_file <- file.path(ensure_dir(out_dir, "logs"), log_name)
   cat("", file = .tk$log_file)
   msg("steps: ", paste(steps, collapse = ", "))
   check_dependencies(cfg)
 
   # 1. 读数据、清洗、取整,并按配置建立样本表
-  counts <- clean_counts(cfg)
+  # 局部重绘(不含 de)时优先复用已归档的 counts_clean_integer.csv，避免原始文件移动或变更导致失败/不一致
+  archived_counts <- file.path(out_dir, "data", "counts_clean_integer.csv")
+  if (!("de" %in% steps) && file.exists(archived_counts)) {
+    msg("Reusing archived clean counts: ", archived_counts)
+    archived_cfg <- cfg
+    archived_cfg$input <- list(count_file = archived_counts, gene_col = 1L)
+    raw_archived <- read_counts(archived_cfg)
+    counts <- raw_archived$mat
+    rownames(counts) <- raw_archived$genes
+    storage.mode(counts) <- "integer"
+  } else {
+    counts <- clean_counts(cfg)
+  }
   st     <- build_sample_table(cfg, colnames(counts))
-  counts <- counts[, st$sample]
+  counts <- counts[, st$sample, drop = FALSE]
   msg("Groups: ", paste(sprintf("%s(n=%d)", levels(st$group), as.integer(table(st$group))), collapse = ", "))
-  ensure_dir(out_dir, "data")
-  write_table(data.frame(gene = rownames(counts), counts, check.names = FALSE),
-              file.path(out_dir, "data", "counts_clean_integer.csv"))
-  write_table(st, file.path(out_dir, "data", "sample_table.csv"))
+  if ("de" %in% steps || !file.exists(file.path(out_dir, "data", "counts_clean_integer.csv"))) {
+    ensure_dir(out_dir, "data")
+    write_table(data.frame(gene = rownames(counts), counts, check.names = FALSE),
+                file.path(out_dir, "data", "counts_clean_integer.csv"))
+    write_table(st, file.path(out_dir, "data", "sample_table.csv"))
+  }
 
   # 2. 差异分析(结果写入 DE/ 目录,热图的 deg 模式会从这里读取)
-  if ("de" %in% steps) run_all_comparisons(cfg, counts, st, out_dir)
+  de_summary <- if ("de" %in% steps) run_all_comparisons(cfg, counts, st, out_dir) else NULL
 
   # 3. 热图(表达量只计算一次,供整体热图和所有选定基因热图共用)
   additional_cfg <- cfg$plots$additional
@@ -2075,8 +3039,14 @@ run_pipeline <- function(cfg = CONFIG, steps = c("de", "heatmap", "plots")) {
   }
 
   # 4. 记录运行环境和所用配置,方便复现
-  writeLines(capture.output(sessionInfo()), file.path(out_dir, "logs", "sessionInfo.txt"))
-  writeLines(capture.output(dput(cfg)), file.path(out_dir, "logs", "config_used.txt"))
+  if ("de" %in% steps) {
+    writeLines(capture.output(sessionInfo()), file.path(out_dir, "logs", "sessionInfo.txt"))
+    writeLines(capture.output(dput(cfg)), file.path(out_dir, "logs", "config_used.txt"))
+    if (!is.null(de_summary)) write_analysis_provenance(cfg, de_summary, out_dir)
+  } else {
+    writeLines(capture.output(sessionInfo()), file.path(out_dir, "logs", paste0(render_revision, "_sessionInfo.txt")))
+    writeLines(capture.output(dput(cfg)), file.path(out_dir, "logs", paste0(render_revision, "_config_used.txt")))
+  }
   msg("Done. Results in ", out_dir)
   invisible(NULL)
 }

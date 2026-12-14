@@ -7,10 +7,11 @@
 //! byte-identical to the legacy layer. The legacy fs-plugin/PowerShell reads
 //! are replaced by direct filesystem access; the normalized CSV cache that
 //! legacy wrote to `~/.mynx/rnaseq-import` is written alongside the source
-//! file as `<stem>.normalized.csv`.
+//! file as `<stem>.<content-key>.normalized.csv`.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mynx_contracts::rnaseq::{
     CountRounding, DuplicateGenes, ImportData, ImportRequest, MatrixFormat,
@@ -103,15 +104,27 @@ pub(crate) fn parse_delimited(text: &str, delimiter: char) -> Vec<Vec<String>> {
     rows
 }
 
-/// `detectDelimiter`: tabs outnumbering commas in the first 4096 chars → TSV.
+/// `detectDelimiter`: tabs outnumbering commas outside quoted fields in the
+/// first 4096 chars → TSV.
 pub(crate) fn detect_delimiter(text: &str) -> char {
     let mut tabs = 0usize;
     let mut commas = 0usize;
-    for ch in text.chars().take(4096) {
-        match ch {
-            '\t' => tabs += 1,
-            ',' => commas += 1,
-            _ => {}
+    let src = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut chars = src.chars().take(4096).peekable();
+    let mut in_quotes = false;
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            if in_quotes && chars.peek() == Some(&'"') {
+                chars.next();
+            } else {
+                in_quotes = !in_quotes;
+            }
+        } else if !in_quotes {
+            match ch {
+                '\t' => tabs += 1,
+                ',' => commas += 1,
+                _ => {}
+            }
         }
     }
     if tabs > commas { '\t' } else { ',' }
@@ -268,6 +281,16 @@ fn normalize_count_matrix(
         raw_headers[0] = stripped.to_string();
     }
     let data = &all_rows[1..];
+    for (index, row) in data.iter().enumerate() {
+        if row.len() > raw_headers.len() {
+            return Err(MynxError::validation(format!(
+                "第 {} 行包含 {} 个字段，超过表头的 {} 列；请检查分隔符或引号是否正确。",
+                index + 2,
+                row.len(),
+                raw_headers.len()
+            )));
+        }
+    }
     let mut warnings: Vec<String> = Vec::new();
 
     // Gene column: gene_col >= 2 is an explicit 1-based override into the
@@ -356,6 +379,12 @@ fn normalize_count_matrix(
     if headers[0].is_empty() {
         headers[0] = "gene_id".to_string();
     }
+    if let Some(index) = headers.iter().skip(1).position(|sample| sample.is_empty()) {
+        return Err(MynxError::validation(format!(
+            "样本列名不能为空(第 {} 列)。请修正表头后重新导入。",
+            index + 2
+        )));
+    }
 
     let mut body: Vec<Vec<String>> = Vec::new();
     for row in data {
@@ -380,6 +409,43 @@ fn normalize_count_matrix(
     }
     if body.is_empty() {
         return Err(MynxError::validation("没有有效的基因行"));
+    }
+
+    let mut library_sizes = vec![0.0; headers.len() - 1];
+    for row in &body {
+        for (sample_index, cell) in row.iter().skip(1).enumerate() {
+            let number = cell.parse::<f64>().ok().filter(|value| value.is_finite()).ok_or_else(|| {
+                MynxError::validation(format!(
+                    "计数矩阵中的值无效：基因「{}」、样本「{}」、值「{}」。请填入非负数字；缺失值不能当作 0。",
+                    row[0], headers[sample_index + 1], cell
+                ))
+            })?;
+            if number < 0.0 {
+                return Err(MynxError::validation(format!(
+                    "计数矩阵包含负值：基因「{}」、样本「{}」、值「{}」。RNA-seq counts 必须非负。",
+                    row[0], headers[sample_index + 1], cell
+                )));
+            }
+            let library_size = library_sizes[sample_index] + number;
+            if !library_size.is_finite() {
+                return Err(MynxError::validation(format!(
+                    "样本「{}」的总计数超出可表示范围；检查基因「{}」附近的计数值。",
+                    headers[sample_index + 1], row[0]
+                )));
+            }
+            library_sizes[sample_index] = library_size;
+        }
+    }
+    let zero_library_samples: Vec<&str> = library_sizes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, size)| (*size == 0.0).then_some(headers[index + 1].as_str()))
+        .collect();
+    if !zero_library_samples.is_empty() {
+        warnings.push(format!(
+            "样本总计数为 0：{}。可继续查看导入数据，但差异分析前请检查或移除这些样本。",
+            zero_library_samples.join("、")
+        ));
     }
 
     // Duplicate gene names are reported here; the merge strategy itself is
@@ -427,7 +493,7 @@ fn normalize_count_matrix(
             }
         }
     }
-    if checked > 50 {
+    if checked > 0 {
         let frac_ratio = fractional as f64 / checked as f64;
         let int_ratio = integerish as f64 / checked as f64;
         if fractional > 0 {
@@ -436,7 +502,7 @@ fn normalize_count_matrix(
                 fractional
             ));
         }
-        if frac_ratio > 0.35 && int_ratio < 0.7 {
+        if checked > 50 && frac_ratio > 0.35 && int_ratio < 0.7 {
             warnings.push(
                 "检测到大量非整数值。虽然软件会取整以继续计算，但 TPM、FPKM 或 log 转换矩阵不能用于 DESeq2/edgeR；请改用原始或 estimated counts。".to_string(),
             );
@@ -504,8 +570,7 @@ fn parse_number_lenient(cell: &str) -> Option<f64> {
     trimmed.parse::<f64>().ok().filter(|number| number.is_finite())
 }
 
-/// Raw count cell for merging: empty / NA / non-numeric count as 0
-/// (R read_counts sets NA counts to 0 before merging).
+/// Raw count cell for merging. The import boundary validates every cell first.
 fn parse_count(cell: &str) -> f64 {
     let trimmed = cell.trim();
     if trimmed.is_empty() || trimmed == "NA" {
@@ -532,6 +597,26 @@ fn format_integer(value: f64) -> String {
     } else {
         format!("{:.0}", value)
     }
+}
+
+fn validate_engine_counts(body: &[Vec<String>], headers: &[String]) -> Result<(), MynxError> {
+    for row in body {
+        for (sample_index, cell) in row.iter().skip(1).enumerate() {
+            let number = cell.parse::<f64>().ok().filter(|value| value.is_finite()).ok_or_else(|| {
+                MynxError::validation(format!(
+                    "基因「{}」、样本「{}」的计数在合并或取整后超出可表示范围。请检查重复基因及输入单位。",
+                    row[0], headers[sample_index + 1]
+                ))
+            })?;
+            if number > f64::from(i32::MAX) {
+                return Err(MynxError::validation(format!(
+                    "基因「{}」、样本「{}」的计数 {} 超出 R 支持的上限 2,147,483,647；请检查重复基因合并及输入单位。",
+                    row[0], headers[sample_index + 1], cell
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Applies the request-level input options — port of the R engine's
@@ -715,17 +800,23 @@ fn number_cell(cell: &str) -> Value {
 
 // ── import entry point (port of resolveImportFile + importCounts) ───────────
 
-/// `<dir>/<stem>.normalized.csv` — written alongside the source file. (The
+/// `<dir>/<stem>.<key>.normalized.csv` — written alongside the source file. (The
 /// legacy cache lived in `~/.mynx/rnaseq-import/<base>_<fnv1a>.csv`; the new
 /// pipeline keeps the artifact next to the data instead so users can find and
-/// reuse it.)
-fn normalized_csv_path(source: &str) -> String {
+/// reuse it. The key includes the normalized bytes and source path, so inputs
+/// with the same stem or different import options cannot alias one cache file.)
+fn normalized_csv_path(source: &str, content: &[u8]) -> String {
     let base = path_base(source);
     let stem = match base.rfind('.') {
         Some(idx) => &base[..idx],
         None => base,
     };
-    let file = format!("{}.normalized.csv", stem);
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in source.bytes().chain(content.iter().copied()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let file = format!("{}.{hash:016x}.normalized.csv", stem);
     match source.rfind(['\\', '/']) {
         Some(idx) => join_path(&[&source[..idx], &file]),
         None => file,
@@ -823,6 +914,7 @@ pub fn import_counts(request: ImportRequest) -> Result<ImportData, MynxError> {
         request.duplicate_genes,
         request.rounding,
     );
+    validate_engine_counts(&body, &headers)?;
 
     // Per-sample nonzero gene counts and total library sizes, keyed by sample
     // column name in column order.
@@ -885,21 +977,62 @@ pub fn import_counts(request: ImportRequest) -> Result<ImportData, MynxError> {
             && headers.iter().zip(first_row_raw.iter()).all(|(header, raw)| {
                 raw.trim().trim_start_matches('\u{feff}') == header.as_str()
             });
-        let fast_path = format == "csv"
+        let fast_path = ext == ".csv"
+            && format == "csv"
             && applied == MatrixFormat::CountsMatrix
             && warnings.is_empty()
             && headers_match
+            && body.len() + 1 == rows.len()
             && !transformed;
         if fast_path {
             data_file = Some(path.to_string());
         } else {
-            let target = normalized_csv_path(path);
             let text = to_csv_text(&headers, &body);
-            fs::write(&target, text.as_bytes()).map_err(|error| {
-                MynxError::io(format!("无法写入规范化 CSV {}: {}", target, error))
-            })?;
-            data_file = Some(target);
-            converted = true;
+            static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+            let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let base_target = normalized_csv_path(path, text.as_bytes());
+            let existing = fs::read(&base_target).ok();
+            let target = if existing.as_deref() == Some(text.as_bytes()) {
+                base_target
+            } else if existing.is_some() || std::path::Path::new(&base_target).exists() {
+                let stem = base_target
+                    .strip_suffix(".normalized.csv")
+                    .unwrap_or(&base_target);
+                format!("{stem}.repair-{}-{sequence}.normalized.csv", std::process::id())
+            } else {
+                base_target
+            };
+            if fs::read(&target).ok().as_deref() == Some(text.as_bytes()) {
+                data_file = Some(target);
+                converted = true;
+            } else {
+                let temp = format!("{target}.{}.{}.tmp", std::process::id(), sequence);
+                fs::write(&temp, text.as_bytes()).map_err(|error| {
+                    MynxError::io(format!("无法写入规范化 CSV {}: {}", temp, error))
+                })?;
+                match fs::rename(&temp, &target) {
+                    Ok(()) => {}
+                    Err(_error) if std::path::Path::new(&target).is_file() => {
+                        if fs::read(&target).ok().as_deref() != Some(text.as_bytes()) {
+                            let _ = fs::remove_file(&temp);
+                            return Err(MynxError::io(format!(
+                                "规范化 CSV {} 已被并发修改，拒绝使用不匹配的数据",
+                                target
+                            )));
+                        }
+                        let _ = fs::remove_file(&temp);
+                    }
+                    Err(error) => {
+                        let _ = fs::remove_file(&temp);
+                        return Err(MynxError::io(format!(
+                            "无法提交规范化 CSV {}: {}",
+                            target, error
+                        )));
+                    }
+                }
+                data_file = Some(target);
+                converted = true;
+            }
         }
     }
 
@@ -992,6 +1125,34 @@ mod tests {
     }
 
     #[test]
+    fn detect_delimiter_ignores_quoted_commas_in_tsv() {
+        let text = "gene\tS1\tS2\ng1\t\"a,b,c,d,e\"\t7\n";
+        let delimiter = detect_delimiter(text);
+        assert_eq!(delimiter, '\t');
+        let parsed = parse_delimited(text, delimiter);
+        assert_eq!(parsed[1], vec!["g1", "a,b,c,d,e", "7"]);
+    }
+
+    #[test]
+    fn detect_delimiter_ignores_quoted_tabs_in_csv() {
+        let text = "gene,S1,S2\ng1,\"a\tb\tc\td\te\",7\n";
+        let delimiter = detect_delimiter(text);
+        assert_eq!(delimiter, ',');
+        let parsed = parse_delimited(text, delimiter);
+        assert_eq!(parsed[1], vec!["g1", "a\tb\tc\td\te", "7"]);
+    }
+
+    #[test]
+    fn rejects_rows_with_more_fields_than_header() {
+        let data = rows(&[&["gene", "S1"], &["g1", "1", "999"]]);
+        let error = normalize_count_matrix(&data, MatrixFormat::CountsMatrix, true, 1)
+            .expect_err("extra fields must not be silently discarded");
+        assert!(error.message.contains("第 2 行"), "{}", error.message);
+        assert!(error.message.contains("3 个字段"), "{}", error.message);
+        assert!(error.message.contains("表头的 2 列"), "{}", error.message);
+    }
+
+    #[test]
     fn featurecounts_drops_annotation_columns() {
         let data = rows(&[
             &["Geneid", "Chr", "Start", "End", "Strand", "Length", "G1", "G2", "extra"],
@@ -1058,6 +1219,52 @@ mod tests {
     }
 
     #[test]
+    fn rejects_missing_nonnumeric_and_negative_counts_before_duplicate_merge() {
+        for value in ["", "NA", "oops", "NaN", "-2"] {
+            let data = rows(&[
+                &["gene", "S1", "S2"],
+                &["g1", value, "2"],
+                &["g1", "5", "3"],
+            ]);
+            assert!(
+                normalize_count_matrix(&data, MatrixFormat::CountsMatrix, true, 1).is_err(),
+                "invalid cell {value:?} must fail before duplicate genes can mask it"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_empty_sample_names_and_zero_library_samples() {
+        let empty_name = rows(&[
+            &["gene", "", "S2"],
+            &["g1", "1", "2"],
+        ]);
+        assert!(normalize_count_matrix(&empty_name, MatrixFormat::CountsMatrix, true, 1).is_err());
+
+        let zero_library = rows(&[
+            &["gene", "S1", "S2"],
+            &["g1", "0", "2"],
+            &["g2", "0", "3"],
+        ]);
+        let normalized = normalize_count_matrix(&zero_library, MatrixFormat::CountsMatrix, true, 1)
+            .expect("zero-library data remains available for review");
+        assert!(normalized.warnings.iter().any(|warning| warning.contains("总计数为 0")));
+    }
+
+    #[test]
+    fn rejects_finite_counts_whose_library_sum_overflows() {
+        let data = rows(&[
+            &["gene", "S1", "S2"],
+            &["g1", "1e308", "2"],
+            &["g2", "1e308", "3"],
+        ]);
+        let error = normalize_count_matrix(&data, MatrixFormat::CountsMatrix, true, 1)
+            .expect_err("overflowing library sizes must not reach the import preview");
+        assert!(error.message.contains("S1"), "{}", error.message);
+        assert!(error.message.contains("超出可表示范围"), "{}", error.message);
+    }
+
+    #[test]
     fn fractional_data_warns_tpm() {
         let mut data = vec![vec!["gene".to_string(), "S1".to_string()]];
         for index in 0..100 {
@@ -1070,6 +1277,25 @@ mod tests {
             normalize_count_matrix(&data, MatrixFormat::CountsMatrix, true, 1)
                 .expect("normalize");
         assert!(normalized.warnings.iter().any(|warning| warning.contains("TPM")));
+    }
+
+    #[test]
+    fn small_fractional_targeted_panels_still_require_count_type_review() {
+        let data = rows(&[
+            &["gene", "S1", "S2"],
+            &["g1", "1.25", "2"],
+            &["g2", "3", "4.5"],
+        ]);
+        let normalized = normalize_count_matrix(&data, MatrixFormat::CountsMatrix, true, 1)
+            .expect("normalize small panel");
+        assert!(normalized
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("小数 Counts")));
+        assert!(!normalized
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("大量非整数值")));
     }
 
     #[test]
@@ -1288,6 +1514,23 @@ mod tests {
         assert_eq!(body[1][0], "g1");
     }
 
+    #[test]
+    fn duplicate_gene_sum_over_r_integer_limit_is_rejected() {
+        let dir = temp_dir("integer_overflow");
+        let path = dir.join("counts.csv");
+        fs::write(
+            &path,
+            "gene,S1,S2\ng1,1500000000,2\ng1,1500000000,3\n",
+        )
+        .expect("fixture");
+
+        let error = import_counts(request(path.to_str().expect("utf8"))).unwrap_err();
+        assert!(error.to_string().contains("R 支持的上限 2,147,483,647"));
+        assert!(error.to_string().contains("g1"));
+        assert!(error.to_string().contains("S1"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
     // ── import_counts end to end ────────────────────────────────────────────
 
     #[test]
@@ -1314,6 +1557,19 @@ mod tests {
     }
 
     #[test]
+    fn import_counts_rejects_duplicate_sample_headers() {
+        let dir = temp_dir("duplicate_samples");
+        let path = dir.join("counts.csv");
+        fs::write(&path, "gene_id,S1,S1\ng1,1,2\ng2,3,4\n").expect("fixture");
+
+        let error = import_counts(request(path.to_str().expect("utf8")))
+            .expect_err("duplicate samples must be rejected");
+        assert!(error.to_string().contains("样本列名重复"));
+        assert!(error.to_string().contains("S1"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn import_counts_writes_normalized_csv_when_needed() {
         let dir = temp_dir("write");
         let path = dir.join("raw.tsv");
@@ -1322,11 +1578,46 @@ mod tests {
         let data = import_counts(request(path.to_str().expect("utf8"))).expect("import");
         assert_eq!(data.format.as_deref(), Some("tsv"));
         assert!(data.converted);
-        let expected = dir.join("raw.normalized.csv");
-        assert_eq!(data.data_file.as_deref(), Some(expected.to_str().expect("utf8")));
-        let text = fs::read_to_string(&expected).expect("csv cache");
+        let expected = data.data_file.as_deref().expect("normalized file");
+        assert!(expected.contains("raw."));
+        assert!(expected.ends_with(".normalized.csv"));
+        let text = fs::read_to_string(expected).expect("csv cache");
         assert!(text.starts_with("gene_id,S1,S2\r\n"), "{text:?}");
         assert!(text.contains("g1,1,2\r\n"), "{text:?}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn normalized_cache_paths_do_not_collide_for_sources_with_same_stem() {
+        let dir = temp_dir("cache_collision");
+        let tsv = dir.join("study.tsv");
+        let txt = dir.join("study.txt");
+        fs::write(&tsv, "gene_id\tS1\ng1\t1\ng2\t2\n").expect("tsv fixture");
+        fs::write(&txt, "gene_id\tS1\ng1\t9\ng2\t8\n").expect("txt fixture");
+
+        let first = import_counts(request(tsv.to_str().expect("utf8"))).expect("first import");
+        let second = import_counts(request(txt.to_str().expect("utf8"))).expect("second import");
+        let first_path = first.data_file.expect("first normalized path");
+        let second_path = second.data_file.expect("second normalized path");
+        assert_ne!(first_path, second_path);
+        assert!(fs::read_to_string(first_path).unwrap().contains("g1,1"));
+        assert!(fs::read_to_string(second_path).unwrap().contains("g1,9"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn corrupt_existing_normalized_cache_is_never_reused() {
+        let dir = temp_dir("corrupt_cache");
+        let source = dir.join("raw.tsv");
+        fs::write(&source, "gene_id\tS1\ng1\t5\ng2\t6\n").expect("fixture");
+        let first = import_counts(request(source.to_str().expect("utf8"))).expect("first import");
+        let first_path = first.data_file.expect("normalized path");
+        fs::write(&first_path, "gene_id,S1\ng1,999\n").expect("corrupt cache");
+
+        let second = import_counts(request(source.to_str().expect("utf8"))).expect("second import");
+        let second_path = second.data_file.expect("repaired normalized path");
+        assert_ne!(first_path, second_path);
+        assert!(fs::read_to_string(second_path).unwrap().contains("g1,5"));
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -1404,10 +1695,10 @@ mod tests {
         assert_eq!(first.get("S1").and_then(Value::as_i64), Some(4)); // 1.5 + 2.5, rounded
         // merging changed rows → normalized CSV written next to the source
         assert!(data.converted);
-        assert_eq!(
-            data.data_file.as_deref(),
-            Some(dir.join("counts.normalized.csv").to_str().expect("utf8"))
-        );
+        let normalized = data.data_file.as_deref().expect("normalized file");
+        assert!(normalized.contains("counts."));
+        assert!(normalized.ends_with(".normalized.csv"));
+        assert!(std::path::Path::new(normalized).is_file());
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -1458,13 +1749,13 @@ mod tests {
     fn import_counts_explicit_gene_col_override() {
         let dir = temp_dir("genecol");
         let path = dir.join("counts.csv");
-        fs::write(&path, "sample_id,gene_id,S1\ns1,gA,5\ns2,gB,7\n").expect("fixture");
+        fs::write(&path, "S0,gene_id,S1\n5,gA,5\n7,gB,7\n").expect("fixture");
 
         let mut req = request(path.to_str().expect("utf8"));
         req.gene_col = 2; // 1-based: second column carries the gene names
         let data = import_counts(req).expect("import");
         assert_eq!(data.gene_col, "gene_id");
-        assert_eq!(data.sample_cols, vec!["sample_id", "S1"]);
+        assert_eq!(data.sample_cols, vec!["S0", "S1"]);
         assert_eq!(data.total_genes, 2);
 
         // out-of-range gene_col → validation error
@@ -1472,6 +1763,30 @@ mod tests {
         req.gene_col = 9;
         let error = import_counts(req).expect_err("must fail");
         assert!(error.message.contains("gene_col"), "{}", error.message);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn import_counts_disables_fast_path_for_comma_txt_and_htseq_csv() {
+        let dir = temp_dir("fast_path_guards");
+
+        let txt_path = dir.join("comma_counts.txt");
+        fs::write(&txt_path, "gene,S1,S2\nG1,10,20\nG2,30,40\n").expect("write txt");
+        let mut req_txt = request(txt_path.to_str().expect("utf8"));
+        req_txt.write_normalized_csv = true;
+        let data_txt = import_counts(req_txt).expect("import txt");
+        assert!(data_txt.converted, "comma-delimited .txt must not reuse source via fast_path");
+        assert_ne!(data_txt.data_file.as_deref(), txt_path.to_str());
+
+        let htseq_csv = dir.join("htseq_counts.csv");
+        fs::write(&htseq_csv, "gene,S1,S2\nG1,10,20\n__no_feature,500,600\nG2,30,40\n").expect("write htseq csv");
+        let mut req_htseq = request(htseq_csv.to_str().expect("utf8"));
+        req_htseq.write_normalized_csv = true;
+        let data_htseq = import_counts(req_htseq).expect("import htseq csv");
+        assert!(data_htseq.converted, "CSV with stripped HTSeq summary rows must write normalized CSV");
+        assert_eq!(data_htseq.total_genes, 2);
+        assert_ne!(data_htseq.data_file.as_deref(), htseq_csv.to_str());
+
         fs::remove_dir_all(&dir).ok();
     }
 }

@@ -9,10 +9,12 @@ import {
   autoComparisonName,
   baseName,
   buildMethodsMarkdown,
+  buildReproducibleRScript,
   buildSampleSheetCsv,
   cleanGeneClusters,
   cleanGeneList,
   detectBatchConfounding,
+  comparisonHasMultipleBatchLevels,
   effectiveComparisonEngine,
   formatFileSize,
   groupResultFigures,
@@ -49,16 +51,32 @@ function configWith(
       drop_empty_gene: true,
       duplicate_genes: "sum",
       rounding: "round",
+      species: "none",
+      convert_gene_ids: false,
+      target_id_type: "symbol",
     },
     groups,
     de: {
       method: "deseq2",
+      modeling_scope: "global",
       padj: 0.05,
       log2fc: 1,
       bcv: 0.4,
       shrink: "none",
       use_batch: true,
-      filter: { method: "filterByExpr", min_count: 10, min_total_count: 15, min_samples: 2 },
+      p_adjust_method: "BH",
+      fit_type: "parametric",
+      independent_filtering: true,
+      cooks_cutoff: true,
+      norm_method: "TMM",
+      lfc_threshold_test: false,
+      filter: {
+        method: "filterByExpr",
+        min_count: 10,
+        min_total_count: 15,
+        min_cpm: 0.5,
+        min_samples: 2,
+      },
     },
     comparisons,
     heatmap: {
@@ -71,19 +89,36 @@ function configWith(
       gene_group_palette: "Dark2",
       cluster_rows: true,
       cluster_columns: false,
+      show_row_dend: false,
+      show_column_dend: false,
+      border: false,
+      cell_border_color: null,
+      show_cell_values: false,
+      column_split_by_group: false,
+      row_gap_mm: 1,
+      column_gap_mm: 1,
+      legend_pos: "right",
+      legend_title: null,
       row_distance: "pearson",
       column_distance: "euclidean",
       cluster_method: "ward.D2",
       column_names_rot: 0,
       column_names_side: "top",
+      row_names_side: "right",
       group_bar_height: 1,
       cluster_bar_width: 5,
       cluster_bar_side: "left",
       row_title_rot: 0,
       show_row_names: null,
       show_row_title: true,
+      cluster_label_on_bar: true,
       row_names_italic: true,
+      row_names_bold: false,
+      row_names_size: null,
       show_column_names: true,
+      column_names_bold: false,
+      column_names_italic: false,
+      column_names_size: null,
       show_annotation_name: false,
       group_legend_title: "",
       show_title: false,
@@ -91,6 +126,9 @@ function configWith(
       font_size: 9,
       marker_font_size: 8,
       max_cluster_rows: 5000,
+      width: null,
+      height: null,
+      row_mm: null,
       use_raster: null,
       raster_quality: 1,
       formats: ["png"],
@@ -106,9 +144,14 @@ function configWith(
       max_genes: 2000,
       marker_genes: [],
       marker_add_missing: true,
+      samples: null,
       n_clusters: 3,
+      legend_pos: null,
+      cluster_bar_side: null,
       sample_correlation: true,
+      correlation_method: "pearson",
       correlation_palette: "YlOrRd",
+      correlation_show_numbers: false,
       correlation_show_annotation_name: false,
     },
     selected_heatmaps: [],
@@ -117,6 +160,18 @@ function configWith(
       dpi: 300,
       font_family: "Arial",
       base_size: 7,
+      plot_theme: "bw",
+      show_grid: "major",
+      title_size: null,
+      title_bold: true,
+      title_italic: false,
+      axis_title_size: null,
+      axis_title_bold: false,
+      axis_title_italic: false,
+      axis_text_size: null,
+      axis_text_bold: false,
+      axis_text_italic: false,
+      legend_text_size: null,
       group_palette: "npg",
       plot_pad_mm: 2,
       label_halo: true,
@@ -127,7 +182,21 @@ function configWith(
         comparisons: null,
         label_top: 10,
         label_genes: null,
+        label_mode: null,
+        label_size: null,
+        label_italic: true,
+        label_boxed: false,
+        highlight_custom_genes: false,
+        y_metric: "padj",
         point_size: 0.5,
+        point_alpha: 0.7,
+        up_color: null,
+        down_color: null,
+        ns_color: null,
+        show_threshold_lines: true,
+        square_panel: true,
+        xlim: null,
+        ylim: null,
         width_mm: 78,
         height_mm: 70,
         legend_pos: "right",
@@ -143,6 +212,7 @@ function configWith(
         deg_summary: true,
         deg_dotplot: true,
         gene_expression: true,
+        gene_expr_style: "box_jitter",
         upset: true,
         deg_matrix: true,
         pca_scree: true,
@@ -306,11 +376,33 @@ describe("scientific design & gallery helpers", () => {
   it("detects batch x group confounding vs balanced designs", () => {
     const confoundedCfg = configWith({ WT: ["w1", "w2"], KO: ["k1", "k2"] }, []);
     confoundedCfg.batch = { B1: ["w1", "w2"], B2: ["k1", "k2"] };
-    expect(detectBatchConfounding(confoundedCfg).confounded).toBe(true);
+    const confounded = detectBatchConfounding(confoundedCfg);
+    expect(confounded.confounded).toBe(true);
+    expect(confounded.noResidualDf).toBe(false);
 
     const balancedCfg = configWith({ WT: ["w1", "w2"], KO: ["k1", "k2"] }, []);
     balancedCfg.batch = { B1: ["w1", "k1"], B2: ["w2", "k2"] };
-    expect(detectBatchConfounding(balancedCfg).confounded).toBe(false);
+    const balanced = detectBatchConfounding(balancedCfg);
+    expect(balanced.confounded).toBe(false);
+    expect(balanced.noResidualDf).toBe(false);
+    expect(balanced.residualDf).toBe(1);
+  });
+
+  it("distinguishes a saturated full-rank batch model from confounding", () => {
+    const cfg = configWith(
+      { WT: ["w1", "w2"], KO: ["k1", "k2"] },
+      [{ name: "KO_vs_WT", case: "KO", control: "WT", mode: "auto" }],
+    );
+    cfg.batch = {
+      B1: ["w1"],
+      B2: ["w2", "k1"],
+      B3: ["k2"],
+    };
+
+    const report = detectBatchConfounding(cfg);
+    expect(report.confounded).toBe(false);
+    expect(report.noResidualDf).toBe(true);
+    expect(report.residualDf).toBe(0);
   });
 
   it("resolves per-comparison effective engine accurately for mixed replication", () => {
@@ -322,6 +414,27 @@ describe("scientific design & gallery helpers", () => {
     const noRep = effectiveComparisonEngine({ name: "c2", case: "Single", control: "WT", mode: "auto" }, cfg);
     expect(noRep.path).toBe("noreplicate");
     expect(noRep.exploratory).toBe(true);
+
+    const forcedReplicate = effectiveComparisonEngine(
+      { name: "forced", case: "Single", control: "WT", mode: "replicate" },
+      cfg,
+    );
+    expect(forcedReplicate.path).toBe("invalid");
+  });
+
+  it("detects fixed-BCV batch conflicts only for multiple batches in the comparison", () => {
+    const cfg = configWith(
+      { WT: ["w1", "w2"], KO: ["k1"] },
+      [{ name: "KO_vs_WT", case: "KO", control: "WT", mode: "auto" }],
+    );
+    cfg.batch = { B1: ["w1", "w2", "k1"] };
+    expect(comparisonHasMultipleBatchLevels(cfg.comparisons[0], cfg)).toBe(false);
+
+    cfg.batch = { B1: ["w1", "w2"], B2: ["k1"] };
+    expect(comparisonHasMultipleBatchLevels(cfg.comparisons[0], cfg)).toBe(true);
+
+    cfg.batch = { B1: ["w1", "w2"], B2: ["k1", "other_unassigned"] };
+    expect(comparisonHasMultipleBatchLevels(cfg.comparisons[0], cfg)).toBe(true);
   });
 
   it("classifies replication regimes cleanly across none, all_replicate, all_noreplicate, and mixed", () => {
@@ -380,6 +493,31 @@ describe("scientific design & gallery helpers", () => {
     expect(parsed.sampleLabels).toEqual({ Ctrl_1: "Control A" });
   });
 
+  it("round-trips quoted commas, quotes, and newlines in sample metadata", () => {
+    const parsed = parseSampleSheetCsv(
+      'sample,group,batch,label\r\nS1,"Treatment, high",B1,"Control ""A"""\r\nS2,"Multi\nline",B1,Second\r\n',
+      ["S1", "S2"],
+    );
+    expect(parsed.groups).toEqual({ "Treatment, high": ["S1"], "Multi\nline": ["S2"] });
+    expect(parsed.sampleLabels).toEqual({ S1: 'Control "A"', S2: "Second" });
+    expect(parsed.parseError).toBeNull();
+    expect(parsed.conflicts).toEqual([]);
+  });
+
+  it("reports conflicting group and batch assignments and malformed quoting", () => {
+    const conflicts = parseSampleSheetCsv(
+      "sample,group,batch\nS1,Control,B1\nS1,Treatment,B2\n",
+      ["S1"],
+    );
+    expect(conflicts.conflicts).toEqual(["S1: Control / Treatment", "S1: B1 / B2"]);
+    expect(parseSampleSheetCsv('sample,group\nS1,"Control\n', ["S1"]).parseError).toBeTruthy();
+  });
+
+  it("reads quoted CSV fields when delimiter text appears in the header", () => {
+    const parsed = parseSampleSheetCsv('"sample,name",group\nS1,Control\n', ["S1"]);
+    expect(parsed.groups).toEqual({ Control: ["S1"] });
+  });
+
   it("collapses multi-format result files and includes shrink packages dynamically", () => {
     const grouped = groupResultFigures([
       { v: 1, name: "volcano_A.png", subdir: "plots", size: 100, mtimeMs: 1 },
@@ -393,6 +531,25 @@ describe("scientific design & gallery helpers", () => {
     cfg.de.shrink = "apeglm";
     expect(requiredPackagesForConfig(cfg)).toContain("apeglm");
     expect(buildMethodsMarkdown(cfg, [])).toContain("DESeq2 Wald test with apeglm LFC shrinkage");
+  });
+
+  it("reports each comparison's own significance thresholds in Methods export", () => {
+    const cfg = configWith({ A: ["a1", "a2"], B: ["b1", "b2"] }, []);
+    const summary = [
+      { v: 1 as const, comparison: "A_vs_B", case: "A", control: "B", nCase: 2, nControl: 2, path: "replicate", method: "DESeq2", genesTested: 100, padjCutoff: 0.01, log2fcCutoff: 1, up: 3, down: 2 },
+      { v: 1 as const, comparison: "B_vs_A", case: "B", control: "A", nCase: 2, nControl: 2, path: "replicate", method: "DESeq2", genesTested: 100, padjCutoff: 0.1, log2fcCutoff: 0.5, up: 4, down: 1 },
+    ];
+    const markdown = buildMethodsMarkdown(cfg, summary);
+    expect(markdown).toContain("adjusted P < 0.01; absolute log2FC ≥ 1");
+    expect(markdown).toContain("adjusted P < 0.1; absolute log2FC ≥ 0.5");
+  });
+
+  it("embeds the archived R engine in reproducibility exports", () => {
+    const cfg = configWith({ A: ["a1", "a2"], B: ["b1", "b2"] }, []);
+    const script = buildReproducibleRScript(cfg, null, null, 'message("archived engine")\n');
+    expect(script).toContain('engine_code <- c(');
+    expect(script).toContain('"message(\\"archived engine\\")"');
+    expect(script).not.toContain("MYNX_RNASEQ_ENGINE");
   });
 
   it("previews batch display renames (replace, by_group, affix) and parses Excel paste columns", () => {

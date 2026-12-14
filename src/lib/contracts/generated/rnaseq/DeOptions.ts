@@ -3,4 +3,4 @@ import type { DeFilter } from "./DeFilter.js";
 import type { DeMethod } from "./DeMethod.js";
 import type { ShrinkMethod } from "./ShrinkMethod.js";
 
-export type DeOptions = { method: DeMethod, padj: number, log2fc: number, bcv: number, shrink: ShrinkMethod, use_batch: boolean, filter: DeFilter, };
+export type DeOptions = { method: DeMethod, modeling_scope: string, padj: number, log2fc: number, bcv: number, shrink: ShrinkMethod, use_batch: boolean, p_adjust_method: string, fit_type: string, independent_filtering: boolean, cooks_cutoff: boolean, norm_method: string, lfc_threshold_test: boolean, filter: DeFilter, };

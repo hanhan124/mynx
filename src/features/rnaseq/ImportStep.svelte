@@ -7,7 +7,6 @@
   import IconFolderPlus from "@tabler/icons-svelte/icons/folder-plus";
   import IconGripVertical from "@tabler/icons-svelte/icons/grip-vertical";
   import IconLayersIntersect from "@tabler/icons-svelte/icons/layers-intersect";
-  import IconLayoutKanban from "@tabler/icons-svelte/icons/layout-kanban";
   import IconPencil from "@tabler/icons-svelte/icons/pencil";
   import IconPlus from "@tabler/icons-svelte/icons/plus";
   import IconRefresh from "@tabler/icons-svelte/icons/refresh";
@@ -32,6 +31,7 @@
   import { confirmDialog, pickOpenFile } from "./client.js";
   import {
     GROUP_COLORS,
+    IDEP_SPECIES,
     MATRIX_FORMATS,
     baseName,
     formatReadCount,
@@ -47,10 +47,12 @@
     appliedFormatLabel,
     applyAutoGroups,
     applySampleLabels,
-    assignSample,
+    canGoStep,
+    countRoundingAcknowledgementRequired,
     batchAssignBatch,
     batchAssignSamples,
     batchUnassignSamples,
+    clearAllGroups,
     clearSampleLabels,
     comparisonsUsingGroup,
     createGroupWithSamples,
@@ -69,7 +71,7 @@
     reorderGroup,
     reorderSampleInGroup,
     rnaseq,
-    setSampleBatch,
+    SupersededImportError,
     unassignSample,
     updateConfig,
   } from "./state.svelte";
@@ -84,6 +86,7 @@
   const data = $derived(rnaseq.importData);
   const samples = $derived(allSamples());
   const warnings = $derived(importWarnings());
+  const roundingAcknowledgementRequired = $derived(countRoundingAcknowledgementRequired());
   const importing = $derived(rnaseq.importPhase === "running");
   const groupNames = $derived(Object.keys(cfg.groups));
   const batchNames = $derived(Object.keys(cfg.batch));
@@ -91,7 +94,7 @@
   const regimeInfo = $derived(replicationRegimeOf(cfg));
   const showBatchUi = $derived(regimeInfo.showReplicateControls || batchNames.length > 0);
   const assignedCount = $derived(Object.values(cfg.groups).flat().length);
-  const hasData = $derived(Boolean(data || cfg.data_file));
+  const hasData = $derived(canGoStep("design"));
   const nonEmptyGroupCount = $derived(
     Object.values(cfg.groups).filter((list) => (list?.length ?? 0) > 0).length,
   );
@@ -109,13 +112,12 @@
     label: string;
   }
 
-  let sampleView = $state<"board" | "table">("board");
   let selectedRows = $state<string[]>([]);
+  let observedImportData = rnaseq.importData;
   let lastClickedIdx = $state<number | null>(null);
   let sampleQuery = $state("");
   let statusFilter = $state<"all" | "unassigned" | "assigned">("all");
   let quickNewGroupName = $state("");
-  let barNewGroupName = $state("");
   let addingBoardGroup = $state(false);
   let boardNewGroupVal = $state("");
   let ptrDrag = $state<ActivePointerDrag | null>(null);
@@ -127,6 +129,16 @@
   let editingBoardSample = $state<string | null>(null);
   let editingBoardSampleVal = $state("");
   let cleaningDirty = $state(false);
+
+  $effect(() => {
+    const currentData = rnaseq.importData;
+    if (currentData === observedImportData) return;
+    observedImportData = currentData;
+    selectedRows = [];
+    sampleQuery = "";
+    statusFilter = "all";
+    cleaningDirty = false;
+  });
   let suppressNextClick = false;
 
   const dragKind = $derived(ptrDrag?.active ? ptrDrag.kind : null);
@@ -177,7 +189,6 @@
     return out;
   });
 
-  // Filtered samples for both table & search-select workflows
   const visibleSamples = $derived.by(() => {
     const q = sampleQuery.trim().toLowerCase();
     return samples.filter((s) => {
@@ -194,14 +205,12 @@
     });
   });
 
-  const visiblePool = $derived.by(() => {
-    const q = sampleQuery.trim().toLowerCase();
-    if (!q) return pool;
-    return pool.filter((s) => {
-      const lbl = (cfg.sample_labels[s] ?? "").toLowerCase();
-      return s.toLowerCase().includes(q) || lbl.includes(q);
-    });
-  });
+  const visibleSet = $derived(new SvelteSet(visibleSamples));
+  const visiblePool = $derived(pool.filter((sample) => visibleSet.has(sample)));
+  const boardOrder = $derived([
+    ...visiblePool,
+    ...Object.values(cfg.groups).flat().filter((sample) => visibleSet.has(sample)),
+  ]);
 
   // Batch rename targets: selected samples if any, else currently visible samples
   const renameTargetSamples = $derived(
@@ -243,10 +252,6 @@
   });
 
   const selectedSet = $derived(new SvelteSet(selectedRows));
-  const allVisibleSelected = $derived(
-    visibleSamples.length > 0 && visibleSamples.every((s) => selectedSet.has(s)),
-  );
-  const labelInputEls: Record<string, HTMLInputElement | null> = {};
 
   function sampleDisplay(sample: string): string {
     return cfg.sample_labels[sample]?.trim() || sample;
@@ -280,7 +285,7 @@
       statusFilter = "all";
       cleaningDirty = false;
     } catch (err) {
-      showImportError(err);
+      if (!(err instanceof SupersededImportError)) showImportError(err);
     }
   }
 
@@ -291,7 +296,7 @@
         await importCounts(rnaseq.importSourcePath, id);
         cleaningDirty = false;
       } catch (err) {
-        showImportError(err);
+        if (!(err instanceof SupersededImportError)) showImportError(err);
       }
     }
   }
@@ -303,7 +308,7 @@
       cleaningDirty = false;
       pushToast("success", t("rnaseq.cleaningReapplied"));
     } catch (err) {
-      showImportError(err);
+      if (!(err instanceof SupersededImportError)) showImportError(err);
     }
   }
 
@@ -312,16 +317,6 @@
       if (value && value.trim() !== sample) draft.sample_labels[sample] = value;
       else delete draft.sample_labels[sample];
     });
-  }
-
-  function setSampleGroup(sample: string, targetGroup: string): void {
-    if (!targetGroup) {
-      unassignSample(sample);
-    } else if (targetGroup === "__new_self__") {
-      createIndividualGroups([sample]);
-    } else {
-      assignSample(sample, targetGroup);
-    }
   }
 
   function toggleSampleSelection(
@@ -345,17 +340,6 @@
       selectedRows = [...selectedRows, sample];
     }
     lastClickedIdx = index;
-  }
-
-  function toggleAllVisible(): void {
-    if (allVisibleSelected) {
-      const vis = new SvelteSet(visibleSamples);
-      selectedRows = selectedRows.filter((s) => !vis.has(s));
-    } else {
-      const next = new SvelteSet(selectedRows);
-      for (const s of visibleSamples) next.add(s);
-      selectedRows = [...next];
-    }
   }
 
   function selectAllVisibleNow(): void {
@@ -388,17 +372,6 @@
     }
   }
 
-  function quickCreateEmptyGroup(): void {
-    const name = barNewGroupName.trim();
-    if (!name) return;
-    if (name in cfg.groups) {
-      pushToast("error", t("rnaseq.errGroupExists"));
-      return;
-    }
-    createGroupWithSamples(name, []);
-    barNewGroupName = "";
-  }
-
   function quickMakeIndividualGroups(): void {
     if (selectedRows.length === 0) return;
     const count = createIndividualGroups(selectedRows);
@@ -429,40 +402,23 @@
   }
 
   function resetLabelsNow(): void {
-    clearSampleLabels(selectedRows.length > 0 ? selectedRows : undefined);
+    clearSampleLabels(renameTargetSamples);
     pushToast("info", t("rnaseq.labelsResetToast"));
   }
 
-  function handleLabelKeydown(event: KeyboardEvent, idx: number): void {
-    if (event.key === "Enter" || event.key === "ArrowDown") {
-      event.preventDefault();
-      const nextSample = visibleSamples[idx + 1];
-      if (nextSample) {
-        const el = labelInputEls[nextSample];
-        el?.focus();
-        el?.select();
-      }
-    } else if (event.key === "ArrowUp") {
-      event.preventDefault();
-      const prevSample = visibleSamples[idx - 1];
-      if (prevSample) {
-        const el = labelInputEls[prevSample];
-        el?.focus();
-        el?.select();
-      }
-    }
-  }
-
-  function handleLabelPaste(event: ClipboardEvent, startIdx: number): void {
+  function handleLabelPaste(event: ClipboardEvent, sample: string): void {
     const text = event.clipboardData?.getData("text/plain") ?? "";
     if (!text.includes("\n") && !text.includes("\r")) return;
     const lines = parsePastedColumn(text);
     if (lines.length <= 1) return;
     event.preventDefault();
+    const startIdx = boardOrder.indexOf(sample);
+    if (startIdx < 0) return;
+    editingBoardSample = null;
     const updates: Record<string, string> = {};
     let filled = 0;
     for (let i = 0; i < lines.length; i += 1) {
-      const targetSample = visibleSamples[startIdx + i];
+      const targetSample = boardOrder[startIdx + i];
       if (!targetSample) break;
       updates[targetSample] = lines[i];
       filled += 1;
@@ -505,6 +461,19 @@
       setSampleLabel(editingBoardSample, editingBoardSampleVal);
     }
     editingBoardSample = null;
+  }
+
+  async function clearAllGroupsWithConfirm(): Promise<void> {
+    if (groupNames.length === 0) return;
+    const ok = await confirmDialog({
+      title: t("rnaseq.clearGroupsTitle"),
+      message: t("rnaseq.clearGroupsConfirm", { count: groupNames.length }),
+      kind: "warning",
+    });
+    if (!ok) return;
+    clearAllGroups();
+    selectedRows = [];
+    pushToast("info", t("rnaseq.groupsClearedToast"));
   }
 
   async function deleteGroupWithConfirm(name: string): Promise<void> {
@@ -731,18 +700,24 @@
     addingBoardGroup = false;
   }
 
-  function proceedToDesign(): void {
-    if (!hasData) {
-      pushToast("warning", t("rnaseq.nextHintNeedImport"));
-      return;
-    }
-    if (nonEmptyGroupCount < 2) {
-      pushToast("warning", t("rnaseq.nextHintNeedGroups", { count: nonEmptyGroupCount }));
-      return;
-    }
-    goStep("design");
+  function editKey(event: KeyboardEvent, sample: string): void {
+    if (event.isComposing) return;
+    if (event.key === "Escape") editingBoardSample = null;
+    if (!["Enter", "ArrowDown", "ArrowUp"].includes(event.key)) return;
+    event.preventDefault();
+    const target = boardOrder[boardOrder.indexOf(sample) + (event.key === "ArrowUp" ? -1 : 1)];
+    commitEditBoardSample();
+    if (target) startEditBoardSample(target);
   }
 </script>
+
+{#snippet sampleInfo(sample: string)}
+  <span class="w-full break-words text-caption2 text-text-secondary">
+    {#if batchNames.length}{t("rnaseq.colBatch")} {sampleBatchMap[sample] || "—"} · {/if}
+    {t("rnaseq.colTotalReads")} {data?.librarySizes?.[sample]?.toLocaleString() ?? "—"} ·
+    {t("rnaseq.colDetectedGenes")} {data?.nonzeroCounts?.[sample]?.toLocaleString() ?? "—"}
+  </span>
+{/snippet}
 
 <div class="flex flex-col gap-3">
   <!-- ── 1. Matrix Import & Pre-flight QC Card ────────────────────────── -->
@@ -761,6 +736,7 @@
             <button
               type="button"
               role="radio"
+              disabled={importing}
               aria-checked={rnaseq.matrixFormat === fmt.id}
               title={t(fmt.subKey)}
               class="rounded-md px-2 py-0.5 text-footnote transition-colors {rnaseq.matrixFormat ===
@@ -774,7 +750,7 @@
           {/each}
         </div>
         {#if data}
-          <button type="button" class="mynx-btn" onclick={() => void pickFile()}>
+          <button type="button" class="mynx-btn" disabled={importing} onclick={() => void pickFile()}>
             {t("rnaseq.replaceFile")}
           </button>
         {/if}
@@ -956,6 +932,58 @@
               </button>
             </div>
           </div>
+
+          <!-- iDEP Species & Automatic Gene ID Conversion (Ensembl <-> Symbol <-> Entrez) -->
+          <div class="mt-3 grid grid-cols-1 gap-3 border-t border-separator pt-2.5 sm:grid-cols-3">
+            <label class="flex min-w-0 flex-col gap-1">
+              <span class="flex items-center gap-1 text-footnote text-text-secondary">
+                <span>{t("rnaseq.idepSpeciesLabel")}</span>
+                <InfoTip text={t("rnaseq.tipIdepSpecies")} />
+              </span>
+              <select
+                class="mynx-input"
+                value={cfg.input.species}
+                onchange={(e) => {
+                  const sp = e.currentTarget.value;
+                  cfg.input.species = sp;
+                  if (sp !== "none" && data.idTypeGuess && data.idTypeGuess !== "symbol") {
+                    cfg.input.convert_gene_ids = true;
+                  } else if (sp === "none") {
+                    cfg.input.convert_gene_ids = false;
+                  }
+                }}
+              >
+                {#each IDEP_SPECIES as sp (sp.id)}
+                  <option value={sp.id}>{sp.label}</option>
+                {/each}
+              </select>
+            </label>
+            <div class="flex items-end pb-1">
+              <div class="flex items-center gap-2">
+                <Switch
+                  checked={cfg.input.convert_gene_ids}
+                  label={t("rnaseq.convertGeneIds")}
+                  disabled={cfg.input.species === "none"}
+                  onchange={(next) => (cfg.input.convert_gene_ids = next)}
+                />
+                <span class="text-footnote text-text-secondary">{t("rnaseq.convertGeneIds")}</span>
+                <InfoTip text={t("rnaseq.tipConvertGeneIds")} />
+              </div>
+            </div>
+            <label class="flex min-w-0 flex-col gap-1">
+              <span class="text-footnote text-text-secondary">{t("rnaseq.targetIdType")}</span>
+              <select
+                class="mynx-input"
+                disabled={!cfg.input.convert_gene_ids || cfg.input.species === "none"}
+                value={cfg.input.target_id_type}
+                onchange={(e) => (cfg.input.target_id_type = e.currentTarget.value)}
+              >
+                <option value="symbol">Gene Symbol (e.g. TP53)</option>
+                <option value="ensembl">Ensembl ID (e.g. ENSG...)</option>
+                <option value="entrez">Entrez Gene ID</option>
+              </select>
+            </label>
+          </div>
         </details>
 
         {#if warnings.length > 0}
@@ -966,6 +994,12 @@
               </p>
             {/each}
           </div>
+        {/if}
+        {#if roundingAcknowledgementRequired}
+          <label class="flex items-start gap-2 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-callout text-text">
+            <input type="checkbox" class="mt-0.5" bind:checked={rnaseq.countRoundingAcknowledged} />
+            <span>{t("rnaseq.countRoundingAcknowledgement")}</span>
+          </label>
         {/if}
       {/if}
 
@@ -1016,6 +1050,16 @@
             <IconSparkles size={13} stroke={1.75} aria-hidden="true" />
             {t("rnaseq.autoGroupBtn")}
           </button>
+          {#if groupNames.length > 0}
+            <button
+              type="button"
+              class="mynx-btn mynx-btn-danger"
+              onclick={() => void clearAllGroupsWithConfirm()}
+            >
+              <IconTrash size={13} stroke={1.75} aria-hidden="true" />
+              {t("rnaseq.clearGroupsBtn")}
+            </button>
+          {/if}
           <button
             type="button"
             class="mynx-btn {renameOpen ? 'mynx-btn-primary' : ''}"
@@ -1040,147 +1084,12 @@
             <IconDownload size={13} stroke={1.75} aria-hidden="true" />
             {t("rnaseq.exportSampleSheet")}
           </button>
-          <div class="inline-flex rounded-lg border border-border bg-surface-2 p-0.5">
-            <button
-              type="button"
-              class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-footnote transition-colors {sampleView ===
-              'board'
-                ? 'bg-selected font-semibold text-text'
-                : 'text-text-secondary hover:text-text'}"
-              onclick={() => (sampleView = "board")}
-            >
-              <IconLayoutKanban size={12} stroke={1.75} aria-hidden="true" />
-              {t("rnaseq.viewBoard")}
-            </button>
-            <button
-              type="button"
-              class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-footnote transition-colors {sampleView ===
-              'table'
-                ? 'bg-selected font-semibold text-text'
-                : 'text-text-secondary hover:text-text'}"
-              onclick={() => (sampleView = "table")}
-            >
-              <IconTable size={12} stroke={1.75} aria-hidden="true" />
-              {t("rnaseq.viewTable")}
-            </button>
-          </div>
         </div>
       </div>
 
-      <!-- Compact contextual bar (clean in Board view, full Group-Order strip in Table view) -->
       <div class="flex flex-col gap-2 border-b border-separator bg-surface-2/35 px-3 py-2">
-        {#if sampleView === "table" || showBatchUi}
+        {#if showBatchUi}
           <div class="flex flex-wrap items-center gap-1.5">
-            {#if sampleView === "table"}
-              <span class="text-footnote font-medium text-text-secondary">
-                {t("rnaseq.groupOrderLabel")}:
-              </span>
-              {#each groupNames as name, idx (name)}
-                {@const count = cfg.groups[name]?.length ?? 0}
-                <div
-                  data-drop-group={name}
-                  onpointerdown={(e) => startGroupPointerDrag(e, name)}
-                  role="listitem"
-                  class="inline-flex cursor-grab select-none items-center gap-1 rounded-full border bg-surface px-2 py-0.5 text-footnote transition-colors {groupDropHint?.name ===
-                  name
-                    ? 'border-accent bg-accent/10'
-                    : 'border-border'}"
-                >
-                  <IconGripVertical
-                    size={11}
-                    stroke={1.75}
-                    class="text-text-tertiary"
-                    aria-hidden="true"
-                  />
-                  <span
-                    class="h-2 w-2 shrink-0 rounded-full"
-                    style={`background-color: ${groupDotColor(name)}`}
-                    aria-hidden="true"
-                  ></span>
-                  {#if editingGroup === name}
-                    <input
-                      type="text"
-                      class="mynx-input h-5 w-28 px-1.5 text-footnote"
-                      bind:value={editingGroupVal}
-                      use:focusSelect
-                      onblur={commitRenameGroup}
-                      onkeydown={(e) => {
-                        if (e.key === "Enter") commitRenameGroup();
-                        if (e.key === "Escape") editingGroup = null;
-                      }}
-                    />
-                  {:else}
-                    <button
-                      type="button"
-                      class="font-medium hover:text-accent"
-                      title={t("rnaseq.clickRenameGroup")}
-                      ondblclick={() => startRenameGroup(name)}
-                      onclick={() => startRenameGroup(name)}
-                    >
-                      {name}
-                    </button>
-                  {/if}
-                  <span class="mynx-num text-caption2 text-text-secondary">({count})</span>
-                  <button
-                    type="button"
-                    data-no-drag
-                    class="text-text-secondary hover:text-text disabled:opacity-30"
-                    aria-label={t("rnaseq.moveGroupLeft")}
-                    disabled={idx === 0}
-                    onclick={() => moveGroupOrder(name, -1)}
-                  >
-                    <IconArrowLeft size={11} stroke={1.75} aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    data-no-drag
-                    class="text-text-secondary hover:text-text disabled:opacity-30"
-                    aria-label={t("rnaseq.moveGroupRight")}
-                    disabled={idx === groupNames.length - 1}
-                    onclick={() => moveGroupOrder(name, 1)}
-                  >
-                    <IconArrowRight size={11} stroke={1.75} aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    data-no-drag
-                    class="text-text-secondary hover:text-danger"
-                    aria-label={t("rnaseq.deleteGroup")}
-                    onclick={() => void deleteGroupWithConfirm(name)}
-                  >
-                    <IconX size={11} stroke={2} aria-hidden="true" />
-                  </button>
-                </div>
-              {/each}
-
-              <!-- Direct named group creation (type + Enter) -->
-              <div class="inline-flex items-center gap-1">
-                <input
-                  type="text"
-                  class="mynx-input h-6 w-32 px-2 text-footnote"
-                  bind:value={barNewGroupName}
-                  placeholder={t("rnaseq.newGroupPlaceholder")}
-                  aria-label={t("rnaseq.newGroupPlaceholder")}
-                  onkeydown={(e) => {
-                    if (e.key === "Enter") quickCreateEmptyGroup();
-                  }}
-                />
-                <button
-                  type="button"
-                  class="mynx-btn h-6 px-2 text-footnote"
-                  disabled={!barNewGroupName.trim()}
-                  onclick={quickCreateEmptyGroup}
-                >
-                  <IconPlus size={12} stroke={1.75} aria-hidden="true" />
-                  {t("rnaseq.addGroup")}
-                </button>
-              </div>
-            {/if}
-
-            {#if showBatchUi}
-              {#if sampleView === "table"}
-                <span class="mx-1 h-4 w-px bg-separator" aria-hidden="true"></span>
-              {/if}
               <span class="text-footnote font-medium text-text-secondary">{t("rnaseq.batch")}:</span>
               {#each batchNames as bname (bname)}
                 <div class="inline-flex items-center gap-1 rounded-full border border-border bg-surface px-2 py-0.5 text-footnote">
@@ -1208,11 +1117,10 @@
                 <IconPlus size={12} stroke={1.75} aria-hidden="true" />
                 {t("rnaseq.addBatch")}
               </button>
-            {/if}
           </div>
         {/if}
 
-        <!-- Search + status filter + 1-click select-visible bar -->
+        <!-- Search and selection controls -->
         <div class="flex flex-wrap items-center gap-2">
           <div class="relative flex min-w-[200px] max-w-xs flex-1 items-center">
             <IconSearch
@@ -1240,7 +1148,6 @@
             {/if}
           </div>
 
-          {#if sampleView === "table"}
             <div class="inline-flex rounded-lg border border-border bg-surface p-0.5 text-footnote">
               <button
                 type="button"
@@ -1270,9 +1177,8 @@
                 {t("rnaseq.filterAssigned")} ({assignedCount})
               </button>
             </div>
-          {/if}
 
-          {#if (sampleQuery.trim() || (sampleView === "table" && statusFilter !== "all")) && visibleSamples.length > 0}
+          {#if visibleSamples.length > 0}
             <button
               type="button"
               class="mynx-btn h-7 px-2.5 text-footnote"
@@ -1281,6 +1187,8 @@
               <IconCheck size={12} stroke={1.75} aria-hidden="true" />
               {t("rnaseq.selectFilteredCount", { count: visibleSamples.length })}
             </button>
+          {:else}
+            <span role="status" class="text-footnote text-text-secondary">{t("rnaseq.noMatchingSamples")}</span>
           {/if}
         </div>
 
@@ -1534,141 +1442,6 @@
         {/if}
       </div>
 
-      {#if sampleView === "table"}
-        <div class="max-h-[440px] overflow-auto">
-          <table class="w-full text-left text-callout">
-            <thead class="sticky top-0 z-10 border-b border-separator bg-elevated/95 text-footnote text-text-secondary backdrop-blur">
-              <tr>
-                <th class="w-8 px-2.5 py-2">
-                  <input
-                    type="checkbox"
-                    checked={allVisibleSelected}
-                    aria-label={t("rnaseq.selectAllSamples")}
-                    onchange={toggleAllVisible}
-                  />
-                </th>
-                <th class="px-2 py-2 font-medium">{t("rnaseq.colSample")}</th>
-                <th class="px-2 py-2 font-medium">{t("rnaseq.colDisplayName")}</th>
-                <th class="px-2 py-2 font-medium">{t("rnaseq.colGroup")}</th>
-                {#if batchNames.length > 0}
-                  <th class="px-2 py-2 font-medium">{t("rnaseq.colBatch")}</th>
-                {/if}
-                <th class="px-2 py-2 text-right font-medium">{t("rnaseq.colTotalReads")}</th>
-                <th class="px-2 py-2 text-right font-medium">{t("rnaseq.colDetectedGenes")}</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-separator">
-              {#if visibleSamples.length === 0}
-                <tr>
-                  <td
-                    colspan={batchNames.length > 0 ? 7 : 6}
-                    class="px-3 py-6 text-center text-footnote text-text-secondary"
-                  >
-                    {t("rnaseq.noMatchingSamples")}
-                  </td>
-                </tr>
-              {/if}
-              {#each visibleSamples as sample, idx (sample)}
-                {@const grp = sampleGroupMap[sample] ?? ""}
-                {@const bch = sampleBatchMap[sample] ?? ""}
-                {@const lib = data?.librarySizes?.[sample] ?? 0}
-                {@const nz = data?.nonzeroCounts?.[sample] ?? 0}
-                {@const checked = selectedSet.has(sample)}
-                {@const customLabel = cfg.sample_labels[sample] ?? ""}
-                <tr class="transition-colors {checked ? 'bg-selected/70' : 'hover:bg-hover'}">
-                  <td class="px-2.5 py-1.5">
-                    <input
-                      type="checkbox"
-                      {checked}
-                      aria-label={sample}
-                      onclick={(e) => toggleSampleSelection(sample, idx, e.shiftKey)}
-                    />
-                  </td>
-                  <td class="px-2 py-1.5 font-medium">
-                    <button
-                      type="button"
-                      class="flex w-full items-center gap-1.5 text-left"
-                      onclick={(e) => toggleSampleSelection(sample, idx, e.shiftKey)}
-                    >
-                      <span
-                        class="h-2 w-2 shrink-0 rounded-full"
-                        style={`background-color: ${grp ? groupDotColor(grp) : 'transparent'}`}
-                        aria-hidden="true"
-                      ></span>
-                      <span class="mynx-truncate max-w-[190px]" title={sample}>{sample}</span>
-                    </button>
-                  </td>
-                  <td class="px-2 py-1.5">
-                    <div class="relative flex items-center">
-                      <input
-                        bind:this={labelInputEls[sample]}
-                        type="text"
-                        class="mynx-input h-7 w-full min-w-[120px] {customLabel ? 'pr-6' : ''}"
-                        value={customLabel}
-                        placeholder={sample}
-                        aria-label={t("rnaseq.sampleLabelAria", { name: sample })}
-                        oninput={(e) => setSampleLabel(sample, e.currentTarget.value)}
-                        onkeydown={(e) => handleLabelKeydown(e, idx)}
-                        onpaste={(e) => handleLabelPaste(e, idx)}
-                      />
-                      {#if customLabel}
-                        <button
-                          type="button"
-                          class="absolute right-1.5 text-text-secondary hover:text-text"
-                          aria-label={t("common.clear")}
-                          title={t("rnaseq.renameResetBtn")}
-                          onclick={() => setSampleLabel(sample, "")}
-                        >
-                          <IconX size={11} stroke={2} aria-hidden="true" />
-                        </button>
-                      {/if}
-                    </div>
-                  </td>
-                  <td class="px-2 py-1.5">
-                    <select
-                      class="mynx-input h-7 w-full min-w-[130px]"
-                      value={grp}
-                      aria-label={t("rnaseq.colGroup")}
-                      onchange={(e) => setSampleGroup(sample, e.currentTarget.value)}
-                    >
-                      <option value="">— {t("rnaseq.unassignedIgnored")} —</option>
-                      {#each groupNames as g (g)}
-                        <option value={g}>{g}</option>
-                      {/each}
-                      <option value="__new_self__">+ {t("rnaseq.newGroupForSample")}</option>
-                    </select>
-                  </td>
-                  {#if batchNames.length > 0}
-                    <td class="px-2 py-1.5">
-                      <select
-                        class="mynx-input h-7 w-full min-w-[100px]"
-                        value={bch}
-                        aria-label={t("rnaseq.colBatch")}
-                        onchange={(e) => setSampleBatch(sample, e.currentTarget.value)}
-                      >
-                        <option value="">—</option>
-                        {#each batchNames as b (b)}
-                          <option value={b}>{b}</option>
-                        {/each}
-                      </select>
-                    </td>
-                  {/if}
-                  <td class="mynx-num px-2 py-1.5 text-right text-footnote text-text-secondary">
-                    {lib > 0 ? formatReadCount(lib) : "—"}
-                  </td>
-                  <td class="mynx-num px-2 py-1.5 text-right text-footnote text-text-secondary">
-                    {nz > 0 ? nz.toLocaleString() : "—"}
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
-        <div class="border-t border-separator bg-surface-2/25 px-3 py-1.5 text-caption2 text-text-secondary">
-          {t("rnaseq.sampleWorkbenchTip")}
-        </div>
-      {:else}
-        <!-- Apple-style Direct-Manipulation Sample & Group Canvas (Default) -->
         <div class="grid grid-cols-1 gap-3 p-3 lg:grid-cols-[minmax(240px,0.95fr)_minmax(0,2.05fr)]">
           <!-- Left: Sample Pool (double-click to rename, drag to group) -->
           <div
@@ -1712,7 +1485,6 @@
                   {@const disp = sampleDisplay(sample)}
                   {@const renamed = disp !== sample}
                   {@const isSelected = selectedSet.has(sample)}
-                  {@const lib = data?.librarySizes?.[sample] ?? 0}
                   {#if editingBoardSample === sample}
                     <div class="rounded-lg border border-accent bg-surface px-2.5 py-1.5">
                       <input
@@ -1721,10 +1493,9 @@
                         bind:value={editingBoardSampleVal}
                         use:focusSelect
                         onblur={commitEditBoardSample}
-                        onkeydown={(e) => {
-                          if (e.key === "Enter") commitEditBoardSample();
-                          if (e.key === "Escape") editingBoardSample = null;
-                        }}
+                        aria-label={sample}
+                        onpaste={(event) => handleLabelPaste(event, sample)}
+                        onkeydown={(event) => editKey(event, sample)}
                       />
                       <div class="mt-0.5 flex items-center justify-between text-caption2 text-text-tertiary">
                         <span class="mynx-mono mynx-truncate">{t("rnaseq.rawNameKeepHint", { raw: sample })}</span>
@@ -1753,6 +1524,8 @@
                         class="flex min-w-0 flex-1 flex-col items-start text-left"
                         title={renamed ? t("rnaseq.renamedTooltip", { raw: sample }) : t("rnaseq.dblClickRenameHint")}
                         onclick={(e) => toggleSampleSelection(sample, idx, e.shiftKey, visiblePool)}
+                        aria-pressed={isSelected}
+                        onkeydown={(event) => event.key === "F2" && startEditBoardSample(sample)}
                         ondblclick={() => startEditBoardSample(sample)}
                       >
                         <span class="mynx-truncate w-full text-callout font-medium text-text">
@@ -1763,12 +1536,8 @@
                             {sample}
                           </span>
                         {/if}
+                        {@render sampleInfo(sample)}
                       </button>
-                      {#if lib > 0}
-                        <span class="mynx-num shrink-0 text-caption2 text-text-tertiary">
-                          {formatReadCount(lib)}
-                        </span>
-                      {/if}
                       {#if renamed}
                         <button
                           type="button"
@@ -1803,8 +1572,9 @@
             </div>
 
             <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              {#each groupNames as name (name)}
+              {#each groupNames as name, groupIndex (name)}
                 {@const members = cfg.groups[name] ?? []}
+                {@const shown = members.filter((sample) => visibleSet.has(sample))}
                 {@const isGroupDragTargetBefore =
                   groupDropHint?.name === name && groupDropHint.side === "before"}
                 {@const isGroupDragTargetAfter =
@@ -1865,6 +1635,12 @@
                     >
                       n={members.length}
                     </span>
+                    <button type="button" data-no-drag aria-label={t("rnaseq.moveGroupLeft")} disabled={groupIndex === 0} onclick={() => moveGroupOrder(name, -1)}>
+                      <IconArrowLeft size={13} aria-hidden="true" />
+                    </button>
+                    <button type="button" data-no-drag aria-label={t("rnaseq.moveGroupRight")} disabled={groupIndex === groupNames.length - 1} onclick={() => moveGroupOrder(name, 1)}>
+                      <IconArrowRight size={13} aria-hidden="true" />
+                    </button>
                     {#if selectedRows.length > 0}
                       <button
                         type="button"
@@ -1896,7 +1672,7 @@
                         {t("rnaseq.groupDropHint")}
                       </div>
                     {:else}
-                      {#each members as sample, mIdx (sample)}
+                      {#each shown as sample, mIdx (sample)}
                         {@const disp = sampleDisplay(sample)}
                         {@const renamed = disp !== sample}
                         {#if editingBoardSample === sample}
@@ -1907,10 +1683,9 @@
                               bind:value={editingBoardSampleVal}
                               use:focusSelect
                               onblur={commitEditBoardSample}
-                              onkeydown={(e) => {
-                                if (e.key === "Enter") commitEditBoardSample();
-                                if (e.key === "Escape") editingBoardSample = null;
-                              }}
+                              aria-label={sample}
+                              onpaste={(event) => handleLabelPaste(event, sample)}
+                              onkeydown={(event) => editKey(event, sample)}
                             />
                             <span class="mynx-mono mt-0.5 block text-caption2 text-text-tertiary">
                               {t("rnaseq.rawNameKeepHint", { raw: sample })}
@@ -1944,7 +1719,9 @@
                               title={renamed
                                 ? t("rnaseq.renamedTooltip", { raw: sample })
                                 : t("rnaseq.dblClickRenameHint")}
-                              onclick={(e) => toggleSampleSelection(sample, mIdx, e.shiftKey, members)}
+                              onclick={(e) => toggleSampleSelection(sample, mIdx, e.shiftKey, shown)}
+                              aria-pressed={selectedSet.has(sample)}
+                              onkeydown={(event) => event.key === "F2" && startEditBoardSample(sample)}
                               ondblclick={() => startEditBoardSample(sample)}
                             >
                               <span class="mynx-truncate w-full text-footnote font-medium text-text">
@@ -1955,6 +1732,7 @@
                                   {sample}
                                 </span>
                               {/if}
+                              {@render sampleInfo(sample)}
                             </button>
                             {#if renamed}
                               <button
@@ -2042,7 +1820,7 @@
             </div>
           </div>
         </div>
-      {/if}
+      <p class="px-3 pb-2 text-footnote text-text-secondary">{t("rnaseq.sampleWorkbenchTip")}</p>
     </section>
   {/if}
 
@@ -2091,18 +1869,30 @@
       </span>
       <span class="text-text-secondary">
         {#if !hasData}
-          {t("rnaseq.nextHintNeedImport")}
+          {#if roundingAcknowledgementRequired && !rnaseq.countRoundingAcknowledged}
+            {t("rnaseq.countRoundingAcknowledgementRequired")}
+          {:else}
+            {t("rnaseq.nextHintNeedImport")}
+          {/if}
         {:else if nonEmptyGroupCount < 2}
-          {t("rnaseq.nextHintNeedGroups", { count: nonEmptyGroupCount })}
+          {t("rnaseq.designGroupingHint")}
         {:else}
           {t("rnaseq.nextHintToDesign", { groups: nonEmptyGroupCount, samples: assignedCount })}
+          {#if regimeInfo.regime === "all_replicate"}
+            · {t("rnaseq.importRegimePreviewRep")}
+          {:else if regimeInfo.regime === "all_noreplicate"}
+            · {t("rnaseq.importRegimePreviewNoRep")}
+          {:else if regimeInfo.regime === "mixed"}
+            · {t("rnaseq.importRegimePreviewMixed")}
+          {/if}
         {/if}
       </span>
     </div>
     <button
       type="button"
-      class="mynx-btn ml-auto {canProceedToDesign ? 'mynx-btn-primary' : 'text-text-secondary'}"
-      onclick={proceedToDesign}
+      class="mynx-btn mynx-btn-primary ml-auto"
+      disabled={!hasData || rnaseq.importPhase === "running"}
+      onclick={() => goStep("design")}
     >
       <span>{t("rnaseq.nextBtnDesign")}</span>
       <IconArrowRight size={14} stroke={1.8} aria-hidden="true" />

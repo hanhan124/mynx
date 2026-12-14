@@ -64,6 +64,10 @@ Rust workspace。主应用直接位于仓库根目录。
 - R 运行器：Rscript 发现（PATH + `C:\Program Files\R` 扫描）→ 依赖检测
   → Windows 非 ASCII 输出目录 ASCII 暂存 → 日志分级 → 进程树终止 → 临时
   参数清理。行为与 legacy runner.ts 逐行对齐。
+- RNA-seq 差异分析在 `provenance/analysis_<id>/` 保存不可变参数、实际比较方法、
+  会话信息和输入/清洗矩阵指纹；`provenance/latest.json` 选择当前分析快照。
+  图形重绘单独记录日志，不覆盖分析快照、原始 counts、样本表或主分析日志。
+  方法学与回放导出优先读取该快照，历史目录仍按旧参数兼容读取。
 
 ## 持久化
 

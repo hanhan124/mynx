@@ -1,7 +1,6 @@
 <script lang="ts">
   import IconAlertTriangle from "@tabler/icons-svelte/icons/alert-triangle";
   import IconArrowLeft from "@tabler/icons-svelte/icons/arrow-left";
-  import IconArrowRight from "@tabler/icons-svelte/icons/arrow-right";
   import IconCheck from "@tabler/icons-svelte/icons/check";
   import IconDatabase from "@tabler/icons-svelte/icons/database";
   import IconFlask from "@tabler/icons-svelte/icons/flask";
@@ -11,21 +10,30 @@
   import IconPlus from "@tabler/icons-svelte/icons/plus";
   import IconSparkles from "@tabler/icons-svelte/icons/sparkles";
   import IconTrash from "@tabler/icons-svelte/icons/trash";
+  import IconUsersGroup from "@tabler/icons-svelte/icons/users-group";
   import { t } from "../../app/i18n.svelte";
   import { pushToast } from "../../app/state.svelte";
   import { openPath } from "../../app/tauri.js";
   import InfoTip from "../../components/InfoTip.svelte";
   import Switch from "../../components/Switch.svelte";
   import type { ComparisonMode } from "../../lib/contracts/generated/rnaseq/ComparisonMode.js";
+  import { confirmDialog } from "./client.js";
   import {
     detectBatchConfounding,
+    comparisonHasMultipleBatchLevels,
     effectiveComparisonEngine,
+    formatFoldChange,
+    inferGroupsFromSamples,
     replicationRegimeOf,
     validComparisonsOf,
   } from "./model.js";
   import {
     addComparison,
+    applyAutoGroups,
     checkRDependencies,
+    clearAllComparisons,
+    clearAllGroups,
+    createIndividualGroups,
     generateAllPairwise,
     generateAllVsControl,
     goStep,
@@ -58,6 +66,9 @@
   ];
 
   const cfg = $derived(rnaseq.config);
+  const allSamples = $derived(
+    rnaseq.importData?.sampleCols ?? Array.from(new Set(Object.values(cfg.groups).flat())),
+  );
   const groupNames = $derived(
     Object.keys(cfg.groups).filter((g) => (cfg.groups[g]?.length ?? 0) > 0),
   );
@@ -72,8 +83,17 @@
   );
   const regimeInfo = $derived(replicationRegimeOf(cfg));
   const running = $derived(rnaseq.status === "running");
+  const fixedBcvBatchConflict = $derived(
+    cfg.de.use_batch && cfg.comparisons.some(
+      (comparison, index) => compInfos[index]?.path === "noreplicate" &&
+        comparisonHasMultipleBatchLevels(comparison, cfg),
+    ),
+  );
   const designReady = $derived(
-    dataReady && groupNames.length >= 2 && comps.length >= 1 && missingBatches.length === 0,
+    dataReady && groupNames.length >= 2 && comps.length >= 1 && missingBatches.length === 0 &&
+      compInfos.every((info) => info.path !== "invalid") && !fixedBcvBatchConflict &&
+      (compInfos.every((info) => info.path !== "noreplicate") ||
+        (Number.isFinite(cfg.de.bcv) && cfg.de.bcv > 0)),
   );
 
   let controlPicker = $state("");
@@ -86,9 +106,46 @@
     }
   });
 
-  function num(raw: string, fallback: number): number {
+  function num(raw: string, fallback: number, min = 0, max = Number.POSITIVE_INFINITY): number {
+    if (raw.trim() === "") return fallback;
     const value = Number(raw);
-    return Number.isFinite(value) ? value : fallback;
+    if (!Number.isFinite(value)) return fallback;
+    return Math.min(max, Math.max(min, value));
+  }
+
+  function intNum(raw: string, fallback: number, min = 0, max = 1_000_000): number {
+    return Math.round(num(raw, fallback, min, max));
+  }
+
+  function handleQuickAutoGroup(): void {
+    if (allSamples.length === 0) return;
+    const inferred = inferGroupsFromSamples(allSamples);
+    applyAutoGroups(inferred);
+    pushToast(
+      "success",
+      t("rnaseq.autoGrouped", {
+        groups: Object.keys(inferred).length,
+        samples: allSamples.length,
+      }),
+    );
+  }
+
+  function handleQuickNoRepGroups(): void {
+    if (allSamples.length === 0) return;
+    const count = createIndividualGroups(allSamples);
+    pushToast("success", t("rnaseq.eachOwnGroupToast", { count }));
+  }
+
+  async function handleClearAllGroups(): Promise<void> {
+    if (groupNames.length === 0) return;
+    const ok = await confirmDialog({
+      title: t("rnaseq.clearGroupsTitle"),
+      message: t("rnaseq.clearGroupsConfirm", { count: groupNames.length }),
+      kind: "warning",
+    });
+    if (!ok) return;
+    clearAllGroups();
+    pushToast("info", t("rnaseq.groupsClearedToast"));
   }
 
   function handleAllVsControl(): void {
@@ -114,7 +171,7 @@
     void checkRDependencies();
   }
 
-  function setMethod(next: "deseq2" | "edger"): void {
+  function setMethod(next: "deseq2" | "edger" | "limma_voom"): void {
     cfg.de.method = next;
     void checkRDependencies();
   }
@@ -125,43 +182,105 @@
     });
   }
 
-  async function runAndOpenResults(steps: string[]): Promise<void> {
-    if (await startRun(steps)) rnaseq.step = "results";
+  async function runDeAndOpenResults(): Promise<void> {
+    if (await startRun(["de"])) {
+      rnaseq.step = "results";
+      rnaseq.resultsTab = "overview";
+    }
   }
 </script>
 
 <div class="grid grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1fr)_340px]">
   <!-- ── Left: Design Health + Comparison Builder + Confounding Matrix ── -->
   <div class="flex min-w-0 flex-col gap-3">
-    <!-- Design readiness strip -->
-    <section class="mynx-card flex flex-wrap items-center gap-2 px-3 py-2.5">
-      <span
-        class="mynx-badge {designReady ? 'mynx-badge-success' : 'mynx-badge-queued'}"
-      >
-        {#if designReady}
-          <IconCheck size={12} stroke={2} aria-hidden="true" />
-          {t("rnaseq.designReadyShort")}
-        {:else}
-          {t("rnaseq.designIncompleteShort")}
-        {/if}
-      </span>
-      <span class="mynx-chip mynx-num">
-        {groupNames.length} {t("rnaseq.summaryGroups")}
-      </span>
-      <span class="mynx-chip mynx-num">
-        {assignedCount} {t("rnaseq.summarySamples")}
-      </span>
-      <span class="mynx-chip mynx-num">
-        {comps.length} {t("rnaseq.summaryComparisons")}
-      </span>
-      {#if groupNames.length < 2}
-        <button
-          type="button"
-          class="mynx-btn ml-auto"
-          onclick={() => goStep("import")}
+    <!-- Design readiness & Current Groups Overview -->
+    <section class="mynx-card flex flex-col gap-2.5 px-3 py-2.5">
+      <div class="flex flex-wrap items-center gap-2">
+        <span
+          class="mynx-badge {designReady ? 'mynx-badge-success' : 'mynx-badge-queued'}"
         >
-          {t("rnaseq.backToSampleSheet")}
-        </button>
+          {#if designReady}
+            <IconCheck size={12} stroke={2} aria-hidden="true" />
+            {t("rnaseq.designReadyShort")}
+          {:else}
+            {t("rnaseq.designIncompleteShort")}
+          {/if}
+        </span>
+        <span class="mynx-chip mynx-num">
+          {groupNames.length} {t("rnaseq.summaryGroups")}
+        </span>
+        <span class="mynx-chip mynx-num">
+          {assignedCount} {t("rnaseq.summarySamples")}
+        </span>
+        <span class="mynx-chip mynx-num">
+          {comps.length} {t("rnaseq.summaryComparisons")}
+        </span>
+        <div class="ml-auto flex flex-wrap items-center gap-1.5">
+          {#if groupNames.length > 0}
+            <button
+              type="button"
+              class="mynx-btn mynx-btn-danger h-7 px-2 text-footnote"
+              onclick={() => void handleClearAllGroups()}
+            >
+              <IconTrash size={12} stroke={1.75} aria-hidden="true" />
+              {t("rnaseq.clearGroupsBtn")}
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="mynx-btn h-7 px-2 text-footnote"
+            onclick={() => goStep("import")}
+          >
+            {t("rnaseq.editGroupsInStep1")}
+          </button>
+        </div>
+      </div>
+
+      {#if groupNames.length > 0}
+        <div class="flex flex-wrap items-center gap-1.5 border-t border-separator pt-2">
+          {#each groupNames as g (g)}
+            {@const members = cfg.groups[g] ?? []}
+            {@const isSingle = members.length === 1}
+            <span
+              class="inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-footnote {isSingle
+                ? 'border-warning/40 bg-warning/5'
+                : 'border-border bg-surface-2/40'}"
+              title={members.map((s) => cfg.sample_labels[s]?.trim() || s).join(", ")}
+            >
+              <span class="font-medium text-text">{g}</span>
+              <span class="mynx-num text-caption2 {isSingle ? 'text-warning' : 'text-text-secondary'}">
+                {isSingle ? t("rnaseq.groupSingleRepTag") : `n=${members.length}`}
+              </span>
+            </span>
+          {/each}
+        </div>
+      {/if}
+      {#if groupNames.length < 2}
+        <div class="flex flex-wrap items-center gap-2 border-t border-separator pt-2">
+          <p class="min-w-0 flex-1 text-footnote text-text-secondary">
+            {t("rnaseq.designNoGroupsQuickHint")}
+          </p>
+          {#if allSamples.length >= 2}
+            <button
+              type="button"
+              class="mynx-btn h-7 px-2 text-footnote"
+              title={t("rnaseq.autoGroupHint")}
+              onclick={handleQuickAutoGroup}
+            >
+              <IconSparkles size={12} stroke={1.75} aria-hidden="true" />
+              {t("rnaseq.autoGroupBtn")}
+            </button>
+            <button
+              type="button"
+              class="mynx-btn h-7 px-2 text-footnote"
+              title={t("rnaseq.oneClickNoRepHint")}
+              onclick={handleQuickNoRepGroups}
+            >
+              <IconUsersGroup size={12} stroke={1.75} aria-hidden="true" />
+              {t("rnaseq.oneClickNoRepBtn")}
+            </button>
+          {/if}
+        </div>
       {/if}
     </section>
 
@@ -194,10 +313,12 @@
               {regimeInfo.regime === "all_replicate"
                 ? cfg.de.method === "edger"
                   ? "edgeR QLF"
-                  : "DESeq2 Wald"
+                  : cfg.de.method === "limma_voom"
+                    ? "limma-voom"
+                    : "DESeq2 Wald"
                 : regimeInfo.regime === "all_noreplicate"
                   ? `edgeR exactTest (BCV=${cfg.de.bcv})`
-                  : `${cfg.de.method === "edger" ? "edgeR QLF" : "DESeq2 Wald"} + edgeR exactTest`}
+                  : `${cfg.de.method === "edger" ? "edgeR QLF" : cfg.de.method === "limma_voom" ? "limma-voom" : "DESeq2 Wald"} + edgeR exactTest`}
             </span>
           </div>
           <p class="text-footnote text-text-secondary">
@@ -219,6 +340,20 @@
           </p>
         </div>
       </section>
+    {/if}
+
+    {#if fixedBcvBatchConflict}
+      <div class="flex flex-wrap items-start gap-2 rounded-xl border border-danger/30 bg-danger/5 px-3 py-2.5 text-callout text-danger" role="alert">
+        <IconAlertTriangle size={15} stroke={1.75} class="mt-0.5 shrink-0" aria-hidden="true" />
+        <span class="min-w-0 flex-1">{t("rnaseq.fixedBcvBatchConflict")}</span>
+        <button
+          type="button"
+          class="mynx-btn mynx-btn-danger"
+          onclick={() => (cfg.de.use_batch = false)}
+        >
+          {t("rnaseq.disableBatchAdjustment")}
+        </button>
+      </div>
     {/if}
 
     <!-- Comparison Builder -->
@@ -254,6 +389,16 @@
               onclick={handleAllPairwise}
             >
               {t("rnaseq.genAllPairwise")}
+            </button>
+          {/if}
+          {#if cfg.comparisons.length > 1}
+            <button
+              type="button"
+              class="mynx-btn mynx-btn-danger h-7 px-2 text-footnote"
+              onclick={clearAllComparisons}
+            >
+              <IconTrash size={12} stroke={1.75} aria-hidden="true" />
+              {t("common.clear")}
             </button>
           {/if}
           <button
@@ -353,10 +498,14 @@
                       <span class="text-warning">{t("rnaseq.exploratoryWarningShort")}</span>
                     {/if}
                   {:else}
-                    <span class="text-danger">{t("rnaseq.compInvalidHint")}</span>
+                    <span class="text-danger">
+                      {comparison.mode === "replicate" && info.nCase > 0 && info.nControl > 0
+                        ? t("rnaseq.forcedReplicateNeedsSamples")
+                        : t("rnaseq.compInvalidHint")}
+                    </span>
                   {/if}
                   <div class="ml-auto flex items-center gap-1.5">
-                    {#if info.nCase >= 2 && info.nControl >= 2}
+                    {#if info.nCase > 0 && info.nControl > 0}
                       <span class="text-caption2 text-text-secondary">{t("rnaseq.compModeLabel")}:</span>
                       <select
                         class="mynx-input h-6 text-footnote"
@@ -366,7 +515,13 @@
                           updateComparison(i, { mode: e.currentTarget.value as ComparisonMode })}
                       >
                         {#each COMPARISON_MODES as mode (mode)}
-                          <option value={mode}>{mode}</option>
+                          <option value={mode}>
+                            {mode === "auto"
+                              ? t("rnaseq.compModeAuto")
+                              : mode === "replicate"
+                                ? t("rnaseq.compModeReplicate")
+                                : t("rnaseq.compModeNoreplicate")}
+                          </option>
                         {/each}
                       </select>
                     {:else if !invalid}
@@ -390,15 +545,25 @@
           <IconFlask size={15} stroke={1.75} class="text-accent" aria-hidden="true" />
           <span class="text-callout font-semibold">{t("rnaseq.batchConfoundingTitle")}</span>
           <span
-            class="mynx-badge ml-auto {confounding.confounded || missingBatches.length > 0
+            class="mynx-badge ml-auto {confounding.confounded || confounding.noResidualDf || missingBatches.length > 0
               ? 'mynx-badge-error'
-              : 'mynx-badge-success'}"
+              : !cfg.de.use_batch || confounding.groupNames.length < 2 || confounding.batchNames.length < 2
+                ? 'mynx-badge-queued'
+                : 'mynx-badge-success'}"
           >
             {missingBatches.length > 0
               ? t("rnaseq.batchIncompleteBadge")
               : confounding.confounded
                 ? t("rnaseq.batchConfoundedBadge")
-                : t("rnaseq.batchFullRankBadge")}
+                : confounding.noResidualDf
+                  ? t("rnaseq.batchNoResidualDfBadge")
+                : !cfg.de.use_batch
+                  ? t("rnaseq.batchAdjustmentOffBadge")
+                  : confounding.groupNames.length < 2
+                    ? t("rnaseq.batchNeedGroupsBadge")
+                    : confounding.batchNames.length < 2
+                      ? t("rnaseq.batchOneLevelBadge")
+                      : t("rnaseq.batchFullRankBadge")}
           </span>
         </div>
         <div class="flex flex-col gap-2.5 p-3">
@@ -415,6 +580,27 @@
               <IconAlertTriangle size={15} stroke={1.75} class="mt-0.5 shrink-0" aria-hidden="true" />
               <span>{t("rnaseq.batchConfoundedWarning")}</span>
             </div>
+          {/if}
+          {#if confounding.noResidualDf}
+            <div class="flex items-start gap-2 rounded-lg bg-danger/10 px-3 py-2 text-callout text-danger" role="alert">
+              <IconAlertTriangle size={15} stroke={1.75} class="mt-0.5 shrink-0" aria-hidden="true" />
+              <span>{t("rnaseq.batchNoResidualDfWarning")}</span>
+            </div>
+          {/if}
+          {#if !confounding.confounded && !confounding.noResidualDf && missingBatches.length === 0}
+            {#if !cfg.de.use_batch}
+              <p class="rounded-lg bg-surface-2 px-3 py-2 text-footnote text-text-secondary" role="note">
+                {t("rnaseq.batchAdjustmentOffHint")}
+              </p>
+            {:else if confounding.groupNames.length < 2}
+              <p class="rounded-lg bg-surface-2 px-3 py-2 text-footnote text-text-secondary" role="note">
+                {t("rnaseq.batchNeedGroupsHint")}
+              </p>
+            {:else if confounding.batchNames.length < 2}
+              <p class="rounded-lg bg-surface-2 px-3 py-2 text-footnote text-text-secondary" role="note">
+                {t("rnaseq.batchOneLevelHint")}
+              </p>
+            {/if}
           {/if}
           {#if confounding.groupNames.length > 0 && confounding.batchNames.length > 0}
             <div class="overflow-x-auto">
@@ -461,7 +647,16 @@
 
     <div class="flex flex-col divide-y divide-separator px-3">
       <!-- ── Regime-Specific Statistical Model Controls ────────────────── -->
-      {#if regimeInfo.regime === "all_noreplicate"}
+      {#if regimeInfo.regime === "none"}
+        <div class="flex flex-col gap-1.5 py-3">
+          <span class="text-footnote font-semibold text-text-secondary">
+            {t("rnaseq.awaitingGroupsHeading")}
+          </span>
+          <p class="text-caption2 text-text-secondary">
+            {t("rnaseq.awaitingGroupsDesc")}
+          </p>
+        </div>
+      {:else if regimeInfo.regime === "all_noreplicate"}
         <!-- PURE SINGLE-REPLICATE PATH: show ONLY edgeR exactTest + fixed BCV -->
         <div class="flex flex-col gap-2 py-3">
           <div class="flex items-center justify-between gap-2">
@@ -521,28 +716,43 @@
               <span class="mynx-badge mynx-badge-success">n ≥ 2</span>
             {/if}
           </div>
-          <div class="grid grid-cols-2 gap-2" role="radiogroup" aria-label={t("rnaseq.deMethod")}>
-            {#each ["deseq2", "edger"] as method (method)}
+          <div class="grid grid-cols-3 gap-1.5" role="radiogroup" aria-label={t("rnaseq.deMethod")}>
+            {#each ["deseq2", "edger", "limma_voom"] as method (method)}
               <button
                 type="button"
                 role="radio"
                 aria-checked={cfg.de.method === method}
-                class="flex flex-col items-start rounded-lg border px-2.5 py-2 text-left transition-colors {cfg.de.method ===
+                class="flex flex-col items-start rounded-lg border px-2 py-2 text-left transition-colors {cfg.de.method ===
                 method
                   ? 'border-accent bg-selected'
                   : 'border-border hover:bg-hover'}"
-                onclick={() => setMethod(method as "deseq2" | "edger")}
+                onclick={() => setMethod(method as "deseq2" | "edger" | "limma_voom")}
               >
-                <span class="text-callout font-semibold">
-                  {method === "deseq2" ? "DESeq2" : "edgeR QLF"}
+                <span class="text-footnote font-semibold">
+                  {method === "deseq2" ? "DESeq2" : method === "edger" ? "edgeR" : "limma-voom"}
                 </span>
                 <span class="text-caption2 text-text-secondary">
-                  {method === "deseq2" ? "Wald test" : "Robust QLF"}
+                  {method === "deseq2" ? "Wald" : method === "edger" ? "QLF" : "eBayes"}
                 </span>
               </button>
             {/each}
           </div>
-          <p class="text-caption2 text-text-secondary">{t("rnaseq.pairwiseModelingNote")}</p>
+          <label class="mt-1 flex flex-col gap-1">
+            <span class="flex items-center gap-1 text-caption2 font-medium text-text-secondary">
+              <span>{t("rnaseq.deModelingScope")}</span>
+              <InfoTip text={t("rnaseq.tipDeModelingScope")} />
+            </span>
+            <select
+              class="mynx-input h-7"
+              value={cfg.de.modeling_scope}
+              aria-label={t("rnaseq.deModelingScope")}
+              onchange={(e) => (cfg.de.modeling_scope = e.currentTarget.value)}
+            >
+              <option value="global">{t("rnaseq.modelingGlobal")}</option>
+              <option value="pairwise">{t("rnaseq.modelingPairwise")}</option>
+            </select>
+          </label>
+          <p class="text-caption2 text-warning">{t("rnaseq.designAssumptionShort")}</p>
 
           <!-- Conditional: DESeq2 LFC shrinkage -->
           {#if cfg.de.method === "deseq2"}
@@ -560,6 +770,7 @@
                 <option value="none">{t("rnaseq.shrinkNone")}</option>
                 <option value="apeglm">apeglm</option>
                 <option value="ashr">ashr</option>
+                <option value="normal">normal</option>
               </select>
             </label>
             {#if cfg.de.shrink !== "none" && rnaseq.rDeps?.missing.includes(cfg.de.shrink)}
@@ -662,12 +873,15 @@
               step="0.01"
               value={cfg.de.padj}
               aria-label={t("rnaseq.dePadj")}
-              oninput={(e) => (cfg.de.padj = num(e.currentTarget.value, cfg.de.padj))}
+              oninput={(e) => (cfg.de.padj = num(e.currentTarget.value, cfg.de.padj, 0.000001, 1))}
             />
           </label>
           <label class="flex flex-col gap-1">
             <span class="flex items-center gap-1 text-footnote text-text-secondary">
               <span>{t("rnaseq.deLog2fc")}</span>
+              <span class="mynx-num text-caption2 text-accent">
+                ({formatFoldChange(cfg.de.log2fc)})
+              </span>
               <InfoTip text={t("rnaseq.tipLog2fc")} />
             </span>
             <input
@@ -682,6 +896,111 @@
           </label>
         </div>
       </div>
+
+      <!-- Advanced statistical model options (p-adjust, dispersion fitType, edgeR norm, lfcThreshold) -->
+      {#if regimeInfo.regime !== "none"}
+        <details class="py-3">
+          <summary class="flex cursor-pointer items-center gap-1.5 text-footnote font-semibold text-text-secondary hover:text-text">
+            <span>{t("rnaseq.deAdvancedStats")}</span>
+          </summary>
+          <div class="mt-2.5 flex flex-col gap-2.5">
+            <label class="flex flex-col gap-1">
+              <span class="flex items-center gap-1 text-caption2 text-text-secondary">
+                <span>{t("rnaseq.dePAdjust")}</span>
+                <InfoTip text={t("rnaseq.tipDePAdjust")} />
+              </span>
+              <select
+                class="mynx-input h-7"
+                value={cfg.de.p_adjust_method}
+                aria-label={t("rnaseq.dePAdjust")}
+                onchange={(e) => (cfg.de.p_adjust_method = e.currentTarget.value)}
+              >
+                <option value="BH">BH (Benjamini-Hochberg / FDR)</option>
+                <option value="BY">BY (Benjamini-Yekutieli)</option>
+                <option value="holm">Holm</option>
+                <option value="bonferroni">Bonferroni</option>
+              </select>
+            </label>
+
+            {#if regimeInfo.showReplicateControls && cfg.de.method === "deseq2"}
+              <label class="flex flex-col gap-1">
+                <span class="flex items-center gap-1 text-caption2 text-text-secondary">
+                  <span>{t("rnaseq.deFitType")}</span>
+                  <InfoTip text={t("rnaseq.tipDeFitType")} />
+                </span>
+                <select
+                  class="mynx-input h-7"
+                  value={cfg.de.fit_type}
+                  aria-label={t("rnaseq.deFitType")}
+                  onchange={(e) => (cfg.de.fit_type = e.currentTarget.value)}
+                >
+                  <option value="parametric">parametric (default)</option>
+                  <option value="local">local</option>
+                  <option value="mean">mean</option>
+                </select>
+              </label>
+
+              <div class="flex items-center justify-between gap-2">
+                <span class="flex min-w-0 items-center gap-1 text-footnote">
+                  <span class="mynx-truncate">{t("rnaseq.deIndFilter")}</span>
+                  <InfoTip text={t("rnaseq.tipDeIndFilter")} />
+                </span>
+                <Switch
+                  checked={cfg.de.independent_filtering}
+                  label={t("rnaseq.deIndFilter")}
+                  onchange={(next) => (cfg.de.independent_filtering = next)}
+                />
+              </div>
+
+              <div class="flex items-center justify-between gap-2">
+                <span class="flex min-w-0 items-center gap-1 text-footnote">
+                  <span class="mynx-truncate">{t("rnaseq.deCooksCutoff")}</span>
+                  <InfoTip text={t("rnaseq.tipDeCooksCutoff")} />
+                </span>
+                <Switch
+                  checked={cfg.de.cooks_cutoff}
+                  label={t("rnaseq.deCooksCutoff")}
+                  onchange={(next) => (cfg.de.cooks_cutoff = next)}
+                />
+              </div>
+            {/if}
+
+            {#if cfg.de.method === "edger" || cfg.de.method === "limma_voom" || regimeInfo.showNoReplicateControls}
+              <label class="flex flex-col gap-1">
+                <span class="flex items-center gap-1 text-caption2 text-text-secondary">
+                  <span>{t("rnaseq.deNormMethod")}</span>
+                  <InfoTip text={t("rnaseq.tipDeNormMethod")} />
+                </span>
+                <select
+                  class="mynx-input h-7"
+                  value={cfg.de.norm_method}
+                  aria-label={t("rnaseq.deNormMethod")}
+                  onchange={(e) => (cfg.de.norm_method = e.currentTarget.value)}
+                >
+                  <option value="TMM">TMM (default)</option>
+                  <option value="TMMwsp">TMMwsp</option>
+                  <option value="RLE">RLE</option>
+                  <option value="upperquartile">upperquartile</option>
+                </select>
+              </label>
+            {/if}
+
+            {#if regimeInfo.showReplicateControls}
+              <div class="flex items-center justify-between gap-2">
+                <span class="flex min-w-0 items-center gap-1 text-footnote">
+                  <span class="mynx-truncate">{t("rnaseq.deLfcThresholdTest")}</span>
+                  <InfoTip text={t("rnaseq.tipDeLfcThresholdTest")} />
+                </span>
+                <Switch
+                  checked={cfg.de.lfc_threshold_test}
+                  label={t("rnaseq.deLfcThresholdTest")}
+                  onchange={(next) => (cfg.de.lfc_threshold_test = next)}
+                />
+              </div>
+            {/if}
+          </div>
+        </details>
+      {/if}
 
       <!-- Low-expression filtering (disclosure) -->
       <details class="py-3">
@@ -698,10 +1017,45 @@
               (cfg.de.filter.method = e.currentTarget.value as typeof cfg.de.filter.method)}
           >
             <option value="filterByExpr">{t("rnaseq.filterFilterByExpr")}</option>
+            <option value="min_cpm">{t("rnaseq.filterMinCpm")}</option>
             <option value="min_count">{t("rnaseq.filterMinCount")}</option>
             <option value="none">{t("rnaseq.filterNone")}</option>
           </select>
-          {#if cfg.de.filter.method !== "none"}
+          {#if cfg.de.filter.method === "min_cpm"}
+            <div class="grid grid-cols-2 gap-2">
+              <label class="flex flex-col gap-1">
+                <span class="text-caption2 text-text-secondary">{t("rnaseq.minCpmLabel")}</span>
+                <input
+                  type="number"
+                  class="mynx-input mynx-num"
+                  min="0"
+                  step="0.1"
+                  value={cfg.de.filter.min_cpm}
+                  oninput={(e) =>
+                    (cfg.de.filter.min_cpm = num(e.currentTarget.value, cfg.de.filter.min_cpm))}
+                />
+              </label>
+              <label class="flex flex-col gap-1">
+                <span class="flex items-center gap-1 text-caption2 text-text-secondary">
+                  <span>{t("rnaseq.minSamples")}</span>
+                  <InfoTip text={t("rnaseq.tipMinSamples")} />
+                </span>
+                <input
+                  type="number"
+                  class="mynx-input mynx-num"
+                  min="1"
+                  step="1"
+                  value={cfg.de.filter.min_samples}
+                  oninput={(e) =>
+                    (cfg.de.filter.min_samples = intNum(
+                      e.currentTarget.value,
+                      cfg.de.filter.min_samples,
+                      1,
+                    ))}
+                />
+              </label>
+            </div>
+          {:else if cfg.de.filter.method !== "none"}
             <div class="grid grid-cols-2 gap-2">
               <label class="flex flex-col gap-1">
                 <span class="flex items-center gap-1 text-caption2 text-text-secondary">
@@ -715,9 +1069,10 @@
                   step="1"
                   value={cfg.de.filter.min_count}
                   oninput={(e) =>
-                    (cfg.de.filter.min_count = num(
+                    (cfg.de.filter.min_count = intNum(
                       e.currentTarget.value,
                       cfg.de.filter.min_count,
+                      0,
                     ))}
                 />
               </label>
@@ -734,9 +1089,10 @@
                     step="1"
                     value={cfg.de.filter.min_total_count}
                     oninput={(e) =>
-                      (cfg.de.filter.min_total_count = num(
+                      (cfg.de.filter.min_total_count = intNum(
                         e.currentTarget.value,
                         cfg.de.filter.min_total_count,
+                        0,
                       ))}
                   />
                 </label>
@@ -753,9 +1109,10 @@
                     step="1"
                     value={cfg.de.filter.min_samples}
                     oninput={(e) =>
-                      (cfg.de.filter.min_samples = num(
+                      (cfg.de.filter.min_samples = intNum(
                         e.currentTarget.value,
                         cfg.de.filter.min_samples,
+                        1,
                       ))}
                   />
                 </label>
@@ -765,8 +1122,8 @@
         </div>
       </details>
 
-      <!-- Output Directory & Run Name (defaults to input file's directory) -->
-      <details class="py-3" open>
+      <!-- Output Directory & Run Name (defaults to input file's directory, collapsed by default) -->
+      <details class="py-3">
         <summary class="flex cursor-pointer items-center gap-1.5 text-footnote font-semibold text-text-secondary hover:text-text">
           <IconDatabase size={13} stroke={1.75} aria-hidden="true" />
           <span>{t("rnaseq.outputSettings")}</span>
@@ -847,13 +1204,15 @@
         <IconArrowLeft size={13} stroke={1.8} aria-hidden="true" />
         <span>{t("rnaseq.prevBtnImport")}</span>
       </button>
-      <span class="text-text-secondary">
+      <span id="rna-design-next-hint" class="text-text-secondary">
         {#if groupNames.length < 2}
           {t("rnaseq.nextHintNeedGroups", { count: groupNames.length })}
         {:else if comps.length === 0}
           {t("rnaseq.nextHintNeedComparisons")}
         {:else if missingBatches.length > 0}
           {t("rnaseq.nextHintFixBatch", { count: missingBatches.length })}
+        {:else if !designReady}
+          {t("rnaseq.nextHintDesignNeedsReview")}
         {:else}
           {t("rnaseq.nextHintDesignReady", { count: comps.length })}
         {/if}
@@ -862,29 +1221,13 @@
     <div class="ml-auto flex flex-wrap items-center gap-1.5">
       <button
         type="button"
-        class="mynx-btn"
-        onclick={() => goStep("plots")}
-      >
-        <span>{t("rnaseq.nextBtnPreconfigPlots")}</span>
-        <IconArrowRight size={13} stroke={1.8} aria-hidden="true" />
-      </button>
-      <button
-        type="button"
-        class="mynx-btn"
-        disabled={running}
-        onclick={() => void runAndOpenResults(["de"])}
-      >
-        <IconPlayerPlay size={13} stroke={1.8} aria-hidden="true" />
-        <span>{t("rnaseq.runDeOnly")}</span>
-      </button>
-      <button
-        type="button"
         class="mynx-btn {designReady ? 'mynx-btn-primary' : 'text-text-secondary'}"
-        disabled={running}
-        onclick={() => void runAndOpenResults(["de", "heatmap", "plots"])}
+        disabled={!designReady || running}
+        aria-describedby="rna-design-next-hint"
+        onclick={() => void runDeAndOpenResults()}
       >
         <IconPlayerPlay size={13} stroke={1.8} aria-hidden="true" />
-        <span>{t("rnaseq.nextBtnRunAll")}</span>
+        <span>{t("rnaseq.runDeStepBtn")}</span>
       </button>
     </div>
   </section>

@@ -78,6 +78,8 @@ pub fn run() {
             commands::rnaseq::rnaseq_read_de_summary,
             commands::rnaseq::rnaseq_read_de_table,
             commands::rnaseq::rnaseq_read_gene_expression,
+            commands::rnaseq::rnaseq_read_pca_data,
+            commands::rnaseq::rnaseq_read_heatmap_data,
             commands::rnaseq::rnaseq_list_result_files,
             commands::rnaseq::rnaseq_local_enrich_run,
             commands::rnaseq::rnaseq_enrichr_libraries,

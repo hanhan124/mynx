@@ -8,9 +8,9 @@ use mynx_contracts::enrichr::{
     EnrichrRunRequest, EnrichrRunResult, EnrichrXlsxExportRequest,
 };
 use mynx_contracts::rnaseq::{
-    DeSummaryRow, DeTableData, GeneExpressionData, ImportData, ImportRequest, LocalEnrichRequest,
-    LocalEnrichResult, LocalEnrichTerm, ResultFileItem, RnaSeqConfig, RunDirEntry, RunResult,
-    RunStatus,
+    DeSummaryRow, DeTableData, GeneExpressionData, HeatmapMatrixData, ImportData, ImportRequest,
+    LocalEnrichRequest, LocalEnrichResult, LocalEnrichTerm, PcaPlotData, ResultFileItem,
+    RnaSeqConfig, RunDirEntry, RunResult, RunStatus,
 };
 use mynx_contracts::task::{LogLine, MynxError, TaskKind};
 use mynx_contracts::WIRE_VERSION;
@@ -67,16 +67,6 @@ pub async fn rnaseq_run(
     // explicit name must be one plain folder name inside the output base.
     let run_name = resolve_run_name(&config.run_name)?;
 
-    let job = app_state
-        .jobs
-        .start(TaskKind::RnaseqRun, format!("RNA-seq {run_name}"));
-    let token = job.token.clone();
-
-    let log_sink: mynx_core::r::LogSink = Arc::new(move |level, message| {
-        let line = LogLine { v: WIRE_VERSION, ts_ms: now_ms(), level, message };
-        let _ = on_log.send(line);
-    });
-
     // Resolve output base / run name with the legacy fallbacks (auto names
     // come from the engine runner).
     let output_base = if config.output_dir.trim().is_empty() {
@@ -93,6 +83,17 @@ pub async fn rnaseq_run(
     } else {
         steps
     };
+    reserve_run_destination(&output_base, &run_name, &effective_steps)?;
+
+    let job = app_state
+        .jobs
+        .start(TaskKind::RnaseqRun, format!("RNA-seq {run_name}"));
+    let token = job.token.clone();
+
+    let log_sink: mynx_core::r::LogSink = Arc::new(move |level, message| {
+        let line = LogLine { v: WIRE_VERSION, ts_ms: now_ms(), level, message };
+        let _ = on_log.send(line);
+    });
 
     let mut result = mynx_core::r::runner::run_engine(
         rscript,
@@ -134,10 +135,8 @@ pub async fn rnaseq_cancel(state: State<'_, SharedState>, task_id: u64) -> Resul
 pub async fn rnaseq_list_runs(
     output_base: String,
 ) -> Result<Vec<RunDirEntry>, MynxError> {
-    let join = tauri::async_runtime::spawn_blocking(move || {
-        mynx_rnaseq::list_run_dirs(&output_base)
-    });
-    join.await.map_err(|e| MynxError::internal(e.to_string()))
+    let join = tauri::async_runtime::spawn_blocking(move || mynx_rnaseq::list_run_dirs(&output_base));
+    join.await.map_err(|e| MynxError::internal(e.to_string()))?
 }
 
 /// Load prepared/params.json from a run directory (legacy root fallback).
@@ -184,14 +183,37 @@ pub async fn rnaseq_read_gene_expression(
     join.await.map_err(|e| MynxError::internal(e.to_string()))?
 }
 
+/// Read interactive PCA coordinates + variance from a run directory.
+#[tauri::command]
+pub async fn rnaseq_read_pca_data(
+    run_dir: String,
+    job_name: String,
+) -> Result<PcaPlotData, MynxError> {
+    let join = tauri::async_runtime::spawn_blocking(move || {
+        mynx_rnaseq::read_pca_data(&run_dir, &job_name)
+    });
+    join.await.map_err(|e| MynxError::internal(e.to_string()))?
+}
+
+/// Read interactive heatmap matrix + sample correlation from a run directory.
+#[tauri::command]
+pub async fn rnaseq_read_heatmap_data(
+    run_dir: String,
+    stem: String,
+    max_rows: Option<u32>,
+) -> Result<HeatmapMatrixData, MynxError> {
+    let join = tauri::async_runtime::spawn_blocking(move || {
+        mynx_rnaseq::read_heatmap_data(&run_dir, &stem, max_rows.map(|n| n as usize))
+    });
+    join.await.map_err(|e| MynxError::internal(e.to_string()))?
+}
+
 /// List result images/files in a run directory.
 #[tauri::command]
 pub async fn rnaseq_list_result_files(
     run_dir: String,
 ) -> Result<Vec<ResultFileItem>, MynxError> {
-    let join = tauri::async_runtime::spawn_blocking(move || {
-        Ok::<_, MynxError>(mynx_rnaseq::list_result_files(&run_dir))
-    });
+    let join = tauri::async_runtime::spawn_blocking(move || mynx_rnaseq::list_result_files(&run_dir));
     join.await.map_err(|e| MynxError::internal(e.to_string()))?
 }
 
@@ -248,6 +270,35 @@ fn resolve_run_name(raw: &str) -> Result<String, MynxError> {
     Ok(name.to_string())
 }
 
+fn reserve_run_destination(
+    output_base: &str,
+    run_name: &str,
+    steps: &[String],
+) -> Result<(), MynxError> {
+    if !steps
+        .iter()
+        .any(|step| matches!(step.as_str(), "all" | "de"))
+    {
+        return Ok(());
+    }
+    let base_dir = std::path::Path::new(output_base);
+    std::fs::create_dir_all(base_dir).map_err(|error| MynxError::io(error.to_string()))?;
+    let run_dir = std::path::Path::new(output_base).join(run_name);
+    match std::fs::create_dir(&run_dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(MynxError::validation(format!(
+                "运行目录已存在或正在使用：{}。为避免新旧分析结果混合，请使用新的运行名称。",
+                run_dir.display()
+            )))
+        }
+        Err(error) => Err(MynxError::io(format!(
+            "无法保留运行目录 {}：{error}",
+            run_dir.display()
+        ))),
+    }
+}
+
 fn auto_run_name(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
     let (year, month, day) = civil_from_days(secs.div_euclid(86_400));
@@ -292,6 +343,44 @@ mod run_name_tests {
         for bad in ["..", "..\\outside", "a/b", "C:x", "name.", "a|b"] {
             assert!(resolve_run_name(bad).is_err(), "{bad} should be rejected");
         }
+    }
+
+    #[test]
+    fn full_analysis_rejects_existing_output_but_plot_only_reuse_is_allowed() {
+        let base = std::env::temp_dir().join(format!("mynx_run_guard_{}", now_ms()));
+        let run = base.join("existing");
+        std::fs::create_dir_all(&run).unwrap();
+        let base = base.to_string_lossy().into_owned();
+        assert!(reserve_run_destination(&base, "existing", &["de".into()]).is_err());
+        assert!(reserve_run_destination(&base, "existing", &["plots".into()]).is_ok());
+        assert!(reserve_run_destination(&base, "new", &["de".into()]).is_ok());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn concurrent_analyses_cannot_reserve_the_same_run_directory() {
+        let base = std::env::temp_dir().join(format!("mynx_run_race_{}", now_ms()));
+        std::fs::create_dir_all(&base).unwrap();
+        let base = base.to_string_lossy().into_owned();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let base = base.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    reserve_run_destination(&base, "same", &["de".into()]).is_ok()
+                })
+            })
+            .collect();
+        barrier.wait();
+        let successes = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .filter(|success| *success)
+            .count();
+        assert_eq!(successes, 1);
+        let _ = std::fs::remove_dir_all(base);
     }
 }
 
@@ -546,22 +635,28 @@ pub async fn rnaseq_enrichr_plot_r(
         return Err(MynxError::io(format!("创建临时输出目录失败: {e}")));
     }
 
+    if request.file_stem.contains('/') || request.file_stem.contains('\\') || request.file_stem.contains("..") {
+        job.fail("文件名不能包含路径分隔符或 ..");
+        return Err(MynxError::validation("文件名不能包含路径分隔符或 .."));
+    }
+
     let mut staged_req = request.clone();
     staged_req.output_dir = stage_out.to_string_lossy().into_owned();
     let params_path = stage_guard.0.join("params.json");
-    let json = serde_json::to_string_pretty(&staged_req)
-        .map_err(|e| MynxError::internal(e.to_string()))?;
-    std::fs::write(&params_path, json)
-        .map_err(|e| MynxError::io(format!("写入临时参数文件失败: {e}")))?;
-
-    let generated = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let generated_ref = generated.clone();
-    let log_sink: mynx_core::r::LogSink = Arc::new(move |level, message| {
-        if let Some(rel) = message.strip_prefix("GENERATED_FILE:") {
-            if let Ok(mut list) = generated_ref.lock() {
-                list.push(rel.trim().to_string());
-            }
+    let json = match serde_json::to_string_pretty(&staged_req) {
+        Ok(j) => j,
+        Err(e) => {
+            job.fail(e.to_string());
+            return Err(MynxError::internal(e.to_string()));
         }
+    };
+    if let Err(e) = std::fs::write(&params_path, json) {
+        let msg = format!("写入临时参数文件失败: {e}");
+        job.fail(&msg);
+        return Err(MynxError::io(msg));
+    }
+
+    let log_sink: mynx_core::r::LogSink = Arc::new(move |level, message| {
         let line = LogLine { v: WIRE_VERSION, ts_ms: now_ms(), level, message };
         let _ = on_log.send(line);
     });
@@ -610,15 +705,50 @@ pub async fn rnaseq_enrichr_plot_r(
     }
 
     let mut final_files = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&stage_out) {
-        for entry in entries.flatten() {
-            let src = entry.path();
-            if src.is_file() {
-                let dst = std::path::Path::new(&request.output_dir).join(entry.file_name());
-                if std::fs::copy(&src, &dst).is_ok() {
-                    final_files.push(dst.to_string_lossy().into_owned());
-                }
+    let entries = match std::fs::read_dir(&stage_out) {
+        Ok(e) => e,
+        Err(e) => {
+            let msg = format!("读取临时输出目录失败: {e}");
+            job.fail(&msg);
+            return Ok(EnrichrPlotExportResult {
+                v: WIRE_VERSION,
+                task_id,
+                status: RunStatus::Failed,
+                files: Vec::new(),
+                error: Some(msg),
+            });
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                let msg = format!("遍历临时输出目录失败: {e}");
+                job.fail(&msg);
+                return Ok(EnrichrPlotExportResult {
+                    v: WIRE_VERSION,
+                    task_id,
+                    status: RunStatus::Failed,
+                    files: Vec::new(),
+                    error: Some(msg),
+                });
             }
+        };
+        let src = entry.path();
+        if src.is_file() {
+            let dst = std::path::Path::new(&request.output_dir).join(entry.file_name());
+            if let Err(e) = std::fs::copy(&src, &dst) {
+                let msg = format!("复制输出文件 {} 失败: {e}", dst.display());
+                job.fail(&msg);
+                return Ok(EnrichrPlotExportResult {
+                    v: WIRE_VERSION,
+                    task_id,
+                    status: RunStatus::Failed,
+                    files: Vec::new(),
+                    error: Some(msg),
+                });
+            }
+            final_files.push(dst.to_string_lossy().into_owned());
         }
     }
     final_files.sort();
@@ -668,6 +798,10 @@ pub async fn rnaseq_local_enrich_run(
             de_csv.display()
         )));
     }
+    let comparison_method = mynx_rnaseq::read_de_summary(&request.run_dir)
+        .ok()
+        .and_then(|rows| rows.into_iter().find(|row| row.comparison == cmp))
+        .map(|row| row.method);
 
     let script_path = resource_script_path(&app, "rnaseq_enrichment_plot.R")?;
     let mode_tag = match request.mode {
@@ -707,6 +841,7 @@ pub async fn rnaseq_local_enrich_run(
         "task": "local_enrich",
         "mode": request.mode,
         "deCsv": stage_de.to_string_lossy(),
+        "sourceDeCsv": de_csv.to_string_lossy(),
         "outputDir": stage_out.to_string_lossy(),
         "comparison": cmp,
         "organism": request.organism,
@@ -716,12 +851,24 @@ pub async fn rnaseq_local_enrich_run(
         "qvalueCutoff": request.qvalue_cutoff,
         "topN": request.top_n,
         "geneIdType": request.gene_id_type,
+        "rankMetric": request.rank_metric.as_deref().unwrap_or("stat"),
+        "analysisMethod": comparison_method,
+        "minGsSize": request.min_gs_size.unwrap_or(15),
+        "maxGsSize": request.max_gs_size.unwrap_or(500),
     });
     let params_path = stage_guard.0.join("params.json");
-    let json = serde_json::to_string_pretty(&payload)
-        .map_err(|e| MynxError::internal(e.to_string()))?;
-    std::fs::write(&params_path, json)
-        .map_err(|e| MynxError::io(format!("写入临时参数失败: {e}")))?;
+    let json = match serde_json::to_string_pretty(&payload) {
+        Ok(j) => j,
+        Err(e) => {
+            job.fail(e.to_string());
+            return Err(MynxError::internal(e.to_string()));
+        }
+    };
+    if let Err(e) = std::fs::write(&params_path, json) {
+        let msg = format!("写入临时参数失败: {e}");
+        job.fail(&msg);
+        return Err(MynxError::io(msg));
+    }
 
     let log_sink: mynx_core::r::LogSink = Arc::new(move |level, message| {
         let line = LogLine { v: WIRE_VERSION, ts_ms: now_ms(), level, message };
@@ -769,35 +916,90 @@ pub async fn rnaseq_local_enrich_run(
         });
     }
 
-    let target_dir = run_path
+    let output_parent = run_path
         .join("enrichment_local")
         .join(format!("{}_{}", mode_tag.to_lowercase(), cmp));
-    let _ = std::fs::create_dir_all(&target_dir);
+    if let Err(e) = std::fs::create_dir_all(&output_parent) {
+        job.fail(e.to_string());
+        return Err(MynxError::io(format!("创建本地富集目录失败: {e}")));
+    }
+    let revision = format!("analysis_{}_{}", now_ms(), task_id);
+    let target_dir = output_parent.join(&revision);
+    let staged_target = output_parent.join(format!(".{revision}.tmp"));
+    if let Err(e) = std::fs::create_dir(&staged_target) {
+        job.fail(e.to_string());
+        return Err(MynxError::io(format!("创建本地富集暂存目录失败: {e}")));
+    }
 
     let mut plot_files = Vec::new();
     let mut terms: Vec<LocalEnrichTerm> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&stage_out) {
-        for entry in entries.flatten() {
-            let src = entry.path();
-            if !src.is_file() {
-                continue;
-            }
-            let fname = entry.file_name().to_string_lossy().into_owned();
-            if fname == "terms.json" {
-                if let Ok(txt) = std::fs::read_to_string(&src) {
-                    if let Ok(parsed) = serde_json::from_str::<Vec<LocalEnrichTerm>>(&txt) {
-                        terms = parsed;
-                    }
-                }
-            }
-            let dst = target_dir.join(&fname);
-            if std::fs::copy(&src, &dst).is_ok() {
-                let low = fname.to_ascii_lowercase();
-                if low.ends_with(".png") || low.ends_with(".svg") || low.ends_with(".pdf") {
-                    plot_files.push(dst.to_string_lossy().into_owned());
-                }
-            }
+    let entries = match std::fs::read_dir(&stage_out) {
+        Ok(entries) => entries,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staged_target);
+            job.fail(e.to_string());
+            return Err(MynxError::io(format!("读取本地富集产物失败: {e}")));
         }
+    };
+    let mut has_analysis_record = false;
+    let mut has_terms_file = false;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&staged_target);
+                job.fail(e.to_string());
+                return Err(MynxError::io(format!("读取本地富集产物失败: {e}")));
+            }
+        };
+        let src = entry.path();
+        if !src.is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if fname == "analysis.json" {
+            has_analysis_record = true;
+        }
+        if fname == "terms.json" {
+            has_terms_file = true;
+            let txt = match std::fs::read_to_string(&src) {
+                Ok(txt) => txt,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&staged_target);
+                    job.fail(e.to_string());
+                    return Err(MynxError::io(format!("读取本地富集结果表失败: {e}")));
+                }
+            };
+            terms = match serde_json::from_str::<Vec<LocalEnrichTerm>>(&txt) {
+                Ok(terms) => terms,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&staged_target);
+                    job.fail(e.to_string());
+                    return Err(MynxError::io(format!("解析本地富集结果表失败: {e}")));
+                }
+            };
+        }
+        let dst = staged_target.join(&fname);
+        if let Err(e) = std::fs::copy(&src, &dst) {
+            let _ = std::fs::remove_dir_all(&staged_target);
+            job.fail(e.to_string());
+            return Err(MynxError::io(format!("保存本地富集产物失败: {e}")));
+        }
+        let low = fname.to_ascii_lowercase();
+        if low.ends_with(".png") || low.ends_with(".svg") || low.ends_with(".pdf") {
+            plot_files.push(target_dir.join(&fname).to_string_lossy().into_owned());
+        }
+    }
+    if !has_analysis_record || !has_terms_file {
+        let _ = std::fs::remove_dir_all(&staged_target);
+        let msg = "本地富集缺少 analysis.json 或 terms.json，已拒绝保存不完整结果";
+        job.fail(msg);
+        return Err(MynxError::internal(msg));
+    }
+    if let Err(e) = std::fs::rename(&staged_target, &target_dir) {
+        let _ = std::fs::remove_dir_all(&staged_target);
+        job.fail(e.to_string());
+        return Err(MynxError::io(format!("提交本地富集结果目录失败: {e}")));
     }
     plot_files.sort();
     let saved_str = target_dir.to_string_lossy().into_owned();

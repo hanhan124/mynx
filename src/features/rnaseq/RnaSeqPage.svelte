@@ -10,15 +10,15 @@
   import IconFileImport from "@tabler/icons-svelte/icons/file-import";
   import IconFlask from "@tabler/icons-svelte/icons/flask";
   import IconFolderOpen from "@tabler/icons-svelte/icons/folder-open";
+  import IconHelpCircle from "@tabler/icons-svelte/icons/help-circle";
   import IconHistory from "@tabler/icons-svelte/icons/history";
   import IconPackage from "@tabler/icons-svelte/icons/package";
-  import IconPalette from "@tabler/icons-svelte/icons/palette";
   import IconPhoto from "@tabler/icons-svelte/icons/photo";
-  import IconPlayerPlay from "@tabler/icons-svelte/icons/player-play";
   import IconPlayerStop from "@tabler/icons-svelte/icons/player-stop";
   import IconRefresh from "@tabler/icons-svelte/icons/refresh";
   import IconSettings from "@tabler/icons-svelte/icons/settings";
   import IconTerminal from "@tabler/icons-svelte/icons/terminal-2";
+  import IconTrash from "@tabler/icons-svelte/icons/trash";
   import { t } from "../../app/i18n.svelte";
   import { pushToast } from "../../app/state.svelte";
   import CopyableText from "../../components/CopyableText.svelte";
@@ -26,17 +26,19 @@
   import DesignStep from "./DesignStep.svelte";
   import EnrichStep from "./EnrichStep.svelte";
   import ImportStep from "./ImportStep.svelte";
-  import PlotsStep from "./PlotsStep.svelte";
   import ResultsExplorer from "./ResultsExplorer.svelte";
-  import { pickOpenDir } from "./client.js";
+  import RnaSeqHelpModes from "./RnaSeqHelpModes.svelte";
+  import { confirmDialog, pickOpenDir } from "./client.js";
   import {
     enrichrState,
+    clearEnrichmentRunState,
     importMatrixCsvPath,
     syncEnrichmentForRunDir,
   } from "./enrichr-state.svelte";
   import {
     baseName,
     parseRunProgressStage,
+    replicationRegimeOf,
     validComparisonsOf,
     type PipelineStage,
   } from "./model.js";
@@ -44,6 +46,7 @@
     cancelRun,
     canGoStep,
     checkRDependencies,
+    clearCurrentDataset,
     goStep,
     importCounts,
     initRnaseq,
@@ -53,17 +56,15 @@
     loadResultDir,
     rnaseq,
     saveConfigToDialog,
-    startRun,
     type RunPhase,
     type StepId,
   } from "./state.svelte";
 
-  const STAGES: Array<{ id: Exclude<StepId, "history">; labelKey: string }> = [
-    { id: "import", labelKey: "rnaseq.stageData" },
-    { id: "design", labelKey: "rnaseq.stageDesign" },
-    { id: "results", labelKey: "rnaseq.stageResults" },
-    { id: "plots", labelKey: "rnaseq.stagePlots" },
-    { id: "enrich", labelKey: "rnaseq.stageEnrich" },
+  const STAGES: Array<{ id: Exclude<StepId, "history" | "plots">; labelKey: string; hintKey: string }> = [
+    { id: "import", labelKey: "rnaseq.stageData", hintKey: "rnaseq.stageHintImport" },
+    { id: "design", labelKey: "rnaseq.stageDesign", hintKey: "rnaseq.stageHintDesign" },
+    { id: "results", labelKey: "rnaseq.stageResultsAndPlots", hintKey: "rnaseq.stageHintResults" },
+    { id: "enrich", labelKey: "rnaseq.stageEnrich", hintKey: "rnaseq.stageHintEnrich" },
   ];
 
   const PIPELINE_STEPS: Array<{ id: Exclude<PipelineStage, "idle" | "done">; labelKey: string }> = [
@@ -83,20 +84,45 @@
 
   const cfg = $derived(rnaseq.config);
   const running = $derived(rnaseq.status === "running");
+  const clearBlockedByTask = $derived(
+    running || rnaseq.importPhase === "running" || enrichrState.status === "running" ||
+    enrichrState.localStatus === "running" || enrichrState.rPlotPhase === "running",
+  );
+  const hasCurrentDataset = $derived(
+    Boolean(
+      rnaseq.resultDir || rnaseq.hasResult || cfg.data_file || rnaseq.importData ||
+      Object.keys(cfg.groups).length || Object.keys(cfg.batch).length ||
+      cfg.comparisons.length || Object.keys(cfg.sample_labels).length,
+    ),
+  );
+  const clearDatasetReason = $derived(
+    clearBlockedByTask
+      ? t("rnaseq.clearDatasetBusy")
+      : hasCurrentDataset
+        ? undefined
+        : t("rnaseq.clearDatasetUnavailable"),
+  );
   const deReady = $derived(
     Object.keys(cfg.groups).length >= 2 && validComparisonsOf(cfg).length >= 1,
   );
   const pipeStage = $derived(parseRunProgressStage(rnaseq.logs, running));
   const rMissingCount = $derived(rnaseq.rDeps?.missing.length ?? 0);
+  const regimeInfo = $derived(replicationRegimeOf(cfg));
+  const activeStageId = $derived<Exclude<StepId, "history" | "plots">>(
+    rnaseq.step === "plots" ? "results" : rnaseq.step === "history" ? "results" : rnaseq.step,
+  );
+  const activeStageHint = $derived(
+    STAGES.find((s) => s.id === activeStageId)?.hintKey ?? "rnaseq.stageHintImport",
+  );
 
   let elapsedSec = $state(0);
   let mainEl: HTMLElement | null = $state(null);
   let logEl: HTMLDivElement | null = $state(null);
   let logDrawerOpen = $state(false);
-  let runMenuOpen = $state(false);
   const hasLockedStage = $derived(STAGES.some(({ id }) => !canGoStep(id)));
   let historyModalOpen = $state(false);
   let rDepsModalOpen = $state(false);
+  let guideModalOpen = $state(false);
 
   $effect(() => {
     void initRnaseq();
@@ -191,27 +217,11 @@
     }
   }
 
-  function stageReady(step: Exclude<StepId, "history">): boolean {
+  function stageReady(step: Exclude<StepId, "history" | "plots">): boolean {
     if (step === "import") return !!cfg.data_file;
     if (step === "design") return deReady;
-    if (step === "results") return rnaseq.hasResult;
-    if (step === "plots") return rnaseq.hasResult || !!cfg.data_file;
+    if (step === "results") return rnaseq.hasResult || rnaseq.resultFiles.length > 0 || !!cfg.data_file;
     return enrichrState.clusters.length > 0 || enrichrState.result !== null || enrichrState.localResult !== null;
-  }
-
-  async function runAll(): Promise<void> {
-    runMenuOpen = false;
-    if (await startRun(["de", "heatmap", "plots"])) rnaseq.step = "results";
-  }
-
-  async function runDe(): Promise<void> {
-    runMenuOpen = false;
-    if (await startRun(["de"])) rnaseq.step = "results";
-  }
-
-  async function runPlotsOnly(): Promise<void> {
-    runMenuOpen = false;
-    await startRun(["heatmap", "plots"]);
   }
 
   async function copyLog(): Promise<void> {
@@ -228,6 +238,25 @@
     if (!dir) return;
     const ok = await loadResultDir(dir);
     if (ok) rnaseq.step = "results";
+  }
+
+  async function clearDataset(): Promise<void> {
+    if (
+      rnaseq.status === "running" ||
+      rnaseq.importPhase === "running" ||
+      enrichrState.status === "running" ||
+      enrichrState.localStatus === "running" ||
+      enrichrState.rPlotPhase === "running"
+    ) return;
+    const ok = await confirmDialog({
+      title: t("rnaseq.clearDatasetTitle"),
+      message: t("rnaseq.clearDatasetConfirm"),
+      kind: "warning",
+    });
+    if (!ok) return;
+    clearCurrentDataset();
+    clearEnrichmentRunState();
+    pushToast("success", t("rnaseq.clearDatasetDone"));
   }
 
   function openHistoryModal(): void {
@@ -253,15 +282,13 @@
 
 </script>
 
-{#snippet stageIcon(id: Exclude<StepId, "history">)}
+{#snippet stageIcon(id: Exclude<StepId, "history" | "plots">)}
   {#if id === "import"}
     <IconFileImport size={14} stroke={1.75} aria-hidden="true" />
   {:else if id === "design"}
     <IconFlask size={14} stroke={1.75} aria-hidden="true" />
   {:else if id === "results"}
     <IconPhoto size={14} stroke={1.75} aria-hidden="true" />
-  {:else if id === "plots"}
-    <IconPalette size={14} stroke={1.75} aria-hidden="true" />
   {:else}
     <IconDna2 size={14} stroke={1.75} aria-hidden="true" />
   {/if}
@@ -271,9 +298,17 @@
   <h1 class="mynx-page-title sr-only">{t("rnaseq.title")}</h1>
 
   {#if !rnaseq.configReady}
-    <div class="mynx-card flex items-center gap-2 p-4 text-callout text-text-secondary">
-      <IconRefresh size={14} stroke={1.75} aria-hidden="true" />
-      {t("common.loading")}
+    <div class="mynx-card flex flex-wrap items-center gap-3 p-4 text-callout text-text-secondary" role={rnaseq.configInitFailed ? "alert" : "status"}>
+      {#if rnaseq.configInitFailed}
+        <span class="min-w-0 flex-1">{t("rnaseq.configLoadFailed")}</span>
+        <button type="button" class="mynx-btn mynx-btn-primary" onclick={() => void initRnaseq()}>
+          <IconRefresh size={14} stroke={1.75} aria-hidden="true" />
+          {t("common.retry")}
+        </button>
+      {:else}
+        <IconRefresh size={14} stroke={1.75} aria-hidden="true" />
+        {t("common.loading")}
+      {/if}
     </div>
   {:else}
     <header class="mynx-card shrink-0">
@@ -282,7 +317,7 @@
           class="mynx-input w-full"
           aria-label={t("layout.workflowStage")}
           aria-describedby={hasLockedStage ? "rna-stage-requirement" : undefined}
-          value={rnaseq.step}
+          value={activeStageId}
           onchange={(event) => goStep(event.currentTarget.value as StepId)}
         >
           {#each STAGES as stage, index (stage.id)}
@@ -294,7 +329,7 @@
       </div>
       <nav aria-label={t("layout.workflowStage")} class="rna-stages gap-1 p-2">
         {#each STAGES as stage, idx (stage.id)}
-          {@const active = rnaseq.step === stage.id}
+          {@const active = activeStageId === stage.id}
           {@const ready = stageReady(stage.id)}
           <button
             type="button"
@@ -319,13 +354,51 @@
           </button>
         {/each}
       </nav>
-      {#if hasLockedStage}
-        <p id="rna-stage-requirement" class="px-3 pb-2 text-footnote text-text-secondary">
-          {t("rnaseq.goImportFirst")}
-        </p>
-      {/if}
+      <div class="flex flex-wrap items-center justify-between gap-2 px-3 pb-2 text-footnote text-text-secondary">
+        <span id={hasLockedStage ? "rna-stage-requirement" : undefined}>
+          {hasLockedStage && activeStageId === "import" ? t("rnaseq.goImportFirst") : t(activeStageHint)}
+        </span>
+        {#if regimeInfo.regime !== "none"}
+          <span
+            class="mynx-badge {regimeInfo.regime === 'all_replicate'
+              ? 'mynx-badge-success'
+              : regimeInfo.regime === 'all_noreplicate'
+                ? 'mynx-badge-queued'
+                : 'mynx-badge-running'}"
+          >
+            {regimeInfo.regime === "all_replicate"
+              ? t("rnaseq.regimeAllReplicateShort")
+              : regimeInfo.regime === "all_noreplicate"
+                ? t("rnaseq.regimeAllNoReplicateShort")
+                : t("rnaseq.regimeMixedShort")}
+          </span>
+        {/if}
+      </div>
 
       <div class="flex flex-wrap items-center gap-1.5 border-t border-separator px-2 py-1.5">
+        <button
+          type="button"
+          class="mynx-btn mynx-btn-danger h-8 gap-1.5 px-2.5 text-footnote"
+          disabled={!hasCurrentDataset || clearBlockedByTask}
+          title={clearDatasetReason}
+          onclick={() => void clearDataset()}
+        >
+          <IconTrash size={14} stroke={1.75} aria-hidden="true" />
+          <span>{t("rnaseq.clearDatasetBtn")}</span>
+        </button>
+
+        <!-- Workflow Guide Modal Trigger -->
+        <button
+          type="button"
+          class="mynx-btn h-8 gap-1.5 px-2.5 text-footnote"
+          onclick={() => (guideModalOpen = true)}
+          aria-label={t("rnaseq.workflowGuideBtn")}
+          title={t("rnaseq.workflowGuideBtn")}
+        >
+          <IconHelpCircle size={14} stroke={1.75} class="text-accent" aria-hidden="true" />
+          <span class="hidden sm:inline">{t("rnaseq.workflowGuideBtn")}</span>
+        </button>
+
         <!-- R Environment Status Pill -->
         <button
           type="button"
@@ -370,11 +443,11 @@
           </DropdownMenu.Trigger>
           <DropdownMenu.Portal>
             <DropdownMenu.Content class="mynx-popover rna-command-menu" align="end" sideOffset={4}>
-              <DropdownMenu.Item class="rna-command" onSelect={() => void browseResult()}>
+              <DropdownMenu.Item class="rna-command" disabled={running} onSelect={() => void browseResult()}>
                 <IconFolderOpen size={14} stroke={1.75} aria-hidden="true" />
                 {t("rnaseq.loadResult")}
               </DropdownMenu.Item>
-              <DropdownMenu.Item class="rna-command" onSelect={() => void loadConfigFromDialog()}>
+              <DropdownMenu.Item class="rna-command" disabled={running} onSelect={() => void loadConfigFromDialog()}>
                 <IconFileImport size={14} stroke={1.75} aria-hidden="true" />
                 {t("rnaseq.loadConfig")}
               </DropdownMenu.Item>
@@ -386,7 +459,7 @@
           </DropdownMenu.Portal>
         </DropdownMenu.Root>
 
-        <!-- Unified Run Split Button / Cancel -->
+        <!-- Cancel button shown only while a task is actively running -->
         {#if running}
           <button
             type="button"
@@ -397,30 +470,6 @@
             <span>{t("common.cancel")}</span>
             <span class="mynx-mono mynx-num text-footnote opacity-85">{elapsedSec}s</span>
           </button>
-        {:else if cfg.data_file && deReady}
-          <div class="ms-auto inline-flex items-center gap-1">
-            <button type="button" class="mynx-btn mynx-btn-primary h-8" onclick={() => void runAll()}>
-              <IconPlayerPlay size={14} stroke={1.75} aria-hidden="true" />
-              {t("rnaseq.runAll")}
-            </button>
-            <DropdownMenu.Root bind:open={runMenuOpen}>
-              <DropdownMenu.Trigger class="mynx-btn h-8 px-2" aria-label={t("rnaseq.runOptions")}>
-                <IconChevronDown size={13} stroke={2} aria-hidden="true" />
-              </DropdownMenu.Trigger>
-              <DropdownMenu.Portal>
-                <DropdownMenu.Content class="mynx-popover rna-command-menu" align="end" sideOffset={4}>
-                  <DropdownMenu.Item class="rna-command" onSelect={() => void runDe()}>
-                    <IconFlask size={13} stroke={1.75} aria-hidden="true" />
-                    {t("rnaseq.runDeOnly")}
-                  </DropdownMenu.Item>
-                  <DropdownMenu.Item class="rna-command" onSelect={() => void runPlotsOnly()}>
-                    <IconPalette size={13} stroke={1.75} aria-hidden="true" />
-                    {t("rnaseq.runFiguresOnly")}
-                  </DropdownMenu.Item>
-                </DropdownMenu.Content>
-              </DropdownMenu.Portal>
-            </DropdownMenu.Root>
-          </div>
         {/if}
       </div>
       {#if rnaseq.runIssueKey}
@@ -437,10 +486,8 @@
         <ImportStep />
       {:else if rnaseq.step === "design"}
         <DesignStep />
-      {:else if rnaseq.step === "results"}
+      {:else if rnaseq.step === "results" || rnaseq.step === "plots"}
         <ResultsExplorer />
-      {:else if rnaseq.step === "plots"}
-        <PlotsStep />
       {:else}
         <EnrichStep />
       {/if}
@@ -540,7 +587,11 @@
       </button>
     </div>
 
-    {#if rnaseq.history.length === 0}
+    {#if rnaseq.historyPhase === "running"}
+      <p class="py-6 text-center text-callout text-text-secondary" role="status">{t("common.loading")}</p>
+    {:else if rnaseq.historyPhase === "error"}
+      <p class="py-6 text-center text-callout text-danger" role="alert">{t("rnaseq.historyLoadFailed")}</p>
+    {:else if rnaseq.history.length === 0}
       <p class="py-6 text-center text-callout text-text-secondary">{t("rnaseq.historyEmpty")}</p>
     {:else}
       <div class="flex max-h-[55vh] flex-col gap-1.5 overflow-y-auto pr-1">
@@ -561,6 +612,7 @@
             <button
               type="button"
               class="mynx-btn mynx-btn-primary"
+              disabled={running}
               onclick={() => void loadHistoryRun(entry.path)}
             >
               <IconChartDots size={13} stroke={1.75} aria-hidden="true" />
@@ -616,10 +668,15 @@
 
     .rna-stages {
       display: grid;
-      grid-template-columns: repeat(5, minmax(0, 1fr));
+      grid-template-columns: repeat(4, minmax(0, 1fr));
     }
   }
 </style>
+
+<!-- ── Workflow & Mode Guide Modal ────────────────────────────────────── -->
+<Modal bind:open={guideModalOpen} title={t("rnaseq.workflowGuideBtn")} width={720}>
+  <RnaSeqHelpModes />
+</Modal>
 
 <!-- ── R Packages & Live Install Logs Modal ───────────────────────────── -->
 <Modal bind:open={rDepsModalOpen} title={t("rnaseq.rPackages")} width={640}>

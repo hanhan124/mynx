@@ -68,7 +68,10 @@
           "gene_col": 1,
           "drop_empty_gene": true,
           "duplicate_genes": "sum",
-          "rounding": "round"
+          "rounding": "round",
+          "species": "none",
+          "convert_gene_ids": false,
+          "target_id_type": "symbol"
         }
       },
       "groups": {
@@ -86,15 +89,23 @@
         "$ref": "#/$defs/DeOptions",
         "default": {
           "method": "deseq2",
+          "modeling_scope": "global",
           "padj": 0.05,
           "log2fc": 1.0,
           "bcv": 0.4,
           "shrink": "none",
           "use_batch": true,
+          "p_adjust_method": "BH",
+          "fit_type": "parametric",
+          "independent_filtering": true,
+          "cooks_cutoff": true,
+          "norm_method": "TMM",
+          "lfc_threshold_test": false,
           "filter": {
             "method": "filterByExpr",
             "min_count": 10.0,
             "min_total_count": 15.0,
+            "min_cpm": 0.5,
             "min_samples": 2
           }
         }
@@ -118,18 +129,31 @@
           "gene_group_palette": "Dark2",
           "cluster_rows": true,
           "cluster_columns": false,
+          "show_row_dend": false,
+          "show_column_dend": false,
+          "border": false,
+          "show_cell_values": false,
+          "column_split_by_group": false,
+          "row_gap_mm": 1.0,
+          "column_gap_mm": 1.0,
+          "legend_pos": "right",
           "row_distance": "pearson",
           "column_distance": "euclidean",
           "cluster_method": "ward.D2",
           "column_names_rot": 0.0,
           "column_names_side": "top",
+          "row_names_side": "right",
           "group_bar_height": 1.0,
           "cluster_bar_width": 5.0,
           "cluster_bar_side": "left",
           "row_title_rot": 0.0,
           "show_row_title": true,
+          "cluster_label_on_bar": true,
           "row_names_italic": true,
+          "row_names_bold": false,
           "show_column_names": true,
+          "column_names_bold": false,
+          "column_names_italic": false,
           "show_annotation_name": false,
           "group_legend_title": "",
           "show_title": false,
@@ -157,7 +181,9 @@
           "marker_add_missing": true,
           "n_clusters": 3,
           "sample_correlation": true,
+          "correlation_method": "pearson",
           "correlation_palette": "YlOrRd",
+          "correlation_show_numbers": false,
           "correlation_show_annotation_name": false
         }
       },
@@ -177,6 +203,14 @@
           "dpi": 300,
           "font_family": "Arial",
           "base_size": 7.0,
+          "plot_theme": "bw",
+          "show_grid": "major",
+          "title_bold": true,
+          "title_italic": false,
+          "axis_title_bold": false,
+          "axis_title_italic": false,
+          "axis_text_bold": false,
+          "axis_text_italic": false,
           "group_palette": "npg",
           "plot_pad_mm": 2.0,
           "label_halo": true,
@@ -189,8 +223,15 @@
                 1,
                 2
               ],
+              "scale_pca": false,
+              "point_size": 2.2,
+              "point_alpha": 0.95,
+              "shape_by": "none",
               "label_samples": true,
               "ellipse": false,
+              "ellipse_level": 0.95,
+              "ellipse_fill": false,
+              "show_zero_lines": true,
               "legend_pos": "right",
               "square_panel": true,
               "width_mm": 76.0,
@@ -200,7 +241,14 @@
           "volcano": {
             "enabled": true,
             "label_top": 10,
+            "label_italic": true,
+            "label_boxed": false,
+            "highlight_custom_genes": false,
+            "y_metric": "padj",
             "point_size": 0.5,
+            "point_alpha": 0.7,
+            "show_threshold_lines": true,
+            "square_panel": true,
             "width_mm": 78.0,
             "height_mm": 70.0,
             "legend_pos": "right",
@@ -216,6 +264,7 @@
             "deg_summary": true,
             "deg_dotplot": true,
             "gene_expression": true,
+            "gene_expr_style": "box_jitter",
             "upset": true,
             "deg_matrix": true,
             "pca_scree": true,
@@ -266,6 +315,18 @@
           "rounding": {
             "$ref": "#/$defs/CountRounding",
             "default": "round"
+          },
+          "species": {
+            "type": "string",
+            "default": "none"
+          },
+          "convert_gene_ids": {
+            "type": "boolean",
+            "default": false
+          },
+          "target_id_type": {
+            "type": "string",
+            "default": "symbol"
           }
         }
       },
@@ -292,6 +353,10 @@
             "$ref": "#/$defs/DeMethod",
             "default": "deseq2"
           },
+          "modeling_scope": {
+            "type": "string",
+            "default": "global"
+          },
           "padj": {
             "type": "number",
             "format": "double",
@@ -315,12 +380,37 @@
             "type": "boolean",
             "default": true
           },
+          "p_adjust_method": {
+            "type": "string",
+            "default": "BH"
+          },
+          "fit_type": {
+            "type": "string",
+            "default": "parametric"
+          },
+          "independent_filtering": {
+            "type": "boolean",
+            "default": true
+          },
+          "cooks_cutoff": {
+            "type": "boolean",
+            "default": true
+          },
+          "norm_method": {
+            "type": "string",
+            "default": "TMM"
+          },
+          "lfc_threshold_test": {
+            "type": "boolean",
+            "default": false
+          },
           "filter": {
             "$ref": "#/$defs/DeFilter",
             "default": {
               "method": "filterByExpr",
               "min_count": 10.0,
               "min_total_count": 15.0,
+              "min_cpm": 0.5,
               "min_samples": 2
             }
           }
@@ -330,7 +420,8 @@
         "type": "string",
         "enum": [
           "deseq2",
-          "edger"
+          "edger",
+          "limma_voom"
         ]
       },
       "ShrinkMethod": {
@@ -338,7 +429,8 @@
         "enum": [
           "none",
           "apeglm",
-          "ashr"
+          "ashr",
+          "normal"
         ]
       },
       "DeFilter": {
@@ -358,6 +450,11 @@
             "format": "double",
             "default": 15.0
           },
+          "min_cpm": {
+            "type": "number",
+            "format": "double",
+            "default": 0.5
+          },
           "min_samples": {
             "type": "integer",
             "format": "uint32",
@@ -370,6 +467,7 @@
         "type": "string",
         "enum": [
           "filterByExpr",
+          "min_cpm",
           "min_count",
           "none"
         ]
@@ -449,6 +547,52 @@
             "type": "boolean",
             "default": false
           },
+          "show_row_dend": {
+            "type": "boolean",
+            "default": false
+          },
+          "show_column_dend": {
+            "type": "boolean",
+            "default": false
+          },
+          "border": {
+            "type": "boolean",
+            "default": false
+          },
+          "cell_border_color": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "show_cell_values": {
+            "type": "boolean",
+            "default": false
+          },
+          "column_split_by_group": {
+            "type": "boolean",
+            "default": false
+          },
+          "row_gap_mm": {
+            "type": "number",
+            "format": "double",
+            "default": 1.0
+          },
+          "column_gap_mm": {
+            "type": "number",
+            "format": "double",
+            "default": 1.0
+          },
+          "legend_pos": {
+            "$ref": "#/$defs/LegendPos",
+            "default": "right"
+          },
+          "legend_title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "row_distance": {
             "type": "string",
             "default": "pearson"
@@ -469,6 +613,10 @@
           "column_names_side": {
             "$ref": "#/$defs/Side",
             "default": "top"
+          },
+          "row_names_side": {
+            "$ref": "#/$defs/Side",
+            "default": "right"
           },
           "group_bar_height": {
             "type": "number",
@@ -500,13 +648,43 @@
             "type": "boolean",
             "default": true
           },
+          "cluster_label_on_bar": {
+            "type": "boolean",
+            "default": true
+          },
           "row_names_italic": {
             "type": "boolean",
             "default": true
           },
+          "row_names_bold": {
+            "type": "boolean",
+            "default": false
+          },
+          "row_names_size": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
           "show_column_names": {
             "type": "boolean",
             "default": true
+          },
+          "column_names_bold": {
+            "type": "boolean",
+            "default": false
+          },
+          "column_names_italic": {
+            "type": "boolean",
+            "default": false
+          },
+          "column_names_size": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
           },
           "show_annotation_name": {
             "type": "boolean",
@@ -543,6 +721,27 @@
             "minimum": 0,
             "default": 5000
           },
+          "width": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "height": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "row_mm": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
           "use_raster": {
             "type": [
               "boolean",
@@ -576,6 +775,7 @@
         "type": "string",
         "enum": [
           "vst",
+          "rlog",
           "logcpm"
         ]
       },
@@ -583,6 +783,16 @@
         "type": "string",
         "enum": [
           "row",
+          "none"
+        ]
+      },
+      "LegendPos": {
+        "type": "string",
+        "enum": [
+          "right",
+          "bottom",
+          "top",
+          "left",
           "none"
         ]
       },
@@ -644,6 +854,15 @@
             "type": "boolean",
             "default": true
           },
+          "samples": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
           "n_clusters": {
             "type": [
               "integer",
@@ -653,13 +872,41 @@
             "minimum": 0,
             "default": 3
           },
+          "legend_pos": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/LegendPos"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cluster_bar_side": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Side"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "sample_correlation": {
             "type": "boolean",
             "default": true
           },
+          "correlation_method": {
+            "type": "string",
+            "default": "pearson"
+          },
           "correlation_palette": {
             "type": "string",
             "default": "YlOrRd"
+          },
+          "correlation_show_numbers": {
+            "type": "boolean",
+            "default": false
           },
           "correlation_show_annotation_name": {
             "type": "boolean",
@@ -683,8 +930,14 @@
             "minimum": 0
           },
           {
-            "type": "string"
+            "$ref": "#/$defs/TopNAll"
           }
+        ]
+      },
+      "TopNAll": {
+        "type": "string",
+        "enum": [
+          "all"
         ]
       },
       "SelectedHeatmapJob": {
@@ -729,7 +982,8 @@
               "null"
             ],
             "format": "uint32",
-            "minimum": 0
+            "minimum": 0,
+            "default": null
           },
           "options": {
             "$ref": "#/$defs/SelectedHeatmapOptions",
@@ -770,6 +1024,18 @@
               "null"
             ]
           },
+          "cell_border_color": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "show_cell_values": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "show_row_title": {
             "type": [
               "boolean",
@@ -782,6 +1048,33 @@
               "null"
             ],
             "format": "double"
+          },
+          "height": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "legend_pos": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/LegendPos"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cluster_bar_side": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Side"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -811,6 +1104,66 @@
             "type": "number",
             "format": "double",
             "default": 7.0
+          },
+          "plot_theme": {
+            "type": "string",
+            "default": "bw"
+          },
+          "show_grid": {
+            "type": "string",
+            "default": "major"
+          },
+          "title_size": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "title_bold": {
+            "type": "boolean",
+            "default": true
+          },
+          "title_italic": {
+            "type": "boolean",
+            "default": false
+          },
+          "axis_title_size": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "axis_title_bold": {
+            "type": "boolean",
+            "default": false
+          },
+          "axis_title_italic": {
+            "type": "boolean",
+            "default": false
+          },
+          "axis_text_size": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "axis_text_bold": {
+            "type": "boolean",
+            "default": false
+          },
+          "axis_text_italic": {
+            "type": "boolean",
+            "default": false
+          },
+          "legend_text_size": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
           },
           "group_palette": {
             "type": "string",
@@ -843,8 +1196,15 @@
                   1,
                   2
                 ],
+                "scale_pca": false,
+                "point_size": 2.2,
+                "point_alpha": 0.95,
+                "shape_by": "none",
                 "label_samples": true,
                 "ellipse": false,
+                "ellipse_level": 0.95,
+                "ellipse_fill": false,
+                "show_zero_lines": true,
                 "legend_pos": "right",
                 "square_panel": true,
                 "width_mm": 76.0,
@@ -857,7 +1217,14 @@
             "default": {
               "enabled": true,
               "label_top": 10,
+              "label_italic": true,
+              "label_boxed": false,
+              "highlight_custom_genes": false,
+              "y_metric": "padj",
               "point_size": 0.5,
+              "point_alpha": 0.7,
+              "show_threshold_lines": true,
+              "square_panel": true,
               "width_mm": 78.0,
               "height_mm": 70.0,
               "legend_pos": "right",
@@ -876,6 +1243,7 @@
               "deg_summary": true,
               "deg_dotplot": true,
               "gene_expression": true,
+              "gene_expr_style": "box_jitter",
               "upset": true,
               "deg_matrix": true,
               "pca_scree": true,
@@ -919,6 +1287,12 @@
               "type": "string"
             }
           },
+          "palette": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "ntop": {
             "type": "integer",
             "format": "uint32",
@@ -939,13 +1313,51 @@
               2
             ]
           },
+          "scale_pca": {
+            "type": "boolean",
+            "default": false
+          },
+          "point_size": {
+            "type": "number",
+            "format": "double",
+            "default": 2.2
+          },
+          "point_alpha": {
+            "type": "number",
+            "format": "double",
+            "default": 0.95
+          },
+          "shape_by": {
+            "type": "string",
+            "default": "none"
+          },
           "label_samples": {
             "type": "boolean",
             "default": true
           },
+          "label_size": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
           "ellipse": {
             "type": "boolean",
             "default": false
+          },
+          "ellipse_level": {
+            "type": "number",
+            "format": "double",
+            "default": 0.95
+          },
+          "ellipse_fill": {
+            "type": "boolean",
+            "default": false
+          },
+          "show_zero_lines": {
+            "type": "boolean",
+            "default": true
           },
           "legend_pos": {
             "$ref": "#/$defs/LegendPos",
@@ -966,16 +1378,6 @@
             "default": 62.0
           }
         }
-      },
-      "LegendPos": {
-        "type": "string",
-        "enum": [
-          "right",
-          "bottom",
-          "top",
-          "left",
-          "none"
-        ]
       },
       "VolcanoOptions": {
         "type": "object",
@@ -1008,10 +1410,88 @@
               "type": "string"
             }
           },
+          "label_mode": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/VolcanoLabelMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "label_size": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "label_italic": {
+            "type": "boolean",
+            "default": true
+          },
+          "label_boxed": {
+            "type": "boolean",
+            "default": false
+          },
+          "highlight_custom_genes": {
+            "type": "boolean",
+            "default": false
+          },
+          "y_metric": {
+            "type": "string",
+            "default": "padj"
+          },
           "point_size": {
             "type": "number",
             "format": "double",
             "default": 0.5
+          },
+          "point_alpha": {
+            "type": "number",
+            "format": "double",
+            "default": 0.7
+          },
+          "up_color": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "down_color": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ns_color": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "show_threshold_lines": {
+            "type": "boolean",
+            "default": true
+          },
+          "square_panel": {
+            "type": "boolean",
+            "default": true
+          },
+          "xlim": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "ylim": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
           },
           "width_mm": {
             "type": "number",
@@ -1032,6 +1512,14 @@
             "default": false
           }
         }
+      },
+      "VolcanoLabelMode": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "both",
+          "custom"
+        ]
       },
       "AdditionalPlotsOptions": {
         "type": "object",
@@ -1071,6 +1559,10 @@
           "gene_expression": {
             "type": "boolean",
             "default": true
+          },
+          "gene_expr_style": {
+            "type": "string",
+            "default": "box_jitter"
           },
           "upset": {
             "type": "boolean",

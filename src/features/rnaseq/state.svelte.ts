@@ -44,6 +44,7 @@ import {
   autoComparisonName,
   baseName,
   buildMethodsMarkdown,
+  buildReproducibleRScript,
   buildSampleSheetCsv,
   cleanGeneClusters,
   cleanGeneList,
@@ -51,6 +52,7 @@ import {
   parentDir,
   parseSampleSheetCsv,
   requiredPackagesForConfig,
+  effectiveComparisonEngine,
   validComparisonsOf,
 } from "./model.js";
 
@@ -69,6 +71,9 @@ export type PhaseState = "idle" | "running" | "success" | "error" | "cancelled";
 
 export type StepId = "import" | "design" | "plots" | "enrich" | "results" | "history";
 
+export type ResultsSubTab = "overview" | "deg" | "studio" | "gallery";
+export type StudioFigureKind = "overall" | "selected" | "pca" | "volcano" | "qc";
+
 /** Run lifecycle mirror of the legacy state machine (RunStatus). */
 export type RunPhase = "idle" | "running" | "done" | "failed" | "cancelled";
 
@@ -77,11 +82,13 @@ const LOG_CAP = 2000;
 export interface RnaSeqState {
   /** Rust default config has been applied. */
   configReady: boolean;
+  configInitFailed: boolean;
   config: RnaSeqConfig;
   // Import
   importPhase: PhaseState;
   importMessage: string;
   importData: ImportData | null;
+  countRoundingAcknowledged: boolean;
   importSourcePath: string;
   matrixFormat: MatrixFormat;
   // Run
@@ -92,6 +99,7 @@ export interface RnaSeqState {
   // Results
   resultDir: string;
   hasResult: boolean;
+  resultConfigSnapshot: RnaSeqConfig | null;
   /** Monotonic revision incremented on each result reload to bust WebView2 image cache. */
   resultRevision: number;
   deSummary: DeSummaryRow[];
@@ -113,6 +121,8 @@ export interface RnaSeqState {
   installJobId: number | null;
   // UI
   step: StepId;
+  resultsTab: ResultsSubTab;
+  studioFigure: StudioFigureKind;
   tutorialOpen: boolean;
   /** Sample selected for the click-to-assign alternative. */
   selectedSample: string;
@@ -137,16 +147,32 @@ function placeholderConfig(): RnaSeqConfig {
       drop_empty_gene: true,
       duplicate_genes: "sum",
       rounding: "round",
+      species: "none",
+      convert_gene_ids: false,
+      target_id_type: "symbol",
     },
     groups: {},
     de: {
       method: "deseq2",
+      modeling_scope: "global",
       padj: 0.05,
       log2fc: 1,
       bcv: 0.4,
       shrink: "none",
       use_batch: true,
-      filter: { method: "filterByExpr", min_count: 10, min_total_count: 15, min_samples: 2 },
+      p_adjust_method: "BH",
+      fit_type: "parametric",
+      independent_filtering: true,
+      cooks_cutoff: true,
+      norm_method: "TMM",
+      lfc_threshold_test: false,
+      filter: {
+        method: "filterByExpr",
+        min_count: 10,
+        min_total_count: 15,
+        min_cpm: 0.5,
+        min_samples: 2,
+      },
     },
     comparisons: [],
     heatmap: {
@@ -159,19 +185,36 @@ function placeholderConfig(): RnaSeqConfig {
       gene_group_palette: "Dark2",
       cluster_rows: true,
       cluster_columns: false,
+      show_row_dend: false,
+      show_column_dend: false,
+      border: false,
+      cell_border_color: null,
+      show_cell_values: false,
+      column_split_by_group: false,
+      row_gap_mm: 1,
+      column_gap_mm: 1,
+      legend_pos: "right",
+      legend_title: null,
       row_distance: "pearson",
       column_distance: "euclidean",
       cluster_method: "ward.D2",
       column_names_rot: 0,
       column_names_side: "top",
+      row_names_side: "right",
       group_bar_height: 1,
       cluster_bar_width: 5,
       cluster_bar_side: "left",
       row_title_rot: 0,
       show_row_names: null,
       show_row_title: true,
+      cluster_label_on_bar: true,
       row_names_italic: true,
+      row_names_bold: false,
+      row_names_size: null,
       show_column_names: true,
+      column_names_bold: false,
+      column_names_italic: false,
+      column_names_size: null,
       show_annotation_name: false,
       group_legend_title: "",
       show_title: false,
@@ -179,6 +222,9 @@ function placeholderConfig(): RnaSeqConfig {
       font_size: 9,
       marker_font_size: 8,
       max_cluster_rows: 5000,
+      width: null,
+      height: null,
+      row_mm: null,
       use_raster: null,
       raster_quality: 1,
       formats: ["png"],
@@ -194,9 +240,14 @@ function placeholderConfig(): RnaSeqConfig {
       max_genes: 2000,
       marker_genes: [],
       marker_add_missing: true,
+      samples: null,
       n_clusters: 3,
+      legend_pos: null,
+      cluster_bar_side: null,
       sample_correlation: true,
+      correlation_method: "pearson",
       correlation_palette: "YlOrRd",
+      correlation_show_numbers: false,
       correlation_show_annotation_name: false,
     },
     selected_heatmaps: [],
@@ -205,6 +256,18 @@ function placeholderConfig(): RnaSeqConfig {
       dpi: 300,
       font_family: "Arial",
       base_size: 7,
+      plot_theme: "bw",
+      show_grid: "major",
+      title_size: null,
+      title_bold: true,
+      title_italic: false,
+      axis_title_size: null,
+      axis_title_bold: false,
+      axis_title_italic: false,
+      axis_text_size: null,
+      axis_text_bold: false,
+      axis_text_italic: false,
+      legend_text_size: null,
       group_palette: "npg",
       plot_pad_mm: 2,
       label_halo: true,
@@ -215,7 +278,21 @@ function placeholderConfig(): RnaSeqConfig {
         comparisons: null,
         label_top: 10,
         label_genes: null,
+        label_mode: null,
+        label_size: null,
+        label_italic: true,
+        label_boxed: false,
+        highlight_custom_genes: false,
+        y_metric: "padj",
         point_size: 0.5,
+        point_alpha: 0.7,
+        up_color: null,
+        down_color: null,
+        ns_color: null,
+        show_threshold_lines: true,
+        square_panel: true,
+        xlim: null,
+        ylim: null,
         width_mm: 78,
         height_mm: 70,
         legend_pos: "right",
@@ -231,6 +308,7 @@ function placeholderConfig(): RnaSeqConfig {
         deg_summary: true,
         deg_dotplot: true,
         gene_expression: true,
+        gene_expr_style: "box_jitter",
         upset: true,
         deg_matrix: true,
         pca_scree: true,
@@ -250,10 +328,12 @@ function placeholderConfig(): RnaSeqConfig {
 
 export const rnaseq = $state<RnaSeqState>({
   configReady: false,
+  configInitFailed: false,
   config: placeholderConfig(),
   importPhase: "idle",
   importMessage: "",
   importData: null,
+  countRoundingAcknowledged: false,
   importSourcePath: "",
   matrixFormat: "counts_matrix",
   status: "idle",
@@ -262,6 +342,7 @@ export const rnaseq = $state<RnaSeqState>({
   jobId: null,
   resultDir: "",
   hasResult: false,
+  resultConfigSnapshot: null,
   resultRevision: 0,
   deSummary: [],
   resultFiles: [],
@@ -278,6 +359,8 @@ export const rnaseq = $state<RnaSeqState>({
   installLogs: [],
   installJobId: null,
   step: "import",
+  resultsTab: "overview",
+  studioFigure: "overall",
   tutorialOpen: false,
   selectedSample: "",
   dragOver: false,
@@ -305,11 +388,28 @@ export function updateConfig(mutator: (draft: RnaSeqConfig) => void): void {
 }
 
 let initialized = false;
+let cancelRequestedForRun = false;
+let activeRunRequestId = 0;
+let resultReadRequestId = 0;
+let resultSelectionRevision = 0;
+let deTableRequestId = 0;
+let geneExprRequestId = 0;
+let importRequestId = 0;
+let configLoadRequestId = 0;
+let historyRequestId = 0;
+
+export class SupersededImportError extends Error {
+  constructor() {
+    super("Import request was superseded by a newer request");
+    this.name = "SupersededImportError";
+  }
+}
 
 /** Idempotent init: fetch the Rust default config and check R packages. */
 export async function initRnaseq(): Promise<void> {
   if (initialized) return;
   initialized = true;
+  rnaseq.configInitFailed = false;
   try {
     const config = await rnaseqDefaultConfig();
     rnaseq.config = config;
@@ -317,6 +417,7 @@ export async function initRnaseq(): Promise<void> {
     void checkRDependencies();
   } catch (err) {
     initialized = false;
+    rnaseq.configInitFailed = true;
     pushToast("error", localizedError(err));
   }
 }
@@ -328,6 +429,47 @@ export function importReady(): boolean {
     rnaseq.config.data_file === rnaseq.config.input.count_file &&
     rnaseq.importData !== null
   );
+}
+
+/** Clears the active dataset and its design while keeping analysis preferences and saved runs. */
+export function clearCurrentDataset(): void {
+  if (rnaseq.status === "running") return;
+  importRequestId += 1;
+  resultSelectionRevision += 1;
+  rnaseq.config.data_file = "";
+  rnaseq.config.input.count_file = "";
+  rnaseq.config.run_name = "auto";
+  rnaseq.config.groups = {};
+  rnaseq.config.batch = {};
+  rnaseq.config.comparisons = [];
+  rnaseq.config.sample_labels = {};
+  rnaseq.importPhase = "idle";
+  rnaseq.importMessage = "";
+  rnaseq.importData = null;
+  rnaseq.countRoundingAcknowledged = false;
+  rnaseq.importSourcePath = "";
+  rnaseq.selectedSample = "";
+  rnaseq.resultDir = "";
+  rnaseq.hasResult = false;
+  rnaseq.resultConfigSnapshot = null;
+  rnaseq.deSummary = [];
+  rnaseq.resultFiles = [];
+  rnaseq.activeComparison = "";
+  rnaseq.deTable = null;
+  rnaseq.deTablePhase = "idle";
+  rnaseq.geneExpr = null;
+  rnaseq.geneExprPhase = "idle";
+  rnaseq.inspectedGene = "";
+  rnaseq.runIssueKey = null;
+  rnaseq.status = "idle";
+  rnaseq.logs = [];
+  rnaseq.jobId = null;
+  rnaseq.step = "import";
+  rnaseq.resultsTab = "overview";
+  resultReadRequestId += 1;
+  deTableRequestId += 1;
+  geneExprRequestId += 1;
+  cancelRequestedForRun = false;
 }
 
 /** Minimum group size across non-empty groups (Infinity when none). */
@@ -361,48 +503,98 @@ export function poolSamples(): string[] {
  * Imports a counts file via `rnaseq_import_counts` and points the config at
  * the normalized cache. Throws on failure so call sites decide the toast.
  */
-export async function importCounts(path: string, fmt?: MatrixFormat): Promise<ImportData> {
+export async function importCounts(
+  path: string,
+  fmt?: MatrixFormat,
+  preserveDesign = false,
+): Promise<ImportData> {
+  const requestId = ++importRequestId;
   const useFmt: MatrixFormat = fmt ?? rnaseq.matrixFormat;
   rnaseq.matrixFormat = useFmt;
   rnaseq.importPhase = "running";
   rnaseq.importMessage = t("rnaseq.importing");
   try {
-    const input = rnaseq.config.input;
-    const request: ImportRequest = {
-      v: RNASEQ_WIRE_VERSION,
-      path,
-      matrixFormat: useFmt,
-      geneCol: input.gene_col > 0 ? input.gene_col : 1,
-      dropEmptyGene: input.drop_empty_gene,
-      duplicateGenes: input.duplicate_genes,
-      rounding: input.rounding,
-      writeNormalizedCsv: true,
-    };
+    const request = countsImportRequest(path, useFmt, rnaseq.config.input);
     const data = await rnaseqImportCounts(request);
-    rnaseq.importData = data;
-    const actual = data.dataFile || path;
-    rnaseq.config.data_file = actual;
-    rnaseq.config.input.count_file = actual;
-    rnaseq.importSourcePath = data.sourceFile || path;
-    const inputFolder = parentDir(rnaseq.importSourcePath);
-    if (inputFolder && (!rnaseq.config.output_dir.trim() || !rnaseq.outputDirIsCustom)) {
-      rnaseq.config.output_dir = inputFolder;
-      rnaseq.outputDirIsCustom = false;
-    }
-    if (data.matrixFormatApplied) rnaseq.matrixFormat = data.matrixFormatApplied;
+    if (requestId !== importRequestId) throw new SupersededImportError();
+    commitImportedCounts(data, path, preserveDesign);
     rnaseq.importPhase = "success";
     rnaseq.importMessage = "";
     return data;
   } catch (err) {
+    if (requestId !== importRequestId) throw new SupersededImportError();
     rnaseq.importPhase = "error";
     rnaseq.importMessage = detailOf(err);
     throw err;
   }
 }
 
+function countsImportRequest(
+  path: string,
+  matrixFormat: MatrixFormat,
+  input: RnaSeqConfig["input"],
+): ImportRequest {
+  return {
+    v: RNASEQ_WIRE_VERSION,
+    path,
+    matrixFormat,
+    geneCol: input.gene_col > 0 ? input.gene_col : 1,
+    dropEmptyGene: input.drop_empty_gene,
+    duplicateGenes: input.duplicate_genes,
+    rounding: input.rounding,
+    writeNormalizedCsv: true,
+  };
+}
+
+function commitImportedCounts(data: ImportData, path: string, preserveDesign: boolean): void {
+  const source = data.sourceFile || path;
+  const normalizePath = (value: string) => value.replaceAll("/", "\\").replace(/\\+$/, "").toLowerCase();
+  const currentSource = rnaseq.importSourcePath || rnaseq.config.input.count_file;
+  if (!preserveDesign && currentSource && normalizePath(currentSource) !== normalizePath(source)) {
+    rnaseq.config.groups = {};
+    rnaseq.config.batch = {};
+    rnaseq.config.comparisons = [];
+    rnaseq.config.sample_labels = {};
+    rnaseq.selectedSample = "";
+  }
+  resultReadRequestId += 1;
+  resultSelectionRevision += 1;
+  deTableRequestId += 1;
+  geneExprRequestId += 1;
+  rnaseq.resultDir = "";
+  rnaseq.hasResult = false;
+  rnaseq.resultConfigSnapshot = null;
+  rnaseq.deSummary = [];
+  rnaseq.deTable = null;
+  rnaseq.deTablePhase = "idle";
+  rnaseq.resultFiles = [];
+  rnaseq.activeComparison = "";
+  rnaseq.geneExpr = null;
+  rnaseq.geneExprPhase = "idle";
+  rnaseq.inspectedGene = "";
+  rnaseq.importData = data;
+  rnaseq.countRoundingAcknowledged = false;
+  const actual = data.dataFile || path;
+  rnaseq.config.data_file = actual;
+  rnaseq.config.input.count_file = actual;
+  rnaseq.importSourcePath = source;
+  const inputFolder = parentDir(rnaseq.importSourcePath);
+  if (inputFolder && (!rnaseq.config.output_dir.trim() || !rnaseq.outputDirIsCustom)) {
+    rnaseq.config.output_dir = inputFolder;
+    rnaseq.outputDirIsCustom = false;
+  }
+  if (data.matrixFormatApplied) rnaseq.matrixFormat = data.matrixFormatApplied;
+}
+
 /** Warnings from the latest import (display helper; empty when none). */
 export function importWarnings(): string[] {
   return rnaseq.importData?.warnings ?? [];
+}
+
+export function countRoundingAcknowledgementRequired(): boolean {
+  return importWarnings().some((warning) =>
+    /fractional counts|non-integer values|小数 counts|非整数值/i.test(warning),
+  );
 }
 
 /** Label for the applied matrix format chip. */
@@ -612,6 +804,18 @@ export function clearSampleLabels(samples?: readonly string[]): void {
   }
 }
 
+/** Clears all groups and any comparisons referencing them. */
+export function clearAllGroups(): void {
+  rnaseq.config.groups = {};
+  rnaseq.config.comparisons = [];
+  rnaseq.selectedSample = "";
+}
+
+/** Clears all configured DE comparisons. */
+export function clearAllComparisons(): void {
+  rnaseq.config.comparisons = [];
+}
+
 /** Apply heuristically inferred groups (replaces current grouping, syncs comparisons). */
 export function applyAutoGroups(inferred: Record<string, string[]>): void {
   const next: Record<string, string[]> = {};
@@ -636,23 +840,25 @@ export async function importSampleSheetFromDialog(): Promise<boolean> {
   try {
     const text = await readTextFileAt(picked);
     const parsed = parseSampleSheetCsv(text, allSamples());
+    if (parsed.parseError) {
+      pushToast("error", t("rnaseq.sampleSheetParseError"));
+      return false;
+    }
     if (parsed.matchedCount === 0) {
       pushToast("error", t("rnaseq.sampleSheetNoMatch"));
       return false;
     }
-    if (Object.keys(parsed.groups).length > 0) {
-      rnaseq.config.groups = parsed.groups;
-      const validSet = new SvelteSet(Object.keys(parsed.groups));
-      rnaseq.config.comparisons = rnaseq.config.comparisons.filter(
-        (c) => validSet.has(c.case) && validSet.has(c.control),
-      );
+    if (parsed.conflicts.length > 0) {
+      pushToast("error", t("rnaseq.sampleSheetConflict", { conflicts: parsed.conflicts.slice(0, 3).join("; ") }));
+      return false;
     }
-    if (Object.keys(parsed.batch).length > 0) {
-      rnaseq.config.batch = parsed.batch;
-    }
-    for (const [sample, label] of Object.entries(parsed.sampleLabels)) {
-      rnaseq.config.sample_labels[sample] = label;
-    }
+    rnaseq.config.groups = parsed.groups;
+    rnaseq.config.batch = parsed.batch;
+    rnaseq.config.sample_labels = parsed.sampleLabels;
+    const validSet = new SvelteSet(Object.keys(parsed.groups));
+    rnaseq.config.comparisons = rnaseq.config.comparisons.filter(
+      (c) => validSet.has(c.case) && validSet.has(c.control),
+    );
     pushToast(
       "success",
       t("rnaseq.sampleSheetImported", {
@@ -834,10 +1040,28 @@ export function generateAllPairwise(): number {
 /** Legacy pre-run validation order; returns the i18n key of the first failure. */
 export function runValidationFailure(steps: string[]): string | null {
   const cfg = rnaseq.config;
+  if (steps.includes("de") && rnaseq.importPhase === "running") {
+    return "rnaseq.importInProgress";
+  }
   if (!cfg.data_file) return "rnaseq.errDataRequired";
   if (steps.includes("de")) {
-    if (validComparisonsOf(cfg).length === 0) return "rnaseq.errComparisonsRequired";
+    if (countRoundingAcknowledgementRequired() && !rnaseq.countRoundingAcknowledged) {
+      return "rnaseq.countRoundingAcknowledgementRequired";
+    }
+    const comparisons = validComparisonsOf(cfg);
+    if (comparisons.length === 0) return "rnaseq.errComparisonsRequired";
     if (missingBatchSamples().length > 0) return "rnaseq.errBatchIncomplete";
+    const comparisonPaths = comparisons.map((comparison) => effectiveComparisonEngine(comparison, cfg));
+    if (comparisonPaths.some((info) => info.path === "invalid")) {
+      return "rnaseq.errReplicateModeInvalid";
+    }
+    const hasExploratoryComparison = comparisonPaths.some((info) => info.path === "noreplicate");
+    if (hasExploratoryComparison && cfg.de.lfc_threshold_test) {
+      return "rnaseq.errLfcThresholdFixedBcv";
+    }
+    if (hasExploratoryComparison && (!Number.isFinite(cfg.de.bcv) || cfg.de.bcv <= 0)) {
+      return "rnaseq.errBcvInvalid";
+    }
   }
   return null;
 }
@@ -871,23 +1095,42 @@ export function autoRunName(now: Date = new Date()): string {
  * "the newest folder", which could belong to another run). An `auto` name
  * stays `auto` so the next run gets its own folder again.
  */
-async function finishSuccessfulRun(result: RunResult, outputBase: string, keepAuto: boolean): Promise<void> {
+function configSnapshotWithoutSteps(config: RnaSeqConfig): RnaSeqConfig {
+  const snapshot = $state.snapshot(config) as RnaSeqConfig & { steps?: string[] | null };
+  const { steps: _steps, ...rest } = snapshot;
+  void _steps;
+  return structuredClone(rest as RnaSeqConfig);
+}
+
+async function finishSuccessfulRun(
+  result: RunResult,
+  outputBase: string,
+  keepAuto: boolean,
+  analysisConfig: RnaSeqConfig | null,
+): Promise<void> {
   rnaseq.config.output_dir = outputBase;
   if (!keepAuto && result.runName) rnaseq.config.run_name = result.runName;
-  await readResultData(result.outputDir);
+  if (analysisConfig) rnaseq.resultConfigSnapshot = configSnapshotWithoutSteps(analysisConfig);
+  await readResultData(result.outputDir, undefined, true);
 }
 
 /**
  * Runs the engine with the selected steps. The config snapshot carries the
  * `steps` field exactly like the legacy runner did.
  */
-export async function startRun(steps: string[]): Promise<boolean> {
+export async function startRun(
+  steps: string[],
+  patchRunConfig?: (draft: RnaSeqConfig) => void,
+): Promise<boolean> {
   if (rnaseq.status === "running") return false;
   rnaseq.runIssueKey = runValidationFailure(steps);
   if (rnaseq.runIssueKey) return false;
   rnaseq.logs = [];
   rnaseq.status = "running";
+  const requestId = ++activeRunRequestId;
+  const resultSelectionAtStart = resultSelectionRevision;
   rnaseq.jobId = null;
+  cancelRequestedForRun = false;
   const auto = isAutoRunName(rnaseq.config.run_name);
   // Figure-only re-renders (no "de" step) must reuse the active run directory so
   // DE-dependent plots (Volcano, MA, DEG summary/dotplot/UpSet, p-value hist,
@@ -901,30 +1144,86 @@ export async function startRun(steps: string[]): Promise<boolean> {
     : auto
       ? autoRunName()
       : rnaseq.config.run_name.trim();
+  const clampF = (v: unknown, fb: number, min: number, max = Number.POSITIVE_INFINITY): number => {
+    const n = typeof v === "number" ? v : Number(v);
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fb;
+  };
+  const clampI = (v: unknown, fb: number, min: number, max = 1_000_000): number =>
+    Math.round(clampF(v, fb, min, max));
+
+  const baseSnapshot = structuredClone($state.snapshot(rnaseq.config)) as RnaSeqConfig;
   const runCfg: RnaSeqConfig = {
-    ...$state.snapshot(rnaseq.config),
+    ...baseSnapshot,
     output_dir: runOutputDir,
     run_name: runName,
     steps,
   };
+  if (patchRunConfig) patchRunConfig(runCfg);
+  // Defensive sanitization before IPC so cleared/fractional/negative number inputs never fail Rust u32/f64 serde
+  runCfg.de.padj = clampF(runCfg.de.padj, 0.05, 1e-6, 1);
+  runCfg.de.log2fc = clampF(runCfg.de.log2fc, 1, 0);
+  runCfg.de.filter.min_cpm = clampF(runCfg.de.filter.min_cpm, 1, 0);
+  runCfg.de.filter.min_count = clampI(runCfg.de.filter.min_count, 10, 0);
+  runCfg.de.filter.min_total_count = clampI(runCfg.de.filter.min_total_count, 15, 0);
+  runCfg.de.filter.min_samples = clampI(runCfg.de.filter.min_samples, 2, 1);
+  runCfg.heatmap.zlim = clampF(runCfg.heatmap.zlim, 2, 0.1);
+  runCfg.heatmap.dpi = clampI(runCfg.heatmap.dpi, 300, 72, 1200);
+  runCfg.heatmap.font_size = clampF(runCfg.heatmap.font_size, 9, 4, 36);
+  runCfg.heatmap.marker_font_size = clampF(runCfg.heatmap.marker_font_size, 7, 4, 36);
+  runCfg.heatmap.max_cluster_rows = clampI(runCfg.heatmap.max_cluster_rows, 5000, 10);
+  runCfg.heatmap.raster_quality = clampI(runCfg.heatmap.raster_quality, 3, 1, 10);
+  runCfg.overall_heatmap.max_genes = clampI(runCfg.overall_heatmap.max_genes, 2000, 1);
+  if (typeof runCfg.overall_heatmap.top_n === "number") {
+    runCfg.overall_heatmap.top_n = clampI(runCfg.overall_heatmap.top_n, 2000, 1);
+  }
+  if (runCfg.overall_heatmap.n_clusters !== null) {
+    const nc = clampI(runCfg.overall_heatmap.n_clusters, 0, 0);
+    runCfg.overall_heatmap.n_clusters = nc >= 2 ? nc : null;
+  }
+  runCfg.plots.dpi = clampI(runCfg.plots.dpi, 300, 72, 1200);
+  runCfg.plots.base_size = clampF(runCfg.plots.base_size, 7, 4, 36);
+  runCfg.plots.volcano.label_top = clampI(runCfg.plots.volcano.label_top, 10, 0);
+  runCfg.plots.additional.top_n = clampI(runCfg.plots.additional.top_n, 20, 1);
+  runCfg.plots.additional.label_top = clampI(runCfg.plots.additional.label_top, 10, 0);
+  for (const job of runCfg.plots.pca) {
+    job.ntop = clampI(job.ntop, 500, 2);
+    job.pcs = [clampI(job.pcs?.[0], 1, 1, 50), clampI(job.pcs?.[1], 2, 1, 50)];
+  }
+
+  const guardedAppendLog = (line: LogLine): void => {
+    if (requestId !== activeRunRequestId) return;
+    appendLog(line);
+  };
+  const taskStartedAfterMs = Date.now() - 1000;
   try {
-    const result = await rnaseqRun(runCfg, steps, appendLog);
-    rnaseq.status =
-      result.status === "done" ? "done" : result.status === "cancelled" ? "cancelled" : "failed";
+    const runPromise = rnaseqRun(runCfg, steps, guardedAppendLog);
+    void trackStartedRunJob(runName, taskStartedAfterMs, requestId);
+    const result = await runPromise;
+    if (requestId !== activeRunRequestId) return false;
     if (result.status === "done") {
-      const outputBase = runCfg.output_dir.trim() || (await defaultOutputBase());
-      await finishSuccessfulRun(result, outputBase, auto);
+      if (resultSelectionRevision === resultSelectionAtStart) {
+        const outputBase = runCfg.output_dir.trim() || (await defaultOutputBase());
+        if (resultSelectionRevision === resultSelectionAtStart && requestId === activeRunRequestId) {
+          await finishSuccessfulRun(result, outputBase, auto, steps.includes("de") ? runCfg : null);
+        }
+      }
+      if (requestId === activeRunRequestId) {
+        rnaseq.status = "done";
+      }
       if (app.route !== "/rnaseq") pushToast("success", t("rnaseq.runDoneToast"));
       return true;
     } else if (result.status === "cancelled") {
+      rnaseq.status = "cancelled";
       if (app.route !== "/rnaseq") pushToast("info", t("rnaseq.runCancelledToast"));
     } else {
+      rnaseq.status = "failed";
       const message = t("rnaseq.runFailedToast", { code: result.exitCode });
-      appendLog({ v: RNASEQ_WIRE_VERSION, tsMs: Date.now(), level: "error", message });
+      guardedAppendLog({ v: RNASEQ_WIRE_VERSION, tsMs: Date.now(), level: "error", message });
       if (app.route !== "/rnaseq") pushToast("error", message);
     }
   } catch (err) {
-    appendLog({
+    if (requestId !== activeRunRequestId) return false;
+    guardedAppendLog({
       v: RNASEQ_WIRE_VERSION,
       tsMs: Date.now(),
       level: "error",
@@ -932,35 +1231,52 @@ export async function startRun(steps: string[]): Promise<boolean> {
     });
     rnaseq.status = "failed";
     if (app.route !== "/rnaseq") pushToast("error", localizedError(err));
+  } finally {
+    if (requestId === activeRunRequestId) {
+      rnaseq.jobId = null;
+      cancelRequestedForRun = false;
+    }
   }
   return false;
 }
 
-function newestRunningRunJob(tasks: readonly TaskRecord[]): number | null {
-  let best: TaskRecord | null = null;
-  for (const task of tasks) {
-    if (task.kind !== "rnaseqRun") continue;
-    if (task.status !== "running" && task.status !== "queued") continue;
-    if (!best || task.id > best.id) best = task;
-  }
-  return best ? best.id : null;
-}
-
-/** Resolves the running run job id (task center first, list fallback). */
-export async function resolveRunJobId(): Promise<number | null> {
-  const reactive = newestRunningRunJob(app.tasks);
-  if (reactive !== null) return reactive;
-  try {
-    return newestRunningRunJob(await tasksList());
-  } catch {
-    return null;
+async function trackStartedRunJob(runName: string, startedAfterMs: number, requestId: number): Promise<void> {
+  while (requestId === activeRunRequestId && rnaseq.status === "running" && rnaseq.jobId === null) {
+    const listedTasks = await Promise.resolve()
+      .then(() => tasksList())
+      .then((tasks) => tasks ?? [])
+      .catch(() => [] as TaskRecord[]);
+    const match = [...app.tasks, ...listedTasks]
+      .filter(
+        (task) =>
+          task.kind === "rnaseqRun" &&
+          (task.status === "running" || task.status === "queued") &&
+          task.createdAtMs >= startedAfterMs &&
+          task.label === `RNA-seq ${runName}`,
+      )
+      .sort((left, right) => right.id - left.id)[0];
+    if (requestId !== activeRunRequestId) return;
+    if (match) {
+      rnaseq.jobId = match.id;
+      if (cancelRequestedForRun) {
+        try {
+          await rnaseqCancel(match.id);
+        } catch {
+          // The run may already be finished; the terminal result decides the UI.
+        }
+      }
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
   }
 }
 
 export async function cancelRun(): Promise<void> {
-  const jobId = await resolveRunJobId();
-  if (jobId === null) return;
-  rnaseq.jobId = jobId;
+  const jobId = rnaseq.jobId;
+  if (jobId === null) {
+    if (rnaseq.status === "running") cancelRequestedForRun = true;
+    return;
+  }
   try {
     await rnaseqCancel(jobId);
   } catch {
@@ -974,29 +1290,42 @@ export function selectSample(sample: string): void {
 }
 
 /**
- * Step gating: import, history, and enrich are always accessible; design and
- * plots require a data file (or an already-loaded result for plots/results).
- * Plots is no longer locked behind running DE first so users can configure
- * heatmap / PCA / volcano settings ahead of time.
+ * Step gating keeps the results stage reachable so its empty state can guide
+ * new users; design requires a counts path and plots require usable data.
  */
 export function canGoStep(step: StepId): boolean {
-  return !(
-    step !== "import" &&
-    step !== "history" &&
-    step !== "enrich" &&
-    step !== "results" &&
-    !rnaseq.config.data_file &&
-    !(step === "plots" && rnaseq.hasResult)
-  );
+  if (step === "import" || step === "history" || step === "results" || step === "enrich") return true;
+  if (step === "design") {
+    if (rnaseq.importPhase === "running") return false;
+    const hasData = Boolean(rnaseq.config.data_file || rnaseq.importData);
+    return hasData && (!countRoundingAcknowledgementRequired() || rnaseq.countRoundingAcknowledged);
+  }
+  if (step === "plots") {
+    return Boolean(rnaseq.config.data_file || rnaseq.importData || rnaseq.hasResult || rnaseq.resultFiles.length > 0);
+  }
+  return false;
 }
 
 export function goStep(step: StepId): boolean {
   if (!canGoStep(step)) return false;
+  if (step === "plots") {
+    rnaseq.step = "results";
+    rnaseq.resultsTab = "studio";
+    rnaseq.selectedSample = "";
+    void refreshResult();
+    return true;
+  }
   rnaseq.step = step;
   rnaseq.selectedSample = "";
   if (step === "history") void loadHistory();
   if (step === "results") void refreshResult();
   return true;
+}
+
+export function openStudioFigure(figure: StudioFigureKind): void {
+  rnaseq.step = "results";
+  rnaseq.resultsTab = "studio";
+  rnaseq.studioFigure = figure;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1007,23 +1336,36 @@ export function goStep(step: StepId): boolean {
  * Reads DE summary + result files for a run directory. A directory counts
  * as a run result when it yields any image or a DE_summary table.
  */
-async function readResultData(dir: string): Promise<boolean> {
-  rnaseq.resultDir = dir;
+async function readResultData(
+  dir: string,
+  requestId = ++resultReadRequestId,
+  resetTab = false,
+): Promise<boolean> {
   let files: ResultFileItem[];
   let summary: DeSummaryRow[] | null;
+  let resultFilesReadError: unknown = null;
+  let summaryReadError: unknown = null;
   try {
     files = await rnaseqListResultFiles(dir);
-  } catch {
+  } catch (error) {
     files = [];
+    resultFilesReadError = error;
   }
   try {
     summary = await rnaseqReadDeSummary(dir);
-  } catch {
+  } catch (error) {
     summary = null;
+    summaryReadError = error;
   }
+  if (requestId !== resultReadRequestId) return false;
+  if (resultFilesReadError && !isNotFoundError(resultFilesReadError)) return false;
+  if (summaryReadError && files.length === 0 && !isNotFoundError(summaryReadError)) return false;
+  const partialRun = files.length === 0 && summary === null && (await isListedRunDirectory(dir));
+  if (requestId !== resultReadRequestId || (files.length === 0 && summary === null && !partialRun)) return false;
+  rnaseq.resultDir = dir;
   rnaseq.resultFiles = files;
   rnaseq.deSummary = summary ?? [];
-  rnaseq.hasResult = files.length > 0 || summary !== null;
+  rnaseq.hasResult = files.length > 0 || summary !== null || partialRun;
   rnaseq.resultRevision += 1;
   rnaseq.deTable = null;
   rnaseq.deTablePhase = "idle";
@@ -1031,22 +1373,46 @@ async function readResultData(dir: string): Promise<boolean> {
   rnaseq.geneExprPhase = "idle";
   rnaseq.inspectedGene = "";
   rnaseq.activeComparison = rnaseq.deSummary[0]?.comparison ?? "";
+  geneExprRequestId += 1;
+  if (resetTab) rnaseq.resultsTab = rnaseq.deSummary.length > 0 || partialRun ? "overview" : "gallery";
+  deTableRequestId += 1;
   return rnaseq.hasResult;
+}
+
+async function isListedRunDirectory(dir: string): Promise<boolean> {
+  const normalized = dir.replace(/[\\/]+$/, "");
+  const separator = Math.max(normalized.lastIndexOf("/"), normalized.lastIndexOf("\\"));
+  if (separator <= 0) return false;
+  const parent = normalized.slice(0, separator);
+  const name = normalized.slice(separator + 1);
+  try {
+    const runs = await rnaseqListRuns(parent);
+    return runs.some((entry) => entry.name === name);
+  } catch {
+    return false;
+  }
+}
+
+function isNotFoundError(error: unknown): boolean {
+  return error !== null && typeof error === "object" && "code" in error &&
+    (error as { code?: unknown }).code === "notFound";
 }
 
 /** Load full DE gene table for one comparison into Results Explorer. */
 export async function loadDeTable(comparison: string): Promise<void> {
   const dir = currentRunDirCandidate();
   if (!dir || !comparison) return;
+  const requestId = ++deTableRequestId;
   rnaseq.activeComparison = comparison;
   rnaseq.deTablePhase = "running";
   try {
     const data = await rnaseqReadDeTable(dir, comparison);
-    if (rnaseq.activeComparison === comparison) {
+    if (requestId === deTableRequestId && currentRunDirCandidate() === dir && rnaseq.activeComparison === comparison) {
       rnaseq.deTable = data;
       rnaseq.deTablePhase = "success";
     }
   } catch (err) {
+    if (requestId !== deTableRequestId || currentRunDirCandidate() !== dir || rnaseq.activeComparison !== comparison) return;
     rnaseq.deTable = null;
     rnaseq.deTablePhase = "error";
     pushToast("error", localizedError(err));
@@ -1058,17 +1424,21 @@ export async function inspectGeneExpression(gene: string): Promise<void> {
   const dir = currentRunDirCandidate();
   const sym = gene.trim();
   if (!dir || !sym) return;
+  const requestId = ++geneExprRequestId;
   rnaseq.inspectedGene = sym;
+  rnaseq.geneExpr = null;
   rnaseq.geneExprPhase = "running";
   try {
     const data = await rnaseqReadGeneExpression(dir, [sym]);
-    if (rnaseq.inspectedGene === sym) {
+    if (requestId === geneExprRequestId && currentRunDirCandidate() === dir && rnaseq.inspectedGene === sym) {
       rnaseq.geneExpr = data;
       rnaseq.geneExprPhase = "success";
     }
   } catch {
-    rnaseq.geneExpr = null;
-    rnaseq.geneExprPhase = "error";
+    if (requestId === geneExprRequestId && currentRunDirCandidate() === dir && rnaseq.inspectedGene === sym) {
+      rnaseq.geneExpr = null;
+      rnaseq.geneExprPhase = "error";
+    }
   }
 }
 
@@ -1081,6 +1451,91 @@ export function sendGenesToOverallMarkers(genes: readonly string[]): void {
     ...genes,
   ]);
   pushToast("success", t("rnaseq.genesSentToHeatmap", { count: genes.length }));
+}
+
+/** Appends genes to Volcano custom label list (defaulting to Top N + custom mode) and jumps to Volcano studio. */
+export function sendGenesToVolcanoLabels(genes: readonly string[]): void {
+  const existing = rnaseq.config.plots.volcano.label_genes ?? [];
+  const merged = cleanGeneList([...existing, ...genes]);
+  rnaseq.config.plots.volcano.label_genes = merged.length > 0 ? merged : null;
+  if (!rnaseq.config.plots.volcano.label_mode || rnaseq.config.plots.volcano.label_mode === "auto") {
+    rnaseq.config.plots.volcano.label_mode = "both";
+  }
+  rnaseq.config.plots.volcano.enabled = true;
+  openStudioFigure("volcano");
+  pushToast("success", t("rnaseq.genesSentToVolcano", { count: genes.length }));
+}
+
+/** Adds genes as a named cluster for Selected Gene Heatmap and jumps to Selected Heatmap studio. */
+export function sendGenesToSelectedCluster(clusterName: string, genes: readonly string[]): void {
+  const list = cleanGeneList(genes);
+  if (list.length === 0) return;
+  const key = clusterName.trim() || "Selected";
+  const prev = rnaseq.config.gene_clusters[key] ?? [];
+  rnaseq.config.gene_clusters[key] = cleanGeneList([...prev, ...list]);
+  if (rnaseq.config.selected_heatmaps.length === 0) {
+    rnaseq.config.selected_heatmaps.push({
+      name: "gene_clusters",
+      title: t("rnaseq.selectedJobDefaultTitle"),
+      enabled: true,
+      samples: null,
+      gene_groups: null,
+      n_clusters: null,
+      options: {
+        cluster_rows: false,
+        cluster_columns: false,
+        show_row_dend: true,
+        show_column_dend: true,
+        border: false,
+        cell_border_color: null,
+        show_cell_values: null,
+        show_row_title: false,
+        width: 4.5,
+        height: null,
+        legend_pos: null,
+        cluster_bar_side: null,
+      },
+    });
+  } else {
+    rnaseq.config.selected_heatmaps[0].enabled = true;
+  }
+  openStudioFigure("selected");
+  pushToast("success", t("rnaseq.genesSentToSelectedHeatmap", { count: list.length, cluster: key }));
+}
+
+/** Applies a one-click preset to QC & diagnostic additional plots. */
+export function applyAdditionalPlotPreset(preset: "recommended" | "all" | "none"): void {
+  const a = rnaseq.config.plots.additional;
+  if (preset === "none") {
+    a.enabled = false;
+    return;
+  }
+  a.enabled = true;
+  const rec: ReadonlyArray<string> = [
+    "library_size",
+    "expression_distribution",
+    "sample_distance",
+    "deg_summary",
+  ];
+  const allKeys = [
+    "library_size",
+    "expression_distribution",
+    "sample_distance",
+    "deg_summary",
+    "mds",
+    "pca_scree",
+    "ma",
+    "deg_dotplot",
+    "deg_matrix",
+    "upset",
+    "gene_expression",
+    "dispersion",
+    "pvalue_histogram",
+  ] as const;
+  for (const k of allKeys) {
+    a[k] = preset === "all" ? true : rec.includes(k);
+  }
+  a.inferential_annotations = false;
 }
 
 /** Opt-in demo gene sets (replaces old hardcoded RPE defaults). */
@@ -1104,27 +1559,125 @@ export function loadDemoGeneSets(): void {
         show_row_dend: true,
         show_column_dend: true,
         border: false,
+        cell_border_color: null,
+        show_cell_values: null,
         show_row_title: false,
         width: 4.5,
+        height: null,
+        legend_pos: null,
+        cluster_bar_side: null,
       },
     });
   }
   pushToast("success", t("rnaseq.demoGenesLoaded"));
 }
 
-/** Export a publication-ready Methods Markdown file for the current analysis. */
+async function readRunSessionInfo(): Promise<string | null> {
+  const dir = currentRunDirCandidate();
+  if (!dir) return null;
+  try {
+    return await readTextFileAt(joinPath(dir, "logs", "sessionInfo.txt"));
+  } catch {
+    return null;
+  }
+}
+
+/** Export a publication-ready Methods Markdown file (including R sessionInfo when available). */
 export async function exportMethodsMarkdown(): Promise<void> {
-  const md = buildMethodsMarkdown(rnaseq.config, rnaseq.deSummary);
-  const target = await pickSaveFile({
-    defaultPath: "rnaseq_methods.md",
-    filters: [{ name: "Markdown", extensions: ["md"] }],
-  });
+  const sessionInfo = await readRunSessionInfo();
+  const runDir = currentRunDirCandidate();
+  const recorded = await readRecordedAnalysis(runDir);
+  const config = recorded?.config ?? rnaseq.resultConfigSnapshot ?? (!runDir ? rnaseq.config : null);
+  if (!config) {
+    pushToast("error", t("rnaseq.exportConfigUnavailable"));
+    return;
+  }
+  const md = buildMethodsMarkdown(config, rnaseq.deSummary, sessionInfo);
+  let target: string | null;
+  try {
+    target = await pickSaveFile({
+      defaultPath: "rnaseq_methods.md",
+      filters: [{ name: "Markdown", extensions: ["md"] }],
+    });
+  } catch (err) {
+    pushToast("error", localizedError(err));
+    return;
+  }
   if (!target) return;
   try {
     await writeTextFileAt(target, md);
     pushToast("success", t("rnaseq.methodsExported", { path: target }));
   } catch (err) {
     pushToast("error", localizedError(err));
+  }
+}
+
+/** Export a standalone reproducible R script with embedded params and sessionInfo(). */
+export async function exportReproducibleRScript(): Promise<void> {
+  const dir = currentRunDirCandidate();
+  const paramsPath = dir ? joinPath(dir, "prepared", "params.json") : null;
+  const sessionInfo = await readRunSessionInfo();
+  const recorded = dir ? await readRecordedAnalysis(dir) : null;
+  const config = recorded?.config ?? rnaseq.resultConfigSnapshot ?? (!dir ? rnaseq.config : null);
+  if (!config) {
+    pushToast("error", t("rnaseq.exportConfigUnavailable"));
+    return;
+  }
+  const script = buildReproducibleRScript(
+    config,
+    paramsPath,
+    sessionInfo,
+    recorded?.engineSource,
+  );
+  let target: string | null;
+  try {
+    target = await pickSaveFile({
+      defaultPath: "rnaseq_reproducible.R",
+      filters: [{ name: "R Script", extensions: ["R", "r"] }],
+    });
+  } catch (err) {
+    pushToast("error", localizedError(err));
+    return;
+  }
+  if (!target) return;
+  try {
+    await writeTextFileAt(target, script);
+    pushToast("success", t("rnaseq.rScriptExported", { path: target }));
+  } catch (err) {
+    pushToast("error", localizedError(err));
+  }
+}
+
+async function readRecordedAnalysis(
+  runDir: string,
+): Promise<{ config: RnaSeqConfig; engineSource?: string } | null> {
+  try {
+    const latest = JSON.parse(await readTextFileAt(joinPath(runDir, "provenance", "latest.json"))) as {
+      revision?: string;
+    };
+    if (!latest.revision || latest.revision.includes("/") || latest.revision.includes("\\")) return null;
+    const manifest = JSON.parse(
+      await readTextFileAt(joinPath(runDir, "provenance", latest.revision, "analysis.json")),
+    ) as { config?: Partial<RnaSeqConfig>; engine_snapshot?: string };
+    if (!manifest.config) return null;
+    const configSource = manifest.config.data_file && manifest.config.run_name
+      ? manifest.config
+      : await rnaseqLoadParams(runDir);
+    const recordedConfig = await rnaseqMergeConfig(configSource);
+    const snapshotName = manifest.engine_snapshot;
+    if (!snapshotName || snapshotName.includes("/") || snapshotName.includes("\\") || snapshotName.includes("..")) {
+      return { config: recordedConfig };
+    }
+    try {
+      const engineSource = await readTextFileAt(
+        joinPath(runDir, "provenance", latest.revision, snapshotName),
+      );
+      return { config: recordedConfig, engineSource };
+    } catch {
+      return { config: recordedConfig };
+    }
+  } catch {
+    return null;
   }
 }
 
@@ -1140,14 +1693,16 @@ export function currentRunDirCandidate(): string {
 
 /** Re-reads the current run directory (no validation toast). */
 export async function refreshResult(): Promise<boolean> {
+  const requestId = ++resultReadRequestId;
   const dir = currentRunDirCandidate();
   if (!dir) {
     rnaseq.hasResult = false;
+    rnaseq.resultConfigSnapshot = null;
     rnaseq.deSummary = [];
     rnaseq.resultFiles = [];
     return false;
   }
-  return readResultData(dir);
+  return readResultData(dir, requestId);
 }
 
 /**
@@ -1158,35 +1713,60 @@ export async function refreshResult(): Promise<boolean> {
 export async function loadResultDir(path: string): Promise<boolean> {
   const p = (path || "").trim();
   if (!p) return false;
-  const ok = await readResultData(p);
+  resultSelectionRevision += 1;
+  const requestId = ++resultReadRequestId;
+  const ok = await readResultData(p, requestId, true);
+  if (requestId !== resultReadRequestId) return false;
   if (!ok) {
-    rnaseq.resultDir = "";
     pushToast("error", t("rnaseq.errNotRunDir"));
     return false;
   }
+  rnaseq.resultConfigSnapshot = null;
+  rnaseq.importData = null;
+  rnaseq.countRoundingAcknowledged = false;
+  rnaseq.importSourcePath = "";
+  rnaseq.importPhase = "idle";
+  rnaseq.importMessage = "";
+  rnaseq.selectedSample = "";
   const norm = p.replace(/[\\/]+$/, "");
   const runName = baseName(norm);
   const baseDir = parentDir(norm);
   let paramsLoaded = false;
+  let paramsLoadError: unknown = null;
   try {
     const params = await rnaseqLoadParams(p);
     const snapshot = $state.snapshot(params) as RnaSeqConfig & { steps?: string[] | null };
     // Runtime steps are never restored (legacy mergeRunParams).
     const { steps: _steps, ...rest } = snapshot;
     void _steps;
-    rnaseq.config = await rnaseqMergeConfig({ ...rest, output_dir: baseDir, run_name: runName });
+    const merged = await rnaseqMergeConfig({ ...rest, output_dir: baseDir, run_name: runName });
+    if (requestId !== resultReadRequestId) return false;
+    rnaseq.config = merged;
     cleanLoadedConfig();
     paramsLoaded = true;
-  } catch {
-    // No params.json: keep the current config (legacy info toast).
+  } catch (error) {
+    paramsLoadError = error;
   }
+  if (requestId !== resultReadRequestId) return false;
+  if (!paramsLoaded) {
+    rnaseq.config.data_file = "";
+    rnaseq.config.input.count_file = "";
+    rnaseq.config.groups = {};
+    rnaseq.config.batch = {};
+    rnaseq.config.comparisons = [];
+    rnaseq.config.sample_labels = {};
+  }
+  rnaseq.resultConfigSnapshot = paramsLoaded ? configSnapshotWithoutSteps(rnaseq.config) : null;
   rnaseq.config.output_dir = baseDir;
   rnaseq.config.run_name = runName;
   rnaseq.outputDirIsCustom = Boolean(baseDir);
-  pushToast(
-    paramsLoaded ? "success" : "info",
-    t(paramsLoaded ? "rnaseq.resultLoaded" : "rnaseq.resultLoadedNoParams"),
-  );
+  if (paramsLoaded) {
+    pushToast("success", t("rnaseq.resultLoaded"));
+  } else if (isNotFoundError(paramsLoadError)) {
+    pushToast("info", t("rnaseq.resultLoadedNoParams"));
+  } else {
+    pushToast("error", localizedError(paramsLoadError));
+  }
   return true;
 }
 
@@ -1196,13 +1776,25 @@ export async function loadResultDir(path: string): Promise<boolean> {
 
 /** Lists run directories under the current output base (newest first). */
 export async function loadHistory(): Promise<void> {
-  if (rnaseq.historyPhase === "running") return;
+  const requestId = ++historyRequestId;
+  const outputDirAtStart = rnaseq.config.output_dir.trim();
   rnaseq.historyPhase = "running";
   try {
-    const base = rnaseq.config.output_dir.trim() || (await defaultOutputBase());
-    rnaseq.history = await rnaseqListRuns(base);
+    const base = outputDirAtStart || (await defaultOutputBase());
+    const history = await rnaseqListRuns(base);
+    if (requestId !== historyRequestId) return;
+    if (rnaseq.config.output_dir.trim() !== outputDirAtStart) {
+      void loadHistory();
+      return;
+    }
+    rnaseq.history = history;
     rnaseq.historyPhase = "success";
   } catch (err) {
+    if (requestId !== historyRequestId) return;
+    if (rnaseq.config.output_dir.trim() !== outputDirAtStart) {
+      void loadHistory();
+      return;
+    }
     rnaseq.history = [];
     rnaseq.historyPhase = "error";
     pushToast("error", localizedError(err));
@@ -1247,26 +1839,82 @@ export async function loadConfigFromDialog(): Promise<void> {
     filters: [{ name: t("rnaseq.jsonFilter"), extensions: ["json"] }],
   });
   if (!picked) return;
+  const requestId = ++configLoadRequestId;
+  const importIdBeforeLoad = importRequestId;
   try {
     const text = await readTextFileAt(picked);
+    if (requestId !== configLoadRequestId) return;
     const parsed = JSON.parse(text) as Record<string, unknown>;
-    rnaseq.config = await rnaseqMergeConfig(parsed);
-    cleanLoadedConfig();
-    rnaseq.outputDirIsCustom = Boolean(rnaseq.config.output_dir.trim());
+    const candidateConfig = await rnaseqMergeConfig(parsed);
+    if (requestId !== configLoadRequestId) return;
     const input = parsed.input as Record<string, unknown> | undefined;
     const df = typeof parsed.data_file === "string" ? parsed.data_file : "";
     const cf =
       input && typeof input.count_file === "string" ? (input.count_file as string) : "";
-    if (df || cf) {
+    const dataPath = df || cf;
+    let importedData: ImportData | null = null;
+    if (dataPath) {
+      if (requestId !== configLoadRequestId || importRequestId !== importIdBeforeLoad) return;
+      const configImportId = ++importRequestId;
+      rnaseq.importPhase = "running";
+      rnaseq.importMessage = t("rnaseq.importing");
       try {
-        await importCounts(df || cf);
-      } catch {
-        pushToast("info", t("rnaseq.configImportFailed"));
+        importedData = await rnaseqImportCounts(
+          countsImportRequest(dataPath, rnaseq.matrixFormat, candidateConfig.input),
+        );
+      } catch (err) {
+        if (requestId !== configLoadRequestId || importRequestId !== configImportId) return;
+        rnaseq.importPhase = "error";
+        rnaseq.importMessage = detailOf(err);
+        pushToast("error", t("rnaseq.configImportFailed"));
+        return;
       }
+      if (requestId !== configLoadRequestId || importRequestId !== configImportId) return;
+    } else if (requestId !== configLoadRequestId || importRequestId !== importIdBeforeLoad) {
+      return;
+    }
+
+    rnaseq.config = candidateConfig;
+    cleanLoadedConfig();
+    rnaseq.outputDirIsCustom = Boolean(rnaseq.config.output_dir.trim());
+    if (importedData) {
+      commitImportedCounts(importedData, dataPath, true);
+      rnaseq.importPhase = "success";
+      rnaseq.importMessage = "";
+    } else {
+      importRequestId += 1;
+      resultReadRequestId += 1;
+      resultSelectionRevision += 1;
+      deTableRequestId += 1;
+      geneExprRequestId += 1;
+      rnaseq.importData = null;
+      rnaseq.countRoundingAcknowledged = false;
+      rnaseq.importSourcePath = "";
+      rnaseq.config.data_file = "";
+      rnaseq.config.input.count_file = "";
+      rnaseq.config.groups = {};
+      rnaseq.config.batch = {};
+      rnaseq.config.comparisons = [];
+      rnaseq.config.sample_labels = {};
+      rnaseq.importPhase = "idle";
+      rnaseq.importMessage = "";
+      rnaseq.resultDir = "";
+      rnaseq.hasResult = false;
+      rnaseq.resultConfigSnapshot = null;
+      rnaseq.deSummary = [];
+      rnaseq.resultFiles = [];
+      rnaseq.activeComparison = "";
+      rnaseq.deTable = null;
+      rnaseq.deTablePhase = "idle";
+      rnaseq.geneExpr = null;
+      rnaseq.geneExprPhase = "idle";
+      rnaseq.inspectedGene = "";
+      rnaseq.step = "import";
+      rnaseq.resultsTab = "overview";
     }
     pushToast("success", t("rnaseq.configLoaded"));
   } catch (err) {
-    pushToast("error", detailOf(err));
+    if (requestId === configLoadRequestId) pushToast("error", detailOf(err));
   }
 }
 

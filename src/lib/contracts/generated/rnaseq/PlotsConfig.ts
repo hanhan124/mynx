@@ -3,4 +3,4 @@ import type { AdditionalPlotsOptions } from "./AdditionalPlotsOptions.js";
 import type { PcaJob } from "./PcaJob.js";
 import type { VolcanoOptions } from "./VolcanoOptions.js";
 
-export type PlotsConfig = { formats: Array<string>, dpi: number, font_family: string, base_size: number, group_palette: string, plot_pad_mm: number, label_halo: boolean, legend_gap_mm: number, pca: Array<PcaJob>, volcano: VolcanoOptions, additional: AdditionalPlotsOptions, };
+export type PlotsConfig = { formats: Array<string>, dpi: number, font_family: string, base_size: number, plot_theme: string, show_grid: string, title_size: number | null, title_bold: boolean, title_italic: boolean, axis_title_size: number | null, axis_title_bold: boolean, axis_title_italic: boolean, axis_text_size: number | null, axis_text_bold: boolean, axis_text_italic: boolean, legend_text_size: number | null, group_palette: string, plot_pad_mm: number, label_halo: boolean, legend_gap_mm: number, pca: Array<PcaJob>, volcano: VolcanoOptions, additional: AdditionalPlotsOptions, };

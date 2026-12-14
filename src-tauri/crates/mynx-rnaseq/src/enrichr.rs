@@ -2,9 +2,11 @@
 //! persistence (`<run_dir>/enrichment/`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mynx_contracts::enrichr::{
@@ -27,24 +29,46 @@ use crate::results::read_de_summary;
 const SPEEDRICHR_BASE: &str = "https://maayanlab.cloud/speedrichr/api";
 const CATALOG_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const REQUEST_PACING_MS: u64 = 150;
+static ENRICHMENT_ARTIFACT_LOCK: Mutex<()> = Mutex::new(());
+static NEXT_ATOMIC_FILE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn atomic_write(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut attempts = 0;
+    let (temp_path, mut temp_file) = loop {
+        let id = NEXT_ATOMIC_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.{}.{}.tmp", std::process::id(), id));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && attempts < 8 => {
+                attempts += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+
+    let write_result = temp_file
+        .write_all(contents)
+        .and_then(|()| temp_file.sync_all());
+    drop(temp_file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    Ok(())
+}
 
 pub type LogSink = Arc<dyn Fn(LogLevel, String) + Send + Sync>;
 pub type ProgressSink = Arc<dyn Fn(f64) + Send + Sync>;
-
-fn sanitize_filename(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() { "item".into() } else { trimmed.to_string() }
-}
 
 fn fnv1a_hex(parts: &[&str]) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -59,11 +83,34 @@ fn fnv1a_hex(parts: &[&str]) -> String {
     format!("{hash:016x}")
 }
 
+fn cluster_cache_identity(cluster: &EnrichrClusterInput) -> String {
+    let genes = cluster.genes.join("\0");
+    let user_list_id = if cluster.genes.is_empty() {
+        cluster
+            .user_list_id
+            .map(|id| id.to_string())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let short_id = if cluster.genes.is_empty() {
+        cluster.short_id.as_deref().unwrap_or_default()
+    } else {
+        ""
+    };
+    fnv1a_hex(&[&cluster.name, &genes, &user_list_id, short_id])
+}
+
+fn resolved_cluster_cache_identity(name: &str, user_list_id: u64) -> String {
+    let user_list_id = user_list_id.to_string();
+    fnv1a_hex(&[name, &user_list_id])
+}
+
 fn compute_batch_cache_key(request: &EnrichrRunRequest, bg_genes: &[String]) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(request.clusters.len() + 4);
     parts.push(request.portal.slug().to_string());
     for cl in &request.clusters {
-        parts.push(format!("C:{}:{}", cl.name, cl.genes.join(",")));
+        parts.push(format!("C:{}", cluster_cache_identity(cl)));
     }
     if !bg_genes.is_empty() && request.portal.supports_background() {
         parts.push(format!("BG:{}", bg_genes.join(",")));
@@ -217,7 +264,10 @@ fn parse_enrichr_number(value: &serde_json::Value) -> (f64, bool) {
             return (0.0, false);
         }
         if let Ok(parsed) = trimmed.parse::<f64>() {
-            return (if parsed.is_finite() { parsed } else { 0.0 }, parsed.is_infinite());
+            return (
+                if parsed.is_finite() { parsed } else { 0.0 },
+                parsed.is_infinite(),
+            );
         }
     }
     (0.0, false)
@@ -382,7 +432,7 @@ pub async fn fetch_library_catalog(
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(json) = serde_json::to_string(&catalog) {
-            let _ = fs::write(path, json);
+            let _ = atomic_write(&path, json.as_bytes());
         }
     }
 
@@ -569,7 +619,10 @@ pub fn parse_enrichr_response_json(
         if cols.len() < 7 {
             continue;
         }
-        let rank = cols[0].as_u64().map(|n| n as u32).unwrap_or((idx + 1) as u32);
+        let rank = cols[0]
+            .as_u64()
+            .map(|n| n as u32)
+            .unwrap_or((idx + 1) as u32);
         let term_name = cols[1].as_str().unwrap_or("").trim().to_string();
         if term_name.is_empty() {
             continue;
@@ -587,9 +640,14 @@ pub fn parse_enrichr_response_json(
             })
             .unwrap_or_default();
         let (adjusted_p_value, _) = parse_enrichr_number(&cols[6]);
-        let (old_p_value, _) = cols.get(7).map(parse_enrichr_number).unwrap_or((0.0, false));
-        let (old_adjusted_p_value, _) =
-            cols.get(8).map(parse_enrichr_number).unwrap_or((0.0, false));
+        let (old_p_value, _) = cols
+            .get(7)
+            .map(parse_enrichr_number)
+            .unwrap_or((0.0, false));
+        let (old_adjusted_p_value, _) = cols
+            .get(8)
+            .map(parse_enrichr_number)
+            .unwrap_or((0.0, false));
         let overlap_count = overlap_genes.len() as u32;
         let gene_ratio = if input_gene_count > 0 {
             f64::from(overlap_count) / f64::from(input_gene_count)
@@ -746,7 +804,10 @@ pub async fn run_enrichment(
     if use_background {
         log(
             LogLevel::Info,
-            format!("正在上传自定义背景基因集（{} 个基因）到 Speedrichr…", bg_genes.len()),
+            format!(
+                "正在上传自定义背景基因集（{} 个基因）到 Speedrichr…",
+                bg_genes.len()
+            ),
         );
         let bg_text = bg_genes.join("\n");
         let resp = match send_with_cancel(token, "Speedrichr addbackground", || {
@@ -775,18 +836,25 @@ pub async fn run_enrichment(
                 background_id = Some(parsed.backgroundid.clone());
                 log(
                     LogLevel::Info,
-                    format!("Speedrichr 背景注册成功：backgroundid = {}", parsed.backgroundid),
+                    format!(
+                        "Speedrichr 背景注册成功：backgroundid = {}",
+                        parsed.backgroundid
+                    ),
                 );
             }
             Err(e) => {
-                return fail(format!("解析 Speedrichr 背景响应失败: {e}"), RunStatus::Failed);
+                return fail(
+                    format!("解析 Speedrichr 背景响应失败: {e}"),
+                    RunStatus::Failed,
+                );
             }
         }
     }
 
     // Load or initialize cached Enrichr userListIds so resumed runs don't re-upload
     let ids_cache_path = batch_cache_root.as_ref().map(|d| d.join("ids.json"));
-    let mut cached_ids: HashMap<String, CachedClusterIds> = if request.use_cache && !use_background {
+    let mut cached_ids: HashMap<String, CachedClusterIds> = if request.use_cache && !use_background
+    {
         ids_cache_path
             .as_ref()
             .and_then(|p| fs::read_to_string(p).ok())
@@ -819,7 +887,7 @@ pub async fn run_enrichment(
             return fail("富集分析已取消".into(), RunStatus::Cancelled);
         }
 
-        let cleaned_genes = clean_gene_entries(&cluster.genes, !use_background);
+        let mut cleaned_genes = clean_gene_entries(&cluster.genes, !use_background);
         if cleaned_genes.is_empty() && cluster.user_list_id.is_none() {
             log(
                 LogLevel::Warning,
@@ -827,98 +895,123 @@ pub async fn run_enrichment(
             );
             continue;
         }
-
-        let (user_list_id, short_id, submitted_genes) = if !use_background
-            && cleaned_genes.is_empty()
-            && cluster.user_list_id.is_some()
-        {
-            let lid = cluster.user_list_id.unwrap();
-            let genes = match inspect_user_list(request.portal, lid).await {
-                Ok(info) => info.genes,
-                Err(_) => Vec::new(),
-            };
-            (lid, cluster.short_id.clone(), genes)
-        } else if request.use_cache
-            && !use_background
-            && cached_ids.contains_key(&cluster.name)
-        {
-            let hit = &cached_ids[&cluster.name];
-            log(
-                LogLevel::Info,
-                format!(
-                    "复用已缓存 Enrichr 列表 [{}] -> userListId = {}",
-                    cluster.name, hit.user_list_id
-                ),
-            );
-            (hit.user_list_id, hit.short_id.clone(), cleaned_genes.clone())
-        } else {
-            let list_text = cleaned_genes.join("\n");
-            let desc = cluster
-                .description
-                .clone()
-                .filter(|d| !d.trim().is_empty())
-                .unwrap_or_else(|| format!("Mynx cluster: {}", cluster.name));
-            let add_url = if use_background {
-                format!("{SPEEDRICHR_BASE}/addList")
-            } else {
-                format!("{}/addList", request.portal.base_url())
-            };
-            log(
-                LogLevel::Info,
-                format!(
-                    "正在上传基因簇 [{}]（{} 个基因）…",
-                    cluster.name,
-                    cleaned_genes.len()
-                ),
-            );
-            let resp = match send_with_cancel(token, "Enrichr addList", || {
-                let (ct, body) =
-                    build_multipart_form(&[("list", &list_text), ("description", &desc)]);
-                client
-                    .post(&add_url)
-                    .header(reqwest::header::CONTENT_TYPE, ct)
-                    .body(body)
-                    .send()
-            })
-            .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    let status = if token.is_cancelled() {
-                        RunStatus::Cancelled
-                    } else {
-                        RunStatus::Failed
-                    };
-                    return fail(e.message, status);
-                }
-            };
-            let raw = resp.text().await.unwrap_or_default();
-            match serde_json::from_str::<RawAddListResponse>(&sanitize_enrichr_json(&raw)) {
-                Ok(parsed) => {
-                    if request.use_cache && !use_background {
-                        cached_ids.insert(
-                            cluster.name.clone(),
-                            CachedClusterIds {
-                                user_list_id: parsed.user_list_id,
-                                short_id: parsed.short_id.clone(),
-                            },
-                        );
-                        if let Some(ref p) = ids_cache_path {
-                            if let Ok(j) = serde_json::to_string_pretty(&cached_ids) {
-                                let _ = fs::write(p, j);
-                            }
-                        }
+        if use_background && cleaned_genes.is_empty() {
+            if let Some(lid) = cluster.user_list_id {
+                match inspect_user_list(request.portal, lid).await {
+                    Ok(info) => {
+                        cleaned_genes = clean_gene_entries(&info.genes, false);
                     }
-                    (parsed.user_list_id, parsed.short_id, cleaned_genes.clone())
+                    Err(e) => {
+                        log(
+                            LogLevel::Warning,
+                            format!("无法从 userListId={lid} 获取簇 “{}” 的基因列表，已跳过：{e}", cluster.name),
+                        );
+                        continue;
+                    }
                 }
-                Err(e) => {
-                    return fail(
-                        format!("解析簇 [{}] addList 响应失败: {e}", cluster.name),
-                        RunStatus::Failed,
+                if cleaned_genes.is_empty() {
+                    log(
+                        LogLevel::Warning,
+                        format!("簇 “{}”（userListId={lid}）无有效基因，已跳过。", cluster.name),
                     );
+                    continue;
                 }
             }
-        };
+        }
+
+        let (user_list_id, short_id, submitted_genes) =
+            if !use_background && cleaned_genes.is_empty() && cluster.user_list_id.is_some() {
+                let lid = cluster.user_list_id.unwrap();
+                let genes = match inspect_user_list(request.portal, lid).await {
+                    Ok(info) => info.genes,
+                    Err(_) => Vec::new(),
+                };
+                (lid, cluster.short_id.clone(), genes)
+            } else if request.use_cache
+                && !use_background
+                && cached_ids.contains_key(&cluster_cache_identity(cluster))
+            {
+                let hit = &cached_ids[&cluster_cache_identity(cluster)];
+                log(
+                    LogLevel::Info,
+                    format!(
+                        "复用已缓存 Enrichr 列表 [{}] -> userListId = {}",
+                        cluster.name, hit.user_list_id
+                    ),
+                );
+                (
+                    hit.user_list_id,
+                    hit.short_id.clone(),
+                    cleaned_genes.clone(),
+                )
+            } else {
+                let list_text = cleaned_genes.join("\n");
+                let desc = cluster
+                    .description
+                    .clone()
+                    .filter(|d| !d.trim().is_empty())
+                    .unwrap_or_else(|| format!("Mynx cluster: {}", cluster.name));
+                let add_url = if use_background {
+                    format!("{SPEEDRICHR_BASE}/addList")
+                } else {
+                    format!("{}/addList", request.portal.base_url())
+                };
+                log(
+                    LogLevel::Info,
+                    format!(
+                        "正在上传基因簇 [{}]（{} 个基因）…",
+                        cluster.name,
+                        cleaned_genes.len()
+                    ),
+                );
+                let resp = match send_with_cancel(token, "Enrichr addList", || {
+                    let (ct, body) =
+                        build_multipart_form(&[("list", &list_text), ("description", &desc)]);
+                    client
+                        .post(&add_url)
+                        .header(reqwest::header::CONTENT_TYPE, ct)
+                        .body(body)
+                        .send()
+                })
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let status = if token.is_cancelled() {
+                            RunStatus::Cancelled
+                        } else {
+                            RunStatus::Failed
+                        };
+                        return fail(e.message, status);
+                    }
+                };
+                let raw = resp.text().await.unwrap_or_default();
+                match serde_json::from_str::<RawAddListResponse>(&sanitize_enrichr_json(&raw)) {
+                    Ok(parsed) => {
+                        if request.use_cache && !use_background {
+                            cached_ids.insert(
+                                cluster_cache_identity(cluster),
+                                CachedClusterIds {
+                                    user_list_id: parsed.user_list_id,
+                                    short_id: parsed.short_id.clone(),
+                                },
+                            );
+                            if let Some(ref p) = ids_cache_path {
+                                if let Ok(j) = serde_json::to_string_pretty(&cached_ids) {
+                                    let _ = atomic_write(p, j.as_bytes());
+                                }
+                            }
+                        }
+                        (parsed.user_list_id, parsed.short_id, cleaned_genes.clone())
+                    }
+                    Err(e) => {
+                        return fail(
+                            format!("解析簇 [{}] addList 响应失败: {e}", cluster.name),
+                            RunStatus::Failed,
+                        );
+                    }
+                }
+            };
 
         let input_gene_count = if !submitted_genes.is_empty() {
             submitted_genes.len() as u32
@@ -928,7 +1021,7 @@ pub async fn run_enrichment(
 
         let cluster_cache_dir = batch_cache_root
             .as_ref()
-            .map(|d| d.join(sanitize_filename(&cluster.name)));
+            .map(|d| d.join(resolved_cluster_cache_identity(&cluster.name, user_list_id)));
         if request.use_cache {
             if let Some(ref cdir) = cluster_cache_dir {
                 let _ = fs::create_dir_all(cdir);
@@ -943,10 +1036,10 @@ pub async fn run_enrichment(
             done_steps += 1;
             let cache_file = cluster_cache_dir
                 .as_ref()
-                .map(|cdir| cdir.join(format!("{}.json", sanitize_filename(lib))));
+                .map(|cdir| cdir.join(format!("{}.json", fnv1a_hex(&[lib]))));
 
             let mut used_cached_lib = false;
-            let raw_opt: Option<String> = if request.use_cache {
+            let cached_raw: Option<String> = if request.use_cache {
                 cache_file
                     .as_ref()
                     .filter(|p| fs::metadata(p).map(|m| m.len() > 2).unwrap_or(false))
@@ -954,6 +1047,19 @@ pub async fn run_enrichment(
             } else {
                 None
             };
+            let raw_opt = cached_raw
+                .as_ref()
+                .filter(|raw| parse_enrichr_response_json(raw, lib, input_gene_count).is_ok())
+                .cloned();
+            if cached_raw.is_some() && raw_opt.is_none() {
+                if let Some(path) = cache_file.as_ref() {
+                    let _ = fs::remove_file(path);
+                }
+                log(
+                    LogLevel::Warning,
+                    format!("缓存的 {lib} 响应无法解析，已丢弃并重新请求。"),
+                );
+            }
 
             let raw = if let Some(cached_raw) = raw_opt {
                 used_cached_lib = true;
@@ -1026,7 +1132,7 @@ pub async fn run_enrichment(
 
                 if request.use_cache {
                     if let Some(ref p) = cache_file {
-                        let _ = fs::write(p, &fetched);
+                        let _ = atomic_write(p, fetched.as_bytes());
                     }
                 }
                 fetched
@@ -1037,8 +1143,16 @@ pub async fn run_enrichment(
                     if request.max_terms_per_library > 0 {
                         parsed_terms.sort_by(|a, b| {
                             a.rank.cmp(&b.rank).then_with(|| {
-                                let ca = if a.combined_score_infinite { f64::INFINITY } else { a.combined_score };
-                                let cb = if b.combined_score_infinite { f64::INFINITY } else { b.combined_score };
+                                let ca = if a.combined_score_infinite {
+                                    f64::INFINITY
+                                } else {
+                                    a.combined_score
+                                };
+                                let cb = if b.combined_score_infinite {
+                                    f64::INFINITY
+                                } else {
+                                    b.combined_score
+                                };
                                 cb.total_cmp(&ca)
                             })
                         });
@@ -1047,7 +1161,10 @@ pub async fn run_enrichment(
                     all_terms.append(&mut parsed_terms);
                 }
                 Err(e) => {
-                    log(LogLevel::Warning, format!("[{}] {lib}: {}", cluster.name, e.message));
+                    log(
+                        LogLevel::Warning,
+                        format!("[{}] {lib}: {}", cluster.name, e.message),
+                    );
                 }
             }
 
@@ -1094,14 +1211,22 @@ pub async fn run_enrichment(
         libraries,
         used_background: use_background,
         background_id,
-        background_gene_count: if use_background { bg_genes.len() as u32 } else { 0 },
+        background_gene_count: if use_background {
+            bg_genes.len() as u32
+        } else {
+            0
+        },
         clusters: cluster_results,
         saved_dir: None,
         created_at_ms,
         error: None,
         max_terms_per_library: request.max_terms_per_library,
         source_label: request.source_label.clone(),
-        cache_key: if request.use_cache { Some(cache_key) } else { None },
+        cache_key: if request.use_cache {
+            Some(cache_key)
+        } else {
+            None
+        },
         cache_hits,
     };
 
@@ -1117,7 +1242,10 @@ pub async fn run_enrichment(
                     );
                 }
                 Err(e) => {
-                    log(LogLevel::Warning, format!("保存富集结果到运行目录失败: {}", e.message));
+                    log(
+                        LogLevel::Warning,
+                        format!("保存富集结果到运行目录失败: {}", e.message),
+                    );
                 }
             }
         }
@@ -1160,7 +1288,8 @@ pub fn list_heatmap_matrix_files(run_dir: &str) -> Vec<EnrichrMatrixFileInfo> {
 }
 
 fn read_text_with_gbk_fallback(path: &str) -> Result<String, MynxError> {
-    let bytes = fs::read(path).map_err(|e| MynxError::io(format!("读取矩阵文件失败 ({path}): {e}")))?;
+    let bytes =
+        fs::read(path).map_err(|e| MynxError::io(format!("读取矩阵文件失败 ({path}): {e}")))?;
     if let Ok(utf8) = std::str::from_utf8(&bytes) {
         return Ok(utf8.trim_start_matches('\u{feff}').to_string());
     }
@@ -1187,7 +1316,12 @@ pub fn import_heatmap_matrix_csv(path: &str) -> Result<EnrichrMatrixImportResult
 
     let first_norm: Vec<String> = rows[0]
         .iter()
-        .map(|c| c.trim().trim_start_matches('\u{feff}').trim_matches('"').to_lowercase())
+        .map(|c| {
+            c.trim()
+                .trim_start_matches('\u{feff}')
+                .trim_matches('"')
+                .to_lowercase()
+        })
         .collect();
     let cluster_idx_opt = first_norm
         .iter()
@@ -1268,6 +1402,9 @@ pub fn hydrate_xlsx_request_from_cache(
     let Some(ref key) = request.result.cache_key else {
         return;
     };
+    if key.len() != 16 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
     let prev_limit = request.result.max_terms_per_library;
     let needs_more = prev_limit > 0 && (request.top_n == 0 || request.top_n > prev_limit);
     if !needs_more {
@@ -1281,16 +1418,23 @@ pub fn hydrate_xlsx_request_from_cache(
 
     let libs = request.result.libraries.clone();
     for cl in &mut request.result.clusters {
-        let cdir = cache_root.join(sanitize_filename(&cl.cluster_name));
+        let Some(user_list_id) = cl.user_list_id else {
+            continue;
+        };
+        let cdir = cache_root.join(resolved_cluster_cache_identity(
+            &cl.cluster_name,
+            user_list_id,
+        ));
         if !cdir.is_dir() {
             continue;
         }
         let mut hydrated = Vec::new();
         let mut hydrated_any = false;
         for lib in &libs {
-            let file = cdir.join(format!("{}.json", sanitize_filename(lib)));
+            let file = cdir.join(format!("{}.json", fnv1a_hex(&[lib])));
             if let Ok(raw) = fs::read_to_string(&file) {
-                if let Ok(mut parsed) = parse_enrichr_response_json(&raw, lib, cl.input_gene_count) {
+                if let Ok(mut parsed) = parse_enrichr_response_json(&raw, lib, cl.input_gene_count)
+                {
                     hydrated_any = true;
                     hydrated.append(&mut parsed);
                 }
@@ -1304,7 +1448,9 @@ pub fn hydrate_xlsx_request_from_cache(
 
 /// Extract DE Up/Down/Combined gene clusters, background tested genes, and
 /// configured `gene_clusters` from an RNA-seq `run_dir`.
-pub fn extract_de_clusters(request: EnrichrDeExtractRequest) -> Result<EnrichrDeExtractResult, MynxError> {
+pub fn extract_de_clusters(
+    request: EnrichrDeExtractRequest,
+) -> Result<EnrichrDeExtractResult, MynxError> {
     let run_dir = request.run_dir.trim();
     if run_dir.is_empty() {
         return Err(MynxError::validation("运行目录不能为空"));
@@ -1323,7 +1469,7 @@ pub fn extract_de_clusters(request: EnrichrDeExtractRequest) -> Result<EnrichrDe
             }
             target_comparisons.push((
                 s.comparison.clone(),
-                Some(s.padj_cutoff),
+                (s.padj_cutoff > 0.0).then_some(s.padj_cutoff),
                 Some(s.log2fc_cutoff),
             ));
         }
@@ -1331,8 +1477,12 @@ pub fn extract_de_clusters(request: EnrichrDeExtractRequest) -> Result<EnrichrDe
         let mut names = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(cmp_name) = name.strip_prefix("DE_").and_then(|s| s.strip_suffix(".csv")) {
-                if cmp_name != "summary" && (filter_set.is_empty() || filter_set.contains(cmp_name)) {
+            if let Some(cmp_name) = name
+                .strip_prefix("DE_")
+                .and_then(|s| s.strip_suffix(".csv"))
+            {
+                if cmp_name != "summary" && (filter_set.is_empty() || filter_set.contains(cmp_name))
+                {
                     names.push(cmp_name.to_string());
                 }
             }
@@ -1344,11 +1494,18 @@ pub fn extract_de_clusters(request: EnrichrDeExtractRequest) -> Result<EnrichrDe
     }
 
     let mut clusters: Vec<EnrichrClusterInput> = Vec::new();
-    let mut bg_set: HashSet<String> = HashSet::new();
     let mut bg_genes: Vec<String> = Vec::new();
+    let mut bg_reference: Option<HashSet<String>> = None;
     let mut comparisons_found: Vec<String> = Vec::new();
 
     for (cmp_name, default_padj, default_lfc) in target_comparisons {
+        if cmp_name.is_empty()
+            || cmp_name.contains('/')
+            || cmp_name.contains('\\')
+            || cmp_name.contains("..")
+        {
+            return Err(MynxError::validation("DE_summary.csv 含有无效的比较名称"));
+        }
         let csv_path = join_path(&[&de_dir, &format!("DE_{cmp_name}.csv")]);
         let Ok(raw) = fs::read_to_string(&csv_path) else {
             continue;
@@ -1374,6 +1531,7 @@ pub fn extract_de_clusters(request: EnrichrDeExtractRequest) -> Result<EnrichrDe
         let padj_idx = find_col(&["padj", "fdr", "adj.p.val", "adjusted_p_value"]);
         let lfc_idx = find_col(&["log2fc", "log2foldchange", "logfc"]);
         let reg_idx = find_col(&["regulation", "status", "dir"]);
+        let pvalue_idx = find_col(&["pvalue", "p.value", "p_value"]);
 
         let effective_padj = request.padj_cutoff.or(default_padj).unwrap_or(0.05);
         let effective_lfc = request.log2fc_cutoff.or(default_lfc).unwrap_or(1.0);
@@ -1387,6 +1545,8 @@ pub fn extract_de_clusters(request: EnrichrDeExtractRequest) -> Result<EnrichrDe
         }
 
         let mut parsed_genes: Vec<DeGene> = Vec::new();
+        let mut comparison_background = Vec::new();
+        let mut comparison_background_set = HashSet::new();
         for row in rows.iter().skip(1) {
             let Some(raw_gene) = row.get(gene_idx) else {
                 continue;
@@ -1395,8 +1555,16 @@ pub fn extract_de_clusters(request: EnrichrDeExtractRequest) -> Result<EnrichrDe
             if gene.is_empty() {
                 continue;
             }
-            if request.include_background && bg_set.insert(gene.to_uppercase()) {
-                bg_genes.push(gene.clone());
+            let has_testable_pvalue = pvalue_idx
+                .and_then(|i| row.get(i))
+                .and_then(|value| value.trim().parse::<f64>().ok())
+                .is_some_and(|value| value.is_finite() && (0.0..=1.0).contains(&value));
+            let background_eligible = pvalue_idx.is_none() || has_testable_pvalue;
+            if request.include_background
+                && background_eligible
+                && comparison_background_set.insert(gene.to_uppercase())
+            {
+                comparison_background.push(gene.clone());
             }
 
             let padj = padj_idx
@@ -1414,12 +1582,22 @@ pub fn extract_de_clusters(request: EnrichrDeExtractRequest) -> Result<EnrichrDe
                 .map(|v| v.trim())
                 .unwrap_or("");
 
-            let dir = if !use_custom_cutoffs && (reg.eq_ignore_ascii_case("Up") || reg.eq_ignore_ascii_case("Down")) {
-                if reg.eq_ignore_ascii_case("Up") { 1 } else { -1 }
+            let dir = if !use_custom_cutoffs
+                && (reg.eq_ignore_ascii_case("Up") || reg.eq_ignore_ascii_case("Down"))
+            {
+                if reg.eq_ignore_ascii_case("Up") {
+                    1
+                } else {
+                    -1
+                }
             } else if !use_custom_cutoffs && reg.eq_ignore_ascii_case("NS") {
                 0
             } else if padj <= effective_padj && lfc.abs() >= effective_lfc {
-                if lfc >= 0.0 { 1 } else { -1 }
+                if lfc >= 0.0 {
+                    1
+                } else {
+                    -1
+                }
             } else {
                 0
             };
@@ -1498,6 +1676,20 @@ pub fn extract_de_clusters(request: EnrichrDeExtractRequest) -> Result<EnrichrDe
                     user_list_id: None,
                     short_id: None,
                 });
+            }
+        }
+        if request.include_background {
+            match &bg_reference {
+                None => {
+                    bg_genes = comparison_background;
+                    bg_reference = Some(comparison_background_set);
+                }
+                Some(reference) if reference != &comparison_background_set => {
+                    return Err(MynxError::validation(
+                        "所选比较的可检验基因背景不同，Enrichr 批量分析不能共用一个背景。请一次选择一个比较，或关闭“使用实验背景”。",
+                    ));
+                }
+                Some(_) => {}
             }
         }
     }
@@ -1627,7 +1819,7 @@ pub fn build_long_enrichment_delimited(result: &EnrichrRunResult, sep: char) -> 
 pub fn build_cluster_comparison_csv(result: &EnrichrRunResult) -> String {
     let mut out = String::from("\u{feff}");
     let q = |s: &str| -> String {
-        if s.contains(',') || s.contains('"') || s.contains('\n') {
+        if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
             format!("\"{}\"", s.replace('"', "\"\""))
         } else {
             s.to_string()
@@ -1665,18 +1857,16 @@ pub fn build_cluster_comparison_csv(result: &EnrichrRunResult) -> String {
     rows.sort_by(|a, b| {
         let hits_a = a.1.iter().filter(|x| x.is_some()).count();
         let hits_b = b.1.iter().filter(|x| x.is_some()).count();
-        let min_a = a
-            .1
-            .iter()
-            .flatten()
-            .map(|t| t.adjusted_p_value)
-            .fold(f64::INFINITY, f64::min);
-        let min_b = b
-            .1
-            .iter()
-            .flatten()
-            .map(|t| t.adjusted_p_value)
-            .fold(f64::INFINITY, f64::min);
+        let min_a =
+            a.1.iter()
+                .flatten()
+                .map(|t| t.adjusted_p_value)
+                .fold(f64::INFINITY, f64::min);
+        let min_b =
+            b.1.iter()
+                .flatten()
+                .map(|t| t.adjusted_p_value)
+                .fold(f64::INFINITY, f64::min);
         hits_b.cmp(&hits_a).then_with(|| min_a.total_cmp(&min_b))
     });
 
@@ -1719,23 +1909,62 @@ pub fn build_cluster_comparison_csv(result: &EnrichrRunResult) -> String {
     out
 }
 
-pub fn save_enrichment_artifacts(run_dir: &str, result: &EnrichrRunResult) -> Result<String, MynxError> {
+pub fn save_enrichment_artifacts(
+    run_dir: &str,
+    result: &EnrichrRunResult,
+) -> Result<String, MynxError> {
+    let _guard = ENRICHMENT_ARTIFACT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = join_path(&[run_dir, "enrichment"]);
-    fs::create_dir_all(&dir)
-        .map_err(|e| MynxError::io(format!("创建富集输出目录失败: {e}")))?;
+    fs::create_dir_all(&dir).map_err(|e| MynxError::io(format!("创建富集输出目录失败: {e}")))?;
 
-    let latest_path = join_path(&[&dir, "latest.json"]);
     let json = serde_json::to_string_pretty(result)
         .map_err(|e| MynxError::internal(format!("序列化富集结果失败: {e}")))?;
-    fs::write(&latest_path, json).map_err(|e| MynxError::io(format!("写入 latest.json 失败: {e}")))?;
-
     let long_csv = build_long_enrichment_delimited(result, ',');
-    fs::write(join_path(&[&dir, "enrichment_long.csv"]), long_csv)
-        .map_err(|e| MynxError::io(format!("写入 enrichment_long.csv 失败: {e}")))?;
-
     let cmp_csv = build_cluster_comparison_csv(result);
-    fs::write(join_path(&[&dir, "cluster_comparison.csv"]), cmp_csv)
-        .map_err(|e| MynxError::io(format!("写入 cluster_comparison.csv 失败: {e}")))?;
+
+    let runs_dir = join_path(&[&dir, "runs"]);
+    fs::create_dir_all(&runs_dir)
+        .map_err(|e| MynxError::io(format!("创建富集历史目录失败: {e}")))?;
+    let revision = format!("{}_{}", result.created_at_ms, result.task_id);
+    let snapshot = join_path(&[&runs_dir, &revision]);
+    let staged = join_path(&[&runs_dir, &format!(".{revision}.tmp")]);
+    if Path::new(&snapshot).exists() || Path::new(&staged).exists() {
+        return Err(MynxError::io("富集归档编号冲突，拒绝覆盖既有记录"));
+    }
+    fs::create_dir(&staged).map_err(|e| MynxError::io(format!("创建富集归档暂存目录失败: {e}")))?;
+    let stage_result = (|| -> Result<(), MynxError> {
+        fs::write(join_path(&[&staged, "result.json"]), &json)
+            .map_err(|e| MynxError::io(format!("写入富集归档 JSON 失败: {e}")))?;
+        fs::write(join_path(&[&staged, "enrichment_long.csv"]), &long_csv)
+            .map_err(|e| MynxError::io(format!("写入富集归档长表失败: {e}")))?;
+        fs::write(join_path(&[&staged, "cluster_comparison.csv"]), &cmp_csv)
+            .map_err(|e| MynxError::io(format!("写入富集归档比较表失败: {e}")))?;
+        fs::rename(&staged, &snapshot)
+            .map_err(|e| MynxError::io(format!("发布富集归档失败: {e}")))?;
+        Ok(())
+    })();
+    if stage_result.is_err() {
+        let _ = fs::remove_dir_all(&staged);
+        return stage_result.map(|()| dir);
+    }
+
+    atomic_write(
+        Path::new(&join_path(&[&dir, "enrichment_long.csv"])),
+        long_csv.as_bytes(),
+    )
+    .map_err(|e| MynxError::io(format!("写入 enrichment_long.csv 失败: {e}")))?;
+    atomic_write(
+        Path::new(&join_path(&[&dir, "cluster_comparison.csv"])),
+        cmp_csv.as_bytes(),
+    )
+    .map_err(|e| MynxError::io(format!("写入 cluster_comparison.csv 失败: {e}")))?;
+    atomic_write(
+        Path::new(&join_path(&[&dir, "latest.json"])),
+        json.as_bytes(),
+    )
+    .map_err(|e| MynxError::io(format!("写入 latest.json 失败: {e}")))?;
 
     Ok(dir)
 }
@@ -1757,6 +1986,76 @@ pub fn load_latest_enrichment(run_dir: &str) -> Result<Option<EnrichrRunResult>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cache_cluster(
+        name: &str,
+        genes: Vec<&str>,
+        user_list_id: Option<u64>,
+    ) -> EnrichrClusterInput {
+        EnrichrClusterInput {
+            id: name.to_string(),
+            name: name.to_string(),
+            source: if user_list_id.is_some() {
+                EnrichrClusterSourceKind::UserListId
+            } else {
+                EnrichrClusterSourceKind::Custom
+            },
+            genes: genes.into_iter().map(str::to_string).collect(),
+            description: None,
+            user_list_id,
+            short_id: None,
+        }
+    }
+
+    #[test]
+    fn enrichment_cache_identity_separates_remote_lists_and_sanitized_name_collisions() {
+        let remote_a = cache_cluster("Imported list", vec![], Some(101));
+        let remote_b = cache_cluster("Imported list", vec![], Some(202));
+        let slash_name = cache_cluster("Path/Group", vec!["TP53"], None);
+        let cleaned_name = cache_cluster("Path_Group", vec!["TP53"], None);
+        let same_cluster = cache_cluster("Imported list", vec![], Some(101));
+
+        assert_ne!(
+            cluster_cache_identity(&remote_a),
+            cluster_cache_identity(&remote_b)
+        );
+        assert_ne!(
+            cluster_cache_identity(&slash_name),
+            cluster_cache_identity(&cleaned_name)
+        );
+        assert_ne!(
+            resolved_cluster_cache_identity("Imported list", 101),
+            resolved_cluster_cache_identity("Imported list", 202),
+        );
+        assert_eq!(
+            cluster_cache_identity(&remote_a),
+            cluster_cache_identity(&same_cluster)
+        );
+
+        let make_request = |cluster| EnrichrRunRequest {
+            clusters: vec![cluster],
+            ..Default::default()
+        };
+        assert_ne!(
+            compute_batch_cache_key(&make_request(remote_a), &[]),
+            compute_batch_cache_key(&make_request(remote_b), &[]),
+        );
+    }
+
+    #[test]
+    fn atomic_write_replaces_an_existing_cache_file() {
+        let dir = std::env::temp_dir().join(format!("mynx_atomic_cache_{}", now_ms()));
+        fs::create_dir_all(&dir).expect("cache directory");
+        let path = dir.join("entry.json");
+        fs::write(&path, "old payload").expect("old cache");
+        atomic_write(&path, b"complete new payload").expect("atomic replacement");
+        assert_eq!(
+            fs::read(&path).expect("read replacement"),
+            b"complete new payload"
+        );
+        assert_eq!(fs::read_dir(&dir).expect("list cache").count(), 1);
+        fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn sanitizes_unquoted_infinity_and_nan_only_outside_strings() {
@@ -1786,7 +2085,7 @@ mod tests {
         .unwrap();
         fs::write(
             de_dir.join("DE_A_vs_B.csv"),
-            "gene,ave_expr,log2FC,pvalue,padj,regulation\nTP53,100,2.5,0.0001,0.001,Up\nMYC,80,1.8,0.001,0.005,Up\nBRCA1,60,-2.1,0.0002,0.002,Down\nGAPDH,500,0.1,0.8,0.9,NS\n",
+            "gene,ave_expr,log2FC,pvalue,padj,regulation\nTP53,100,2.5,0.0001,0.001,Up\nMYC,80,1.8,0.001,0.005,Up\nBRCA1,60,-2.1,0.0002,0.002,Down\nGAPDH,500,0.1,0.8,0.9,NS\nUNTESTED,3,1,NA,NA,NA\n",
         )
         .unwrap();
         fs::write(
@@ -1874,10 +2173,104 @@ mod tests {
 
         let saved = save_enrichment_artifacts(&dir.to_string_lossy(), &run_result).unwrap();
         assert!(Path::new(&saved).join("cluster_comparison.csv").exists());
-        let restored = load_latest_enrichment(&dir.to_string_lossy()).unwrap().unwrap();
+        let runs_dir = Path::new(&saved).join("runs");
+        let first_revision = format!("{}_{}", run_result.created_at_ms, run_result.task_id);
+        assert!(runs_dir.join(&first_revision).join("result.json").exists());
+
+        let mut second_run = run_result.clone();
+        second_run.task_id += 1;
+        second_run.created_at_ms += 1;
+        save_enrichment_artifacts(&dir.to_string_lossy(), &second_run).unwrap();
+        assert_eq!(fs::read_dir(&runs_dir).unwrap().count(), 2);
+
+        let restored = load_latest_enrichment(&dir.to_string_lossy())
+            .unwrap()
+            .unwrap();
         assert_eq!(restored.clusters.len(), 2);
+        assert_eq!(restored.task_id, second_run.task_id);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_artifact_saves_keep_each_revision_and_publish_a_valid_latest() {
+        let dir = std::env::temp_dir().join(format!("mynx_enrichr_concurrent_{}", now_ms()));
+        fs::create_dir_all(&dir).expect("run dir");
+        let make_result = |task_id| EnrichrRunResult {
+            v: WIRE_VERSION,
+            task_id,
+            status: RunStatus::Done,
+            portal: EnrichrPortal::Enrichr,
+            libraries: vec!["KEGG".into()],
+            used_background: false,
+            background_id: None,
+            background_gene_count: 0,
+            clusters: vec![],
+            saved_dir: None,
+            created_at_ms: now_ms() + task_id as i64,
+            error: None,
+            max_terms_per_library: 0,
+            source_label: None,
+            cache_key: None,
+            cache_hits: 0,
+        };
+        let results = [
+            make_result(501),
+            make_result(502),
+            make_result(503),
+            make_result(504),
+        ];
+        std::thread::scope(|scope| {
+            for result in results.iter().cloned() {
+                let run_dir = dir.clone();
+                scope.spawn(move || save_enrichment_artifacts(&run_dir.to_string_lossy(), &result));
+            }
+        });
+        let runs_dir = dir.join("enrichment").join("runs");
+        assert_eq!(
+            fs::read_dir(&runs_dir).expect("runs dir").count(),
+            results.len()
+        );
+        let latest = load_latest_enrichment(&dir.to_string_lossy())
+            .expect("valid latest")
+            .expect("latest exists");
+        assert!(results
+            .iter()
+            .any(|result| result.task_id == latest.task_id));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_extraction_rejects_comparisons_with_different_tested_backgrounds() {
+        let dir = std::env::temp_dir().join(format!("mynx_enrichr_bg_{}", now_ms()));
+        let de_dir = dir.join("DE");
+        fs::create_dir_all(&de_dir).unwrap();
+        fs::write(
+            de_dir.join("DE_summary.csv"),
+            "comparison,case,control,path,method,padj_cutoff,log2fc_cutoff\nA_vs_B,A,B,replicate,DESeq2,0.05,1\nC_vs_B,C,B,replicate,DESeq2,0.05,1\n",
+        )
+        .unwrap();
+        fs::write(
+            de_dir.join("DE_A_vs_B.csv"),
+            "gene,log2FC,padj,regulation\ng1,1,0.01,Up\ng2,0,1,NS\n",
+        )
+        .unwrap();
+        fs::write(
+            de_dir.join("DE_C_vs_B.csv"),
+            "gene,log2FC,padj,regulation\ng1,1,0.01,Up\ng3,0,1,NS\n",
+        )
+        .unwrap();
+
+        let error = extract_de_clusters(EnrichrDeExtractRequest {
+            run_dir: dir.to_string_lossy().into_owned(),
+            comparisons: vec!["A_vs_B".into(), "C_vs_B".into()],
+            include_up: true,
+            include_background: true,
+            ..Default::default()
+        })
+        .expect_err("backgrounds must not be merged across comparisons");
+        assert!(error.message.contains("背景不同"), "{}", error.message);
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

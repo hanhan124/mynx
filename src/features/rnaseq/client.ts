@@ -19,10 +19,12 @@ import type { EnrichrRunRequest } from "../../lib/contracts/generated/rnaseq/Enr
 import type { EnrichrRunResult } from "../../lib/contracts/generated/rnaseq/EnrichrRunResult.js";
 import type { EnrichrXlsxExportRequest } from "../../lib/contracts/generated/rnaseq/EnrichrXlsxExportRequest.js";
 import type { GeneExpressionData } from "../../lib/contracts/generated/rnaseq/GeneExpressionData.js";
+import type { HeatmapMatrixData } from "../../lib/contracts/generated/rnaseq/HeatmapMatrixData.js";
 import type { ImportData } from "../../lib/contracts/generated/rnaseq/ImportData.js";
 import type { ImportRequest } from "../../lib/contracts/generated/rnaseq/ImportRequest.js";
 import type { LocalEnrichRequest } from "../../lib/contracts/generated/rnaseq/LocalEnrichRequest.js";
 import type { LocalEnrichResult } from "../../lib/contracts/generated/rnaseq/LocalEnrichResult.js";
+import type { PcaPlotData } from "../../lib/contracts/generated/rnaseq/PcaPlotData.js";
 import type { ResultFileItem } from "../../lib/contracts/generated/rnaseq/ResultFileItem.js";
 import type { RunDirEntry } from "../../lib/contracts/generated/rnaseq/RunDirEntry.js";
 import type { RunResult } from "../../lib/contracts/generated/rnaseq/RunResult.js";
@@ -104,6 +106,20 @@ export function rnaseqReadGeneExpression(
   genes: string[],
 ): Promise<GeneExpressionData> {
   return call("rnaseq_read_gene_expression", { runDir, genes });
+}
+
+/** Interactive PCA coordinates & explained variance for a PCA job. */
+export function rnaseqReadPcaData(runDir: string, jobName: string): Promise<PcaPlotData> {
+  return call("rnaseq_read_pca_data", { runDir, jobName });
+}
+
+/** Interactive heatmap matrix & sample Pearson correlation for a heatmap stem. */
+export function rnaseqReadHeatmapData(
+  runDir: string,
+  stem: string,
+  maxRows?: number,
+): Promise<HeatmapMatrixData> {
+  return call("rnaseq_read_heatmap_data", { runDir, stem, maxRows: maxRows ?? null });
 }
 
 /** Run local offline clusterProfiler ORA or GSEA with streaming logs. */

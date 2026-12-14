@@ -24,5 +24,5 @@ pub use matrix::import_counts;
 pub use results::{
     has_de_result, is_run_dir, list_result_files, list_run_dirs, load_run_params,
     merge_params, merge_run_params, read_de_summary, read_de_table, read_gene_expression,
-    RESULT_IMAGE_DIRS,
+    read_heatmap_data, read_pca_data, RESULT_IMAGE_DIRS,
 };

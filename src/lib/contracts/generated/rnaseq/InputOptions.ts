@@ -2,4 +2,4 @@
 import type { CountRounding } from "./CountRounding.js";
 import type { DuplicateGenes } from "./DuplicateGenes.js";
 
-export type InputOptions = { count_file: string, gene_col: number, drop_empty_gene: boolean, duplicate_genes: DuplicateGenes, rounding: CountRounding, };
+export type InputOptions = { count_file: string, gene_col: number, drop_empty_gene: boolean, duplicate_genes: DuplicateGenes, rounding: CountRounding, species: string, convert_gene_ids: boolean, target_id_type: string, };

@@ -70,7 +70,7 @@
     toggleLocalDatabase,
   } from "./enrichr-state.svelte";
   import { replicationRegimeOf } from "./model.js";
-  import { currentRunDirCandidate, goStep, rnaseq } from "./state.svelte";
+  import { canGoStep, currentRunDirCandidate, goStep, rnaseq } from "./state.svelte";
 
   /**
    * Step 4 — Full Enrichr / modEnrichr / Speedrichr functional enrichment &
@@ -88,6 +88,13 @@
   let setupCollapsed = $state(false);
   let catalogLimit = $state(150);
   let localSearch = $state("");
+
+  $effect(() => {
+    const sp = rnaseq.config.input.species;
+    if (sp && sp !== "none" && LOCAL_ENRICH_ORGANISMS.some((o) => o.id === sp)) {
+      enrichrState.localOrganism = sp;
+    }
+  });
 
   $effect(() => {
     if (rnaseq.deSummary.length === 0) return;
@@ -133,6 +140,15 @@
   const activeRunDir = $derived(currentRunDirCandidate());
   const regimeInfo = $derived(replicationRegimeOf(rnaseq.config));
   const configClusterCount = $derived(Object.keys(rnaseq.config.gene_clusters).length);
+  const exploratoryLocalComparison = $derived(
+    rnaseq.deSummary.find((row) => row.comparison === enrichrState.localComparison && row.path === "noreplicate"),
+  );
+  const exploratoryExtractComparisons = $derived(
+    rnaseq.deSummary.filter(
+      (row) => row.path === "noreplicate" &&
+        (enrichrState.extractComparisons.length === 0 || enrichrState.extractComparisons.includes(row.comparison)),
+    ),
+  );
   const runProgress = $derived.by(() => {
     const active = app.tasks.find(
       (tk) => tk.kind === "rnaseqEnrich" && tk.status === "running",
@@ -440,6 +456,13 @@
           </select>
         </label>
 
+        {#if exploratoryLocalComparison}
+          <aside class="sm:col-span-2 lg:col-span-4 flex items-start gap-2 rounded-xl border border-warning/35 bg-warning/8 px-3 py-2.5 text-footnote text-text-secondary" role="note">
+            <IconCpu size={15} stroke={1.8} class="mt-0.5 shrink-0 text-warning" aria-hidden="true" />
+            <p>{t("rnaseq.exploratoryEnrichmentNotice", { comparison: exploratoryLocalComparison.comparison })}</p>
+          </aside>
+        {/if}
+
         <label class="flex flex-col gap-1">
           <span class="text-footnote text-text-secondary">{t("rnaseq.localOrganism")}</span>
           <select class="mynx-input" bind:value={enrichrState.localOrganism}>
@@ -452,9 +475,10 @@
         <label class="flex flex-col gap-1">
           <span class="text-footnote text-text-secondary">{t("rnaseq.localGeneIdType")}</span>
           <select class="mynx-input" bind:value={enrichrState.localGeneIdType}>
-            <option value="auto">Auto (Symbol / Ensembl)</option>
+            <option value="auto">Auto (Symbol / Ensembl / Entrez)</option>
             <option value="symbol">Gene Symbol</option>
             <option value="ensembl">Ensembl ID</option>
+            <option value="entrez">Entrez ID</option>
           </select>
         </label>
 
@@ -469,13 +493,71 @@
           </label>
         {:else}
           <label class="flex flex-col gap-1">
-            <span class="text-footnote text-text-secondary">Top N</span>
+            <span class="text-footnote text-text-secondary">{t("rnaseq.localGseaRankMetric")}</span>
+            <select class="mynx-input" bind:value={enrichrState.localRankMetric}>
+              <option value="stat">{t("rnaseq.gseaRankStat")}</option>
+              <option value="log2fc">{t("rnaseq.gseaRankLfc")}</option>
+              <option value="signed_p">{t("rnaseq.gseaRankSignedP")}</option>
+            </select>
+          </label>
+        {/if}
+      </div>
+
+      <!-- iDEP Gene Set Size Bounds & Significance Cutoffs -->
+      <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <label class="flex flex-col gap-1">
+          <span class="text-caption2 text-text-secondary">{t("rnaseq.localMinGsSize")}</span>
+          <input
+            type="number"
+            class="mynx-input mynx-num h-7"
+            min="3"
+            max="200"
+            bind:value={enrichrState.localMinGsSize}
+          />
+        </label>
+        <label class="flex flex-col gap-1">
+          <span class="text-caption2 text-text-secondary">{t("rnaseq.localMaxGsSize")}</span>
+          <input
+            type="number"
+            class="mynx-input mynx-num h-7"
+            min="50"
+            max="5000"
+            step="50"
+            bind:value={enrichrState.localMaxGsSize}
+          />
+        </label>
+        <label class="flex flex-col gap-1">
+          <span class="text-caption2 text-text-secondary">Top N</span>
+          <input
+            type="number"
+            class="mynx-input mynx-num h-7"
+            min="5"
+            max="50"
+            bind:value={enrichrState.localTopN}
+          />
+        </label>
+        {#if enrichrState.localMode === "ora"}
+          <label class="flex flex-col gap-1">
+            <span class="text-caption2 text-text-secondary">FDR (q ≤)</span>
             <input
               type="number"
-              class="mynx-input mynx-num"
-              min="5"
-              max="50"
-              bind:value={enrichrState.localTopN}
+              class="mynx-input mynx-num h-7"
+              min="0.001"
+              max="1"
+              step="0.05"
+              bind:value={enrichrState.localQvalueCutoff}
+            />
+          </label>
+        {:else}
+          <label class="flex flex-col gap-1">
+            <span class="text-caption2 text-text-secondary">P ≤</span>
+            <input
+              type="number"
+              class="mynx-input mynx-num h-7"
+              min="0.001"
+              max="1"
+              step="0.01"
+              bind:value={enrichrState.localPvalueCutoff}
             />
           </label>
         {/if}
@@ -495,38 +577,42 @@
           </button>
         {/each}
 
-        <label class="ml-auto flex items-center gap-1.5 text-footnote text-text-secondary">
-          <span>P ≤</span>
-          <input
-            type="number"
-            step="0.01"
-            min="0.001"
-            max="1"
-            class="mynx-input mynx-num h-7 w-16"
-            bind:value={enrichrState.localPvalueCutoff}
-          />
-        </label>
-
-        {#if enrichrState.localStatus === "running"}
-          <button
-            type="button"
-            class="mynx-btn mynx-btn-danger"
-            onclick={() => void cancelEnrichmentAnalysis()}
-          >
-            <IconPlayerStop size={13} stroke={1.75} aria-hidden="true" />
-            {t("common.cancel")}
-          </button>
-        {:else}
-          <button
-            type="button"
-            class="mynx-btn mynx-btn-primary"
-            disabled={rnaseq.deSummary.length === 0}
-            onclick={() => void runLocalEnrichment()}
-          >
-            <IconPlayerPlay size={13} stroke={1.75} aria-hidden="true" />
-            {t("rnaseq.localRunBtn", { mode: enrichrState.localMode.toUpperCase() })}
-          </button>
+        {#if enrichrState.localMode === "ora"}
+          <label class="ml-auto flex items-center gap-1.5 text-footnote text-text-secondary">
+            <span>P ≤</span>
+            <input
+              type="number"
+              step="0.01"
+              min="0.001"
+              max="1"
+              class="mynx-input mynx-num h-7 w-16"
+              bind:value={enrichrState.localPvalueCutoff}
+            />
+          </label>
         {/if}
+
+        <div class={enrichrState.localMode === "gsea" ? "ml-auto" : ""}>
+          {#if enrichrState.localStatus === "running"}
+            <button
+              type="button"
+              class="mynx-btn mynx-btn-danger"
+              onclick={() => void cancelEnrichmentAnalysis()}
+            >
+              <IconPlayerStop size={13} stroke={1.75} aria-hidden="true" />
+              {t("common.cancel")}
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="mynx-btn mynx-btn-primary"
+              disabled={rnaseq.deSummary.length === 0}
+              onclick={() => void runLocalEnrichment()}
+            >
+              <IconPlayerPlay size={13} stroke={1.75} aria-hidden="true" />
+              {t("rnaseq.localRunBtn", { mode: enrichrState.localMode.toUpperCase() })}
+            </button>
+          {/if}
+        </div>
       </div>
 
       {#if enrichrState.localLogs.length > 0}
@@ -580,7 +666,7 @@
               {#if pf.toLowerCase().endsWith(".png") || pf.toLowerCase().endsWith(".svg")}
                 <figure class="flex flex-col overflow-hidden rounded-lg border border-separator bg-surface-2/40 p-2">
                   <img
-                    src={convertFileSrc(pf)}
+                    src={`${convertFileSrc(pf)}?v=${enrichrState.localResultRevision}`}
                     alt={pf}
                     class="max-h-[360px] w-full object-contain"
                   />
@@ -823,6 +909,17 @@
         </div>
       {/if}
 
+      {#if exploratoryExtractComparisons.length > 0}
+        <aside class="flex items-start gap-2 rounded-xl border border-warning/35 bg-warning/8 px-3 py-2.5 text-footnote text-text-secondary" role="note">
+          <IconCpu size={15} stroke={1.8} class="mt-0.5 shrink-0 text-warning" aria-hidden="true" />
+          <p>
+            {t("rnaseq.exploratoryEnrichmentNotice", {
+              comparison: exploratoryExtractComparisons.map((row) => row.comparison).join(", "),
+            })}
+          </p>
+        </aside>
+      {/if}
+
       <p class="text-caption1 text-text-secondary">
         {t("rnaseq.enrichrMatrixDropHint")}
       </p>
@@ -1049,7 +1146,7 @@
               class="mynx-input w-full mynx-mono text-footnote"
               placeholder={t("rnaseq.enrichrGenesPlaceholder")}
               value={selectedCluster.genes.join("\n")}
-              oninput={(e) =>
+              onchange={(e) =>
                 updateClusterGenes(selectedCluster.id, (e.currentTarget as HTMLTextAreaElement).value)}
             ></textarea>
           </div>
@@ -1237,7 +1334,7 @@
           disabled={enrichrState.clusters.length === 0 || enrichrState.selectedLibraries.length === 0}
           onclick={() =>
             void runEnrichmentAnalysis().then(() => {
-              if (enrichrState.result) setupCollapsed = true;
+              if (enrichrState.status === "done" && enrichrState.result) setupCollapsed = true;
             })}
         >
           <IconPlayerPlay size={14} stroke={1.75} aria-hidden="true" />
@@ -1674,7 +1771,11 @@
   <!-- Bottom Navigation Bar -->
   <section class="mynx-card flex flex-wrap items-center justify-between gap-2.5 px-3 py-2.5">
     <div class="flex min-w-0 flex-wrap items-center gap-2 text-footnote">
-      <button type="button" class="mynx-btn" onclick={() => goStep("plots")}>
+      <button
+        type="button"
+        class="mynx-btn"
+        onclick={() => goStep(canGoStep("plots") ? "plots" : "import")}
+      >
         <IconArrowLeft size={13} stroke={1.8} aria-hidden="true" />
         <span>{t("rnaseq.prevBtnPlots")}</span>
       </button>

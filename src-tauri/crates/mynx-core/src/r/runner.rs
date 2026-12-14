@@ -72,6 +72,7 @@ async fn remove_temp_files(tmp_runner_params: &str, tmp_target_params: &str) {
 #[allow(clippy::too_many_arguments)]
 fn build_windows_script(
     staging: bool,
+    persist_params: bool,
     output_dir: &str,
     prepared_dir: &str,
     stage_base: &str,
@@ -84,7 +85,7 @@ fn build_windows_script(
 ) -> String {
     let q = proc::ps_quote;
     if staging {
-        let mut lines: Vec<String> = Vec::with_capacity(19);
+        let mut lines: Vec<String> = Vec::with_capacity(21);
         lines.push("$ErrorActionPreference = 'Stop'".to_string());
         lines.push(format!(
             "[System.IO.Directory]::CreateDirectory({}) | Out-Null",
@@ -109,11 +110,13 @@ fn build_windows_script(
             q(output_dir),
             q(stage_output_dir)
         ));
-        lines.push(format!(
-            "Copy-Item -LiteralPath {} -Destination {} -Force",
-            q(tmp_target_params),
-            q(params_path)
-        ));
+        if persist_params {
+            lines.push(format!(
+                "Copy-Item -LiteralPath {} -Destination {} -Force",
+                q(tmp_target_params),
+                q(params_path)
+            ));
+        }
         lines.push(format!(
             "& {} {} {}",
             q(rscript),
@@ -127,11 +130,13 @@ fn build_windows_script(
             q(stage_output_dir),
             q(output_dir)
         ));
-        lines.push(format!(
-            "Copy-Item -LiteralPath {} -Destination {} -Force",
-            q(tmp_target_params),
-            q(params_path)
-        ));
+        if persist_params {
+            lines.push(format!(
+                "Copy-Item -LiteralPath {} -Destination {} -Force",
+                q(tmp_target_params),
+                q(params_path)
+            ));
+        }
         lines.push("}".to_string());
         lines.push("} finally {".to_string());
         lines.push(format!(
@@ -141,7 +146,7 @@ fn build_windows_script(
         lines.push("}".to_string());
         lines.push("exit $exitCode".to_string());
         lines.join("\n")
-    } else {
+    } else if persist_params {
         format!(
             "[System.IO.Directory]::CreateDirectory({0}) | Out-Null; \
              [System.IO.Directory]::CreateDirectory({1}) | Out-Null; \
@@ -155,12 +160,24 @@ fn build_windows_script(
             q(script_path),
             q(tmp_runner_params),
         )
+    } else {
+        format!(
+            "[System.IO.Directory]::CreateDirectory({0}) | Out-Null; \
+             [System.IO.Directory]::CreateDirectory({1}) | Out-Null; \
+             & {2} {3} {4}",
+            q(output_dir),
+            q(prepared_dir),
+            q(rscript),
+            q(script_path),
+            q(tmp_runner_params),
+        )
     }
 }
 
-/// Unix wrapper (`bash -lc`): prepare directories, copy params, `exec` into
+/// Unix wrapper (`bash -lc`): prepare directories, optionally copy params, `exec` into
 /// Rscript so the pid is the leaf process.
 fn build_unix_script(
+    persist_params: bool,
     output_dir: &str,
     prepared_dir: &str,
     tmp_runner_params: &str,
@@ -169,16 +186,27 @@ fn build_unix_script(
     script_path: &str,
 ) -> String {
     let s = proc::sh_quote;
-    format!(
-        "mkdir -p {0} && mkdir -p {1} && cp {2} {3} && exec {4} {5} {6}",
-        s(output_dir),
-        s(prepared_dir),
-        s(tmp_runner_params),
-        s(params_path),
-        s(rscript),
-        s(script_path),
-        s(tmp_runner_params),
-    )
+    if persist_params {
+        format!(
+            "mkdir -p {0} && mkdir -p {1} && cp {2} {3} && exec {4} {5} {6}",
+            s(output_dir),
+            s(prepared_dir),
+            s(tmp_runner_params),
+            s(params_path),
+            s(rscript),
+            s(script_path),
+            s(tmp_runner_params),
+        )
+    } else {
+        format!(
+            "mkdir -p {0} && mkdir -p {1} && exec {2} {3} {4}",
+            s(output_dir),
+            s(prepared_dir),
+            s(rscript),
+            s(script_path),
+            s(tmp_runner_params),
+        )
+    }
 }
 
 /// Start one R engine run (DEG analysis or single-plot export).
@@ -299,10 +327,13 @@ pub async fn run_engine(
 
     let prepared_dir = join_path(&[&output_dir, "prepared"]);
     let params_path = join_path(&[&prepared_dir, "params.json"]);
+    let persist_params = steps.iter().any(|s| s == "de" || s == "all")
+        || !std::path::Path::new(&params_path).exists();
 
     let script = if cfg!(windows) {
         build_windows_script(
             staging,
+            persist_params,
             &output_dir,
             &prepared_dir,
             &stage_base,
@@ -315,6 +346,7 @@ pub async fn run_engine(
         )
     } else {
         build_unix_script(
+            persist_params,
             &output_dir,
             &prepared_dir,
             &tmp_runner_params,
@@ -564,6 +596,7 @@ mod tests {
     fn windows_staging_script_mirrors_legacy() {
         let script = build_windows_script(
             true,
+            true,
             "C:/out/run",
             "C:/out/run/prepared",
             "C:/t/stage",
@@ -605,6 +638,7 @@ mod tests {
     fn windows_non_staging_script_mirrors_legacy() {
         let script = build_windows_script(
             false,
+            true,
             "C:/out/run",
             "C:/out/run/prepared",
             "",
@@ -625,8 +659,37 @@ mod tests {
     }
 
     #[test]
+    fn replot_script_preserves_existing_prepared_params() {
+        let win = build_windows_script(
+            false,
+            false,
+            "C:/out/run",
+            "C:/out/run/prepared",
+            "",
+            "",
+            "C:/t/runner.json",
+            "C:/t/runner.json",
+            "R",
+            "engine.R",
+            "C:/out/run/prepared/params.json",
+        );
+        assert!(!win.contains("prepared/params.json"));
+        let unix = build_unix_script(
+            false,
+            "/home/u/out/run",
+            "/home/u/out/run/prepared",
+            "/tmp/runner.json",
+            "/home/u/out/run/prepared/params.json",
+            "/usr/local/bin/Rscript",
+            "/res/r/rnaseq_engine.R",
+        );
+        assert!(!unix.contains("prepared/params.json"));
+    }
+
+    #[test]
     fn unix_script_mirrors_legacy() {
         let script = build_unix_script(
+            true,
             "/home/u/out/run",
             "/home/u/out/run/prepared",
             "/tmp/runner.json",

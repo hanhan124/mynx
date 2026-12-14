@@ -33,6 +33,7 @@ export const RNA_SEQ_REQUIRED_PACKAGES: string[] = [
 export const HEAT_PALETTES: string[] = [
   "RdBu",
   "RdYlBu",
+  "YlOrRd",
   "PiYG",
   "PRGn",
   "BrBG",
@@ -72,22 +73,50 @@ export const GROUP_COLORS: string[] = [
   "#ffd60a",
 ];
 
-/** Export formats offered for the ggplot figures. */
-export const EXPORT_FORMATS: string[] = ["png", "pdf"];
+/** Export formats offered for the RNA-seq figures (PNG / PDF / SVG / TIFF). */
+export const EXPORT_FORMATS: string[] = ["png", "pdf", "svg", "tiff"];
+
+/** Journal-ready Volcano color presets (kept in TS so Svelte files pass check-ui-tokens). */
+export const VOLCANO_COLOR_PRESETS: Array<{
+  id: string;
+  label: string;
+  up: string;
+  down: string;
+  ns: string;
+}> = [
+  { id: "npg", label: "NPG", up: "#E64B35", down: "#3C5488", ns: "#BFBFBF" },
+  { id: "classic", label: "Classic", up: "#D62728", down: "#1F77B4", ns: "#B3B3B3" },
+  { id: "nature", label: "Nature", up: "#E15759", down: "#4E79A7", ns: "#CCCCCC" },
+  { id: "purple_green", label: "Violet/Teal", up: "#7B3294", down: "#008837", ns: "#C7C7C7" },
+];
+
+export const VOLCANO_DEFAULT_COLORS = {
+  up: "#E64B35",
+  down: "#3C5488",
+  ns: "#BFBFBF",
+} as const;
 
 /** Shared boolean switches on `plots.additional` applicable to all replication regimes. */
-export const ADDITIONAL_BOOLEAN_KEYS = [
+export const RECOMMENDED_ADDITIONAL_KEYS = [
   "library_size",
   "expression_distribution",
   "sample_distance",
+  "deg_summary",
+] as const;
+
+export const ADVANCED_ADDITIONAL_KEYS = [
   "mds",
   "pca_scree",
   "ma",
-  "deg_summary",
   "deg_dotplot",
   "deg_matrix",
   "upset",
   "gene_expression",
+] as const;
+
+export const ADDITIONAL_BOOLEAN_KEYS = [
+  ...RECOMMENDED_ADDITIONAL_KEYS,
+  ...ADVANCED_ADDITIONAL_KEYS,
 ] as const;
 
 export type AdditionalBooleanKey = (typeof ADDITIONAL_BOOLEAN_KEYS)[number];
@@ -242,6 +271,15 @@ export function renameMapKey<V>(
   return next;
 }
 
+/** Human-readable fold-change multiplier from |log2FC| (e.g. 1.0 -> "2×", 0.58 -> "1.5×"). */
+export function formatFoldChange(log2fc: number): string {
+  if (!Number.isFinite(log2fc) || log2fc < 0) return "1×";
+  const fc = Math.pow(2, log2fc);
+  if (fc >= 10) return `${Math.round(fc)}×`;
+  const rounded = Math.round(fc * 10) / 10;
+  return `${Number.isInteger(rounded) ? rounded.toFixed(0) : rounded.toFixed(1)}×`;
+}
+
 /** Human-readable size for the result gallery meta line. */
 export function formatFileSize(size: number): string {
   if (!Number.isFinite(size) || size <= 0) return "0 KB";
@@ -288,6 +326,42 @@ export const PALETTE_SWATCHES: Record<string, string[]> = {
   npg: ["#e64b35", "#4dbbd5", "#00a087", "#3c5488", "#f39b7f"],
 };
 
+/** Neutral SVG chart tokens (kept in TS so Svelte files pass check-ui-tokens). */
+export const INTERACTIVE_CHART_COLORS = {
+  axis: "#64748b",
+  grid: "#e2e8f0",
+  paper: "#ffffff",
+  ink: "#0f172a",
+  muted: "#94a3b8",
+} as const;
+
+function parseHexRgb(hex: string): [number, number, number] {
+  const clean = hex.replace("#", "");
+  const n = parseInt(clean, 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+/** Linearly interpolates a continuous color from `PALETTE_SWATCHES` for `t` in `[0, 1]`. */
+export function interpolatePaletteColor(
+  paletteName: string,
+  tRaw: number,
+  reverse = false,
+): string {
+  const base = PALETTE_SWATCHES[paletteName] ?? PALETTE_SWATCHES.RdBu;
+  const stops = reverse ? [...base].reverse() : base;
+  const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0.5));
+  if (stops.length === 1) return stops[0];
+  const scaled = t * (stops.length - 1);
+  const idx = Math.min(stops.length - 2, Math.floor(scaled));
+  const frac = scaled - idx;
+  const [r1, g1, b1] = parseHexRgb(stops[idx]);
+  const [r2, g2, b2] = parseHexRgb(stops[idx + 1]);
+  const r = Math.round(r1 + (r2 - r1) * frac);
+  const g = Math.round(g1 + (g2 - g1) * frac);
+  const b = Math.round(b1 + (b2 - b1) * frac);
+  return `rgb(${r}, ${g}, ${b})`;
+}
+
 /** Opt-in example markers & gene clusters (never injected silently into real projects). */
 export const DEMO_MARKER_GENES: string[] = [
   "RPE65", "MITF", "BEST1", "NANOG", "SOX2", "POU5F1", "PAX6", "PMEL", "RAX",
@@ -305,11 +379,33 @@ export const DEMO_GENE_CLUSTERS: Record<string, string[]> = {
   Secreted: ["SERPINF1", "VEGFA"],
 };
 
-/** Required R packages for the current config (dynamically includes shrink packages). */
+/** Species supported for iDEP-style automatic gene ID conversion (AnnotationDbi org.*.eg.db). */
+export const IDEP_SPECIES: Array<{ id: string; label: string; orgPkg: string | null }> = [
+  { id: "none", label: "None (keep original IDs)", orgPkg: null },
+  { id: "human", label: "Human (Homo sapiens)", orgPkg: "org.Hs.eg.db" },
+  { id: "mouse", label: "Mouse (Mus musculus)", orgPkg: "org.Mm.eg.db" },
+  { id: "rat", label: "Rat (Rattus norvegicus)", orgPkg: "org.Rn.eg.db" },
+  { id: "zebrafish", label: "Zebrafish (Danio rerio)", orgPkg: "org.Dr.eg.db" },
+  { id: "fly", label: "Fruit fly (Drosophila melanogaster)", orgPkg: "org.Dm.eg.db" },
+  { id: "worm", label: "C. elegans", orgPkg: "org.Ce.eg.db" },
+  { id: "yeast", label: "Yeast (S. cerevisiae)", orgPkg: "org.Sc.sgd.db" },
+  { id: "chicken", label: "Chicken (Gallus gallus)", orgPkg: "org.Gg.eg.db" },
+  { id: "plant", label: "Arabidopsis thaliana", orgPkg: "org.At.tair.db" },
+];
+
+/** Required R packages for the current config (dynamically includes shrink / limma / orgDb packages). */
 export function requiredPackagesForConfig(cfg: RnaSeqConfig): string[] {
   const pkgs = [...RNA_SEQ_REQUIRED_PACKAGES];
   if (cfg.de.method === "deseq2" && (cfg.de.shrink === "apeglm" || cfg.de.shrink === "ashr")) {
     if (!pkgs.includes(cfg.de.shrink)) pkgs.push(cfg.de.shrink);
+  }
+  if (cfg.de.method === "limma_voom" && !pkgs.includes("limma")) {
+    pkgs.push("limma");
+  }
+  if (cfg.input.convert_gene_ids && cfg.input.species && cfg.input.species !== "none") {
+    const sp = IDEP_SPECIES.find((s) => s.id === cfg.input.species);
+    if (sp?.orgPkg && !pkgs.includes(sp.orgPkg)) pkgs.push(sp.orgPkg);
+    if (!pkgs.includes("AnnotationDbi")) pkgs.push("AnnotationDbi");
   }
   return pkgs;
 }
@@ -320,6 +416,21 @@ export interface EffectiveComparisonInfo {
   nControl: number;
   exploratory: boolean;
   engineLabel: string;
+}
+
+export function comparisonHasMultipleBatchLevels(cmp: Comparison, cfg: RnaSeqConfig): boolean {
+  const comparisonSamples = new Set([
+    ...(cfg.groups[cmp.case] ?? []),
+    ...(cfg.groups[cmp.control] ?? []),
+  ]);
+  let batchLevels = 0;
+  for (const samples of Object.values(cfg.batch)) {
+    if (samples.some((sample) => comparisonSamples.has(sample))) {
+      batchLevels += 1;
+      if (batchLevels > 1) return true;
+    }
+  }
+  return false;
 }
 
 /** Exact per-comparison statistical engine that rnaseq_engine.R will execute. */
@@ -333,11 +444,12 @@ export function effectiveComparisonEngine(
     return { path: "invalid", nCase, nControl, exploratory: false, engineLabel: "—" };
   }
   const mode = cmp.mode ?? "auto";
+  if (mode === "replicate" && (nCase < 2 || nControl < 2)) {
+    return { path: "invalid", nCase, nControl, exploratory: false, engineLabel: "—" };
+  }
   const resolved: "replicate" | "noreplicate" =
     mode === "replicate"
-      ? nCase >= 2 && nControl >= 2
-        ? "replicate"
-        : "noreplicate"
+      ? "replicate"
       : mode === "noreplicate"
         ? "noreplicate"
         : nCase >= 2 && nControl >= 2
@@ -353,7 +465,12 @@ export function effectiveComparisonEngine(
       engineLabel: `edgeR exactTest (BCV=${cfg.de.bcv})`,
     };
   }
-  const method = cfg.de.method === "edger" ? "edgeR QLF" : "DESeq2 Wald";
+  const method =
+    cfg.de.method === "edger"
+      ? "edgeR QLF"
+      : cfg.de.method === "limma_voom"
+        ? "limma-voom"
+        : "DESeq2 Wald";
   return {
     path: "replicate",
     nCase,
@@ -429,14 +546,16 @@ export function replicationRegimeOf(cfg: RnaSeqConfig): ReplicationRegimeInfo {
 export interface BatchConfoundingReport {
   hasBatch: boolean;
   confounded: boolean;
+  noResidualDf: boolean;
+  residualDf: number | null;
   groupNames: string[];
   batchNames: string[];
   counts: Record<string, Record<string, number>>;
 }
 
 /**
- * Checks whether `~ batch + group` is rank-deficient (confounded) across assigned
- * samples using exact Gaussian elimination over the model matrix.
+ * Checks rank deficiency and residual degrees of freedom for `~ batch + group`
+ * across assigned samples using Gaussian elimination over the model matrix.
  */
 export function detectBatchConfounding(cfg: RnaSeqConfig): BatchConfoundingReport {
   const groupNames = Object.keys(cfg.groups).filter((g) => (cfg.groups[g]?.length ?? 0) > 0);
@@ -447,7 +566,15 @@ export function detectBatchConfounding(cfg: RnaSeqConfig): BatchConfoundingRepor
     for (const b of batchNames) counts[g][b] = 0;
   }
   if (groupNames.length < 2 || batchNames.length < 2 || !cfg.de.use_batch) {
-    return { hasBatch: batchNames.length > 0, confounded: false, groupNames, batchNames, counts };
+    return {
+      hasBatch: batchNames.length > 0,
+      confounded: false,
+      noResidualDf: false,
+      residualDf: null,
+      groupNames,
+      batchNames,
+      counts,
+    };
   }
 
   const sampleBatch = new Map<string, string>();
@@ -473,10 +600,6 @@ export function detectBatchConfounding(cfg: RnaSeqConfig): BatchConfoundingRepor
     }
   }
 
-  if (rows.length < nCols) {
-    return { hasBatch: true, confounded: true, groupNames, batchNames, counts };
-  }
-
   // Gaussian elimination to compute matrix rank
   const mat = rows.map((r) => [...r]);
   let rank = 0;
@@ -498,7 +621,16 @@ export function detectBatchConfounding(cfg: RnaSeqConfig): BatchConfoundingRepor
     rank += 1;
   }
 
-  return { hasBatch: true, confounded: rank < nCols, groupNames, batchNames, counts };
+  const residualDf = rows.length - rank;
+  return {
+    hasBatch: true,
+    confounded: rank < nCols,
+    noResidualDf: rank === nCols && residualDf < 1,
+    residualDf,
+    groupNames,
+    batchNames,
+    counts,
+  };
 }
 
 /**
@@ -529,25 +661,78 @@ export interface ParsedSampleSheet {
   sampleLabels: Record<string, string>;
   matchedCount: number;
   unmatchedSamples: string[];
+  conflicts: string[];
+  parseError: string | null;
+}
+
+function parseDelimitedRecords(text: string, delimiter: string): string[][] {
+  const records: string[][] = [];
+  let record: string[] = [];
+  let field = "";
+  let quoted = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (quoted) {
+      if (char === '"' && text[index + 1] === '"') {
+        field += '"';
+        index += 1;
+      } else if (char === '"') {
+        quoted = false;
+      } else {
+        field += char;
+      }
+    } else if (char === '"' && field.length === 0) {
+      quoted = true;
+    } else if (char === delimiter) {
+      record.push(field);
+      field = "";
+    } else if (char === "\n" || char === "\r") {
+      if (char === "\r" && text[index + 1] === "\n") index += 1;
+      record.push(field);
+      if (record.some((value) => value.length > 0)) records.push(record);
+      record = [];
+      field = "";
+    } else {
+      field += char;
+    }
+  }
+  if (quoted) throw new Error("Quoted field was not closed");
+  record.push(field);
+  if (record.some((value) => value.length > 0)) records.push(record);
+  return records;
 }
 
 /** Parse a `sample,group[,batch,label]` CSV/TSV into RNA-seq metadata maps. */
 export function parseSampleSheetCsv(text: string, validSamples: string[]): ParsedSampleSheet {
-  const lines = text
-    .replace(/^\uFEFF/, "")
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
+  const normalized = text.replace(/^\uFEFF/, "");
   const empty: ParsedSampleSheet = {
     groups: {},
     batch: {},
     sampleLabels: {},
     matchedCount: 0,
     unmatchedSamples: [],
+    conflicts: [],
+    parseError: null,
   };
-  if (lines.length < 2) return empty;
-  const sep = lines[0].includes("\t") ? "\t" : ",";
-  const headers = lines[0].split(sep).map((h) => h.trim().replace(/^["']|["']$/g, "").toLowerCase());
+  const firstLine = normalized.split(/\r?\n/, 1)[0] ?? "";
+  let headerQuoted = false;
+  let commaCount = 0;
+  let tabCount = 0;
+  for (let index = 0; index < firstLine.length; index += 1) {
+    if (firstLine[index] === '"' && firstLine[index + 1] === '"' && headerQuoted) index += 1;
+    else if (firstLine[index] === '"') headerQuoted = !headerQuoted;
+    else if (!headerQuoted && firstLine[index] === ",") commaCount += 1;
+    else if (!headerQuoted && firstLine[index] === "\t") tabCount += 1;
+  }
+  const sep = tabCount > commaCount ? "\t" : ",";
+  let records: string[][];
+  try {
+    records = parseDelimitedRecords(normalized, sep);
+  } catch {
+    return { ...empty, parseError: "Quoted field was not closed" };
+  }
+  if (records.length < 2) return empty;
+  const headers = records[0].map((h) => h.trim().toLowerCase());
   const iSample = headers.findIndex((h) => /^(sample|sample_id|sample_name|id|样本|样本名)$/.test(h));
   const iGroup = headers.findIndex((h) => /^(group|condition|treatment|分组|组别)$/.test(h));
   const iBatch = headers.findIndex((h) => /^(batch|replicate_batch|批次)$/.test(h));
@@ -560,10 +745,13 @@ export function parseSampleSheetCsv(text: string, validSamples: string[]): Parse
   const batch: Record<string, string[]> = {};
   const sampleLabels: Record<string, string> = {};
   const unmatchedSamples: string[] = [];
+  const conflicts: string[] = [];
+  const groupBySample = new Map<string, string>();
+  const batchBySample = new Map<string, string>();
   let matchedCount = 0;
 
-  for (let i = 1; i < lines.length; i += 1) {
-    const cols = lines[i].split(sep).map((c) => c.trim().replace(/^["']|["']$/g, ""));
+  for (const record of records.slice(1)) {
+    const cols = record.map((cell) => cell.trim());
     const s = cols[colSample] ?? "";
     const g = cols[colGroup] ?? "";
     if (!s) continue;
@@ -573,11 +761,17 @@ export function parseSampleSheetCsv(text: string, validSamples: string[]): Parse
     }
     matchedCount += 1;
     if (g) {
+      const previous = groupBySample.get(s);
+      if (previous && previous !== g) conflicts.push(`${s}: ${previous} / ${g}`);
+      groupBySample.set(s, g);
       if (!groups[g]) groups[g] = [];
       if (!groups[g].includes(s)) groups[g].push(s);
     }
     if (iBatch >= 0 && cols[iBatch]) {
       const b = cols[iBatch];
+      const previous = batchBySample.get(s);
+      if (previous && previous !== b) conflicts.push(`${s}: ${previous} / ${b}`);
+      batchBySample.set(s, b);
       if (!batch[b]) batch[b] = [];
       if (!batch[b].includes(s)) batch[b].push(s);
     }
@@ -586,7 +780,7 @@ export function parseSampleSheetCsv(text: string, validSamples: string[]): Parse
     }
   }
 
-  return { groups, batch, sampleLabels, matchedCount, unmatchedSamples };
+  return { groups, batch, sampleLabels, matchedCount, unmatchedSamples, conflicts, parseError: null };
 }
 
 export interface BatchRenameRule {
@@ -766,7 +960,11 @@ export function parseRunProgressStage(logs: readonly LogLine[], running: boolean
 }
 
 /** Generate a publication-ready Methods section Markdown summary for reproducibility. */
-export function buildMethodsMarkdown(cfg: RnaSeqConfig, summary: DeSummaryRow[]): string {
+export function buildMethodsMarkdown(
+  cfg: RnaSeqConfig,
+  summary: DeSummaryRow[],
+  sessionInfo?: string | null,
+): string {
   const groupSummary = Object.entries(cfg.groups)
     .map(([g, ss]) => `${g} (n=${ss.length})`)
     .join(", ");
@@ -775,34 +973,125 @@ export function buildMethodsMarkdown(cfg: RnaSeqConfig, summary: DeSummaryRow[])
   const filterDesc =
     cfg.de.filter.method === "filterByExpr"
       ? `edgeR::filterByExpr (min.count=${cfg.de.filter.min_count}, min.total.count=${cfg.de.filter.min_total_count})`
-      : cfg.de.filter.method === "min_count"
-        ? `raw count >= ${cfg.de.filter.min_count} in at least ${cfg.de.filter.min_samples} samples`
-        : "no low-expression pre-filtering";
-  const engineDesc =
+      : cfg.de.filter.method === "min_cpm"
+        ? `CPM >= ${cfg.de.filter.min_cpm} in at least ${cfg.de.filter.min_samples} samples (iDEP standard)`
+        : cfg.de.filter.method === "min_count"
+          ? `raw count >= ${cfg.de.filter.min_count} in at least ${cfg.de.filter.min_samples} samples`
+          : "no low-expression pre-filtering";
+  const actualMethods = [...new Set(summary.map((row) => row.method).filter(Boolean))];
+  const configuredMethod =
     cfg.de.method === "deseq2"
       ? `DESeq2 Wald test${cfg.de.shrink !== "none" ? ` with ${cfg.de.shrink} LFC shrinkage` : ""}`
-      : "edgeR quasi-likelihood F-test (glmQLFTest, robust=TRUE)";
+      : cfg.de.method === "limma_voom"
+        ? "limma-voom"
+        : "edgeR quasi-likelihood F-test";
+  const methodDesc = actualMethods.length > 0 ? actualMethods.join(", ") : configuredMethod;
+  const idConvDesc =
+    cfg.input.convert_gene_ids && cfg.input.species && cfg.input.species !== "none"
+      ? ` Automatic gene ID conversion to \`${cfg.input.target_id_type}\` (${cfg.input.species}) via Bioconductor AnnotationDbi.`
+      : "";
 
   const lines = [
     "## RNA-seq Differential Expression Analysis Methods",
     "",
     `- **Experimental design**: ${Object.keys(cfg.groups).length} groups (${groupSummary || "N/A"}).${hasBatch ? ` Batch covariate included in the design formula (\`~ batch + group\`) across ${Object.keys(cfg.batch).length} batches.` : ""}`,
-    `- **Pre-processing**: Duplicate gene names handled by \`${cfg.input.duplicate_genes}\`; non-integer counts rounded via \`${cfg.input.rounding}\`; low-expression filtering applied via ${filterDesc}.`,
-    `- **Statistical modeling**: Pairwise differential expression analysis was performed using ${engineDesc}. Significance thresholds were set at adjusted P < ${cfg.de.padj} and |log2 fold change| >= ${cfg.de.log2fc}.`,
+    `- **Pre-processing**:${idConvDesc} Duplicate gene names handled by \`${cfg.input.duplicate_genes}\`; non-integer counts rounded via \`${cfg.input.rounding}\`; low-expression filtering applied via ${filterDesc}.`,
+    `- **Statistical modeling**: The run summary records the methods actually used: ${methodDesc}. Each comparison reports its own adjusted P values and thresholds.`,
   ];
   if (hasNoRep) {
     lines.push(
-      `- **Exploratory no-replicate note**: Comparisons containing a single-replicate group were evaluated using edgeR exactTest with a fixed biological coefficient of variation (BCV = ${cfg.de.bcv}); resulting P values should be interpreted as exploratory rankings rather than confirmatory inference.`,
+      `- **Exploratory no-replicate note**: Comparisons with a group routed through the fixed-BCV path used edgeR exactTest (BCV = ${cfg.de.bcv}). These results are exploratory rankings based on an assumed dispersion, not confirmatory inference. The assumed BCV does not replace biological replication.`,
     );
   }
   lines.push(
     `- **Visualization**: Expression values for heatmaps and PCA were transformed using \`${cfg.heatmap.transform}\` (${cfg.heatmap.scale === "row" ? `row Z-score capped at ±${cfg.heatmap.zlim}` : "unscaled"}).`,
   );
   if (summary.length > 0) {
-    lines.push("", "### Differential Expression Summary", "", "| Comparison | Method | Genes Tested | Up | Down |", "| --- | --- | ---: | ---: | ---: |");
+    lines.push("", "### Differential Expression Summary", "", "| Comparison | Method | Thresholds | Genes Tested | Up | Down |", "| --- | --- | --- | ---: | ---: | ---: |");
     for (const r of summary) {
-      lines.push(`| ${r.comparison} | ${r.method} | ${r.genesTested} | ${r.up} | ${r.down} |`);
+      lines.push(`| ${r.comparison} | ${r.method} | adjusted P < ${r.padjCutoff}; absolute log2FC ≥ ${r.log2fcCutoff} | ${r.genesTested} | ${r.up} | ${r.down} |`);
     }
+  }
+  if (sessionInfo && sessionInfo.trim()) {
+    lines.push("", "### R Environment & Package Versions (`sessionInfo()`)", "", "```text", sessionInfo.trim(), "```");
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+/** Generate a standalone reproducible R script that re-runs the exact Mynx RNA-seq analysis. */
+export function buildReproducibleRScript(
+  cfg: RnaSeqConfig,
+  paramsJsonPath?: string | null,
+  sessionInfo?: string | null,
+  engineSource?: string | null,
+): string {
+  const safeJsonLines = JSON.stringify(cfg, null, 2)
+    .split(/\r?\n/)
+    .map((line) => `  ${JSON.stringify(line)}`);
+  void paramsJsonPath;
+  const lines = [
+    "#!/usr/bin/env Rscript",
+    "# =============================================================================",
+    "# Mynx RNA-seq Reproducible Analysis Script",
+    `# Generated: ${new Date().toISOString()}`,
+    `# Engine: ${cfg.de.method} | Filter: ${cfg.de.filter.method} | Transform: ${cfg.heatmap.transform}`,
+    "# =============================================================================",
+    "",
+    "suppressPackageStartupMessages({",
+    "  library(jsonlite)",
+    "  library(DESeq2)",
+    "  library(edgeR)",
+    ...(cfg.de.method === "limma_voom" ? ["  library(limma)"] : []),
+    "  library(ComplexHeatmap)",
+    "  library(ggplot2)",
+    "  library(ggrepel)",
+    "})",
+    "",
+    "# 1. Write the recorded analysis parameters without modifying the original run",
+    'params_file <- "params_reproducible.json"',
+    "params_json <- c(",
+    ...safeJsonLines.map((line, index) => `${line}${index < safeJsonLines.length - 1 ? "," : ""}`),
+    ")",
+    "writeLines(params_json, params_file, useBytes = TRUE)",
+    "",
+    "# 2. Run the recorded Mynx engine into a separate replay folder",
+    ...(engineSource
+      ? [
+          "engine_code <- c(",
+          ...engineSource
+            .split(/\r?\n/)
+            .map((line, index, lines) => `  ${JSON.stringify(line)}${index < lines.length - 1 ? "," : ""}`),
+          ")",
+          'engine_file <- tempfile(fileext = ".R")',
+          "writeLines(engine_code, engine_file, useBytes = TRUE)",
+        ]
+      : [
+          'engine_file <- Sys.getenv("MYNX_RNASEQ_ENGINE")',
+          'if (!nzchar(engine_file) || !file.exists(engine_file)) stop("This older run has no archived engine. Set MYNX_RNASEQ_ENGINE to the matching rnaseq_engine.R path")',
+        ]),
+    'cfg <- jsonlite::fromJSON(params_file, simplifyVector = FALSE)',
+    'cfg$output_dir <- file.path(getwd(), "mynx_rnaseq_replay")',
+    'cfg$run_name <- paste0(cfg$run_name, "_replay")',
+    "jsonlite::write_json(cfg, params_file, auto_unbox = TRUE, pretty = TRUE, null = \"null\", dataframe = \"rows\", digits = NA)",
+    'status <- system2("Rscript", c(shQuote(engine_file), shQuote(params_file)))',
+    'if (!identical(status, 0L)) stop("Mynx RNA-seq replay failed with exit status ", status)',
+    "",
+    "# 3. Print sessionInfo() for full package-version provenance",
+    "cfg <- jsonlite::fromJSON(params_file, simplifyVector = FALSE)",
+    'message("Loaded config: ", length(cfg$groups), " groups, ", length(cfg$comparisons), " comparisons")',
+    "",
+    "sessionInfo()",
+  ];
+  if (sessionInfo && sessionInfo.trim()) {
+    lines.push(
+      "",
+      "# -----------------------------------------------------------------------------",
+      "# Captured sessionInfo() from original run:",
+      ...sessionInfo
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => `# ${l}`),
+    );
   }
   return `${lines.join("\n")}\n`;
 }

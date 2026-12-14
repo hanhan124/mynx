@@ -2,6 +2,7 @@
   import IconArrowLeft from "@tabler/icons-svelte/icons/arrow-left";
   import IconArrowRight from "@tabler/icons-svelte/icons/arrow-right";
   import IconChartDots from "@tabler/icons-svelte/icons/chart-dots";
+  import IconCode from "@tabler/icons-svelte/icons/code";
   import IconCopy from "@tabler/icons-svelte/icons/copy";
   import IconDna2 from "@tabler/icons-svelte/icons/dna-2";
   import IconDownload from "@tabler/icons-svelte/icons/download";
@@ -18,9 +19,9 @@
   import { openPath } from "../../app/tauri.js";
   import CopyableText from "../../components/CopyableText.svelte";
   import EmptyState from "../../components/EmptyState.svelte";
-  import Modal from "../../components/Modal.svelte";
+  import PlotsStep from "./PlotsStep.svelte";
   import type { DeGeneRow } from "../../lib/contracts/generated/rnaseq/DeGeneRow.js";
-  import { pickSaveFile, resultFileUrl, writeTextFileAt } from "./client.js";
+import { pickSaveFile, resultFileUrl, writeTextFileAt } from "./client.js";
   import {
     addCustomCluster,
     enrichrState,
@@ -33,23 +34,26 @@
     baseName,
     formatFileSize,
     groupResultFigures,
-    type CollapsedFigureItem,
     type GalleryCategory,
   } from "./model.js";
   import {
     exportMethodsMarkdown,
+    exportReproducibleRScript,
     goStep,
     inspectGeneExpression,
     loadDeTable,
+    openStudioFigure,
     rnaseq,
     sendGenesToOverallMarkers,
+    sendGenesToSelectedCluster,
+    sendGenesToVolcanoLabels,
+    type ResultsSubTab,
   } from "./state.svelte";
 
   /**
    * Stage 3 — Results Explorer.
-   * 3 sub-views: Overview Dashboard, Interactive DEG Explorer (live Volcano/MA
-   * + searchable gene table + per-sample expression mini-chart), and Semantic
-   * Figure Gallery with keyboard lightbox.
+   * Four sub-views: Overview, Interactive DEG Explorer, Figure Studio, and
+   * Figure Gallery with inline previews.
    */
 
   const COLOR_UP = "#d9485f";
@@ -60,17 +64,44 @@
   const COLOR_PAPER = "#ffffff";
   const COLOR_INK = "#0f172a";
 
-  let activeTab = $state<"overview" | "deg" | "gallery">("overview");
+  const activeTab = $derived(rnaseq.resultsTab);
+  const hasCountsInput = $derived(Boolean(rnaseq.config.data_file || rnaseq.importData));
+  const activeComparisonSummary = $derived(
+    rnaseq.deSummary.find((row) => row.comparison === rnaseq.activeComparison),
+  );
+  function setTab(next: ResultsSubTab): void {
+    rnaseq.resultsTab = next;
+  }
+
+  function handleResultsTabKeydown(event: KeyboardEvent): void {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") {
+      return;
+    }
+    const tabList = event.currentTarget as HTMLElement | null;
+    if (!tabList) return;
+    const tabs = Array.from(tabList.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    if (tabs.length === 0) return;
+    const currentIndex = Math.max(0, tabs.indexOf(document.activeElement as HTMLButtonElement));
+    const direction = getComputedStyle(tabList).direction === "rtl" ? -1 : 1;
+    const nextIndex =
+      event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? tabs.length - 1
+          : (currentIndex + (event.key === "ArrowRight" ? direction : -direction) + tabs.length) % tabs.length;
+    event.preventDefault();
+    tabs[nextIndex].focus();
+    tabs[nextIndex].click();
+  }
+
   let galleryCategory = $state<GalleryCategory>("all");
-  let lightboxIdx = $state<number>(-1);
-  let lightboxOpen = $state(false);
 
   // DEG Explorer interactive controls
   let plotKind = $state<"volcano" | "ma">("volcano");
   let livePadj = $state(0.05);
   let liveLfc = $state(1.0);
   let geneQuery = $state("");
-  let regFilter = $state<"all" | "Up" | "Down" | "NS">("all");
+  let regFilter = $state<"all" | "Up" | "Down" | "NS" | "NA">("all");
   let sortBy = $state<"padj" | "abs_lfc" | "lfc_desc" | "lfc_asc" | "expr">("padj");
   let rowLimit = $state(200);
   let pickedGenes = $state<string[]>([]);
@@ -87,6 +118,7 @@
   // Sync default thresholds when a new DE table arrives
   $effect(() => {
     const tbl = rnaseq.deTable;
+    hoveredPoint = null;
     if (tbl) {
       livePadj = tbl.padjCutoff > 0 ? tbl.padjCutoff : 0.05;
       liveLfc = tbl.log2fcCutoff >= 0 ? tbl.log2fcCutoff : 1.0;
@@ -108,6 +140,10 @@
     }
   });
 
+  // Gate: Step 3 (Results & Figure Studio) requires DE outputs from Step 2
+  const hasDeResult = $derived(rnaseq.hasResult && rnaseq.deSummary.length > 0);
+  const partialRunOnly = $derived(rnaseq.hasResult && !hasDeResult && rnaseq.resultFiles.length === 0);
+
   // Overview KPIs
   const totalUp = $derived(rnaseq.deSummary.reduce((acc, r) => acc + r.up, 0));
   const totalDown = $derived(rnaseq.deSummary.reduce((acc, r) => acc + r.down, 0));
@@ -116,7 +152,7 @@
   );
 
   // Live reclassified rows for DEG Explorer
-  type ClassifiedRow = DeGeneRow & { liveReg: "Up" | "Down" | "NS"; negLog10Padj: number };
+  type ClassifiedRow = DeGeneRow & { liveReg: "Up" | "Down" | "NS" | "NA"; negLog10Padj: number };
 
   const classifiedRows = $derived.by((): ClassifiedRow[] => {
     const tbl = rnaseq.deTable;
@@ -128,7 +164,7 @@
     const zeroFloor = minPos / 10;
     return tbl.rows.map((r) => {
       const sig = r.padj !== null && r.padj < livePadj;
-      let liveReg: "Up" | "Down" | "NS" = "NS";
+      let liveReg: "Up" | "Down" | "NS" | "NA" = r.padj === null ? "NA" : "NS";
       if (sig && r.log2Fc >= liveLfc) liveReg = "Up";
       else if (sig && r.log2Fc <= -liveLfc) liveReg = "Down";
       const pVal = r.padj === null ? 1 : r.padj <= 0 ? zeroFloor : r.padj;
@@ -144,12 +180,14 @@
     let up = 0;
     let down = 0;
     let ns = 0;
+    let notEvaluated = 0;
     for (const r of classifiedRows) {
       if (r.liveReg === "Up") up += 1;
       else if (r.liveReg === "Down") down += 1;
-      else ns += 1;
+      else if (r.liveReg === "NS") ns += 1;
+      else notEvaluated += 1;
     }
-    return { up, down, ns };
+    return { up, down, ns, notEvaluated };
   });
 
   const filteredRows = $derived.by(() => {
@@ -185,7 +223,7 @@
     const pw = W - padL - padR;
     const ph = H - padT - padB;
 
-    const valid = classifiedRows.filter((r) => r.padj !== null && Number.isFinite(r.log2Fc));
+    const valid = classifiedRows.filter((r) => r.padj !== null && r.liveReg !== "NA" && Number.isFinite(r.log2Fc));
     if (valid.length === 0) {
       return {
         W,
@@ -316,9 +354,6 @@
       ? allFigures
       : allFigures.filter((f) => f.category === galleryCategory),
   );
-  const activeLightbox = $derived<CollapsedFigureItem | null>(
-    lightboxIdx >= 0 && lightboxIdx < filteredFigures.length ? filteredFigures[lightboxIdx] : null,
-  );
 
   const GALLERY_CATS: Array<{ id: GalleryCategory; labelKey: string }> = [
     { id: "all", labelKey: "rnaseq.catAll" },
@@ -330,7 +365,7 @@
   ];
 
   function openComparisonExplorer(cmp: string): void {
-    activeTab = "deg";
+    setTab("deg");
     void loadDeTable(cmp);
   }
 
@@ -345,6 +380,7 @@
   function sendPickedToEnrichr(): void {
     if (pickedGenes.length === 0) return;
     addCustomCluster(`${rnaseq.activeComparison || "DE"}_selected`, [...pickedGenes]);
+    enrichrState.engineTab = "enrichr";
     goStep("enrich");
     pushToast("success", t("rnaseq.genesSentToEnrichr", { count: pickedGenes.length }));
   }
@@ -415,102 +451,99 @@
     return low.endsWith(".png") || low.endsWith(".svg");
   }
 
-  function openLightbox(index: number): void {
-    lightboxIdx = index;
-    lightboxOpen = true;
-  }
-
-  function stepLightbox(delta: -1 | 1): void {
-    if (filteredFigures.length === 0) return;
-    lightboxIdx = (lightboxIdx + delta + filteredFigures.length) % filteredFigures.length;
-  }
-
-  function handleWindowKeydown(e: KeyboardEvent): void {
-    if (!lightboxOpen) return;
-    if (e.key === "ArrowLeft") {
-      e.preventDefault();
-      stepLightbox(-1);
-    } else if (e.key === "ArrowRight") {
-      e.preventDefault();
-      stepLightbox(1);
-    }
-  }
 </script>
 
-<svelte:window onkeydown={handleWindowKeydown} />
-
-{#if !rnaseq.hasResult}
-  <div class="mynx-card p-6">
-    <EmptyState
-      title={t("rnaseq.resultsEmptyTitle")}
-      hint={rnaseq.resultDir ? t("rnaseq.errNotRunDir") : t("rnaseq.resultDirPlaceholder")}
-    />
-  </div>
-{:else}
-  <div class="flex flex-col gap-3">
-    <!-- Top Results Sub-nav & Run Path -->
-    <div class="mynx-card flex flex-wrap items-center gap-2 px-3 py-2">
-      <div
-        role="tablist"
-        aria-label={t("rnaseq.results")}
-        class="inline-flex rounded-lg border border-border bg-surface-2 p-0.5"
+<div class="flex flex-col gap-3">
+  <!-- Top Results & Figure Studio Sub-nav & Run Path -->
+  <div class="mynx-card flex flex-wrap items-center gap-2 px-3 py-2">
+    <div
+      role="tablist"
+      aria-label={t("rnaseq.stageResultsAndPlots")}
+      tabindex="-1"
+      class="inline-flex flex-wrap rounded-lg border border-border bg-surface-2 p-0.5"
+      onkeydown={handleResultsTabKeydown}
+    >
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === "overview"}
+        tabindex={activeTab === "overview" ? 0 : -1}
+        class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-callout transition-colors {activeTab ===
+        'overview'
+          ? 'bg-accent font-medium text-on-accent'
+          : 'text-text-secondary hover:text-text'}"
+        onclick={() => setTab("overview")}
       >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "overview"}
-          class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-callout transition-colors {activeTab ===
-          'overview'
-            ? 'bg-accent font-medium text-on-accent'
-            : 'text-text-secondary hover:text-text'}"
-          onclick={() => (activeTab = "overview")}
-        >
-          <IconFlame size={13} stroke={1.75} aria-hidden="true" />
-          {t("rnaseq.tabOverview")}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "deg"}
-          disabled={rnaseq.deSummary.length === 0}
-          class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-callout transition-colors disabled:opacity-40 {activeTab ===
-          'deg'
-            ? 'bg-accent font-medium text-on-accent'
-            : 'text-text-secondary hover:text-text'}"
-          onclick={() => (activeTab = "deg")}
-        >
-          <IconTable size={13} stroke={1.75} aria-hidden="true" />
-          {t("rnaseq.tabDegExplorer")}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "gallery"}
-          class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-callout transition-colors {activeTab ===
-          'gallery'
-            ? 'bg-accent font-medium text-on-accent'
-            : 'text-text-secondary hover:text-text'}"
-          onclick={() => (activeTab = "gallery")}
-        >
-          <IconPhoto size={13} stroke={1.75} aria-hidden="true" />
-          {t("rnaseq.tabGallery")}
-          <span class="mynx-num text-caption2 opacity-80">({allFigures.length})</span>
-        </button>
-      </div>
+        <IconFlame size={13} stroke={1.75} aria-hidden="true" />
+        {t("rnaseq.tabOverview")}
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === "deg"}
+        tabindex={activeTab === "deg" ? 0 : -1}
+        class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-callout transition-colors {activeTab ===
+        'deg'
+          ? 'bg-accent font-medium text-on-accent'
+          : 'text-text-secondary hover:text-text'}"
+        onclick={() => setTab("deg")}
+      >
+        <IconTable size={13} stroke={1.75} aria-hidden="true" />
+        {t("rnaseq.tabDegExplorer")}
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === "studio"}
+        tabindex={activeTab === "studio" ? 0 : -1}
+        class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-callout transition-colors {activeTab ===
+        'studio'
+          ? 'bg-accent font-medium text-on-accent'
+          : 'text-text-secondary hover:text-text'}"
+        onclick={() => setTab("studio")}
+      >
+        <IconPalette size={13} stroke={1.75} aria-hidden="true" />
+        {t("rnaseq.tabFigureStudio")}
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === "gallery"}
+        tabindex={activeTab === "gallery" ? 0 : -1}
+        class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-callout transition-colors {activeTab ===
+        'gallery'
+          ? 'bg-accent font-medium text-on-accent'
+          : 'text-text-secondary hover:text-text'}"
+        onclick={() => setTab("gallery")}
+      >
+        <IconPhoto size={13} stroke={1.75} aria-hidden="true" />
+        {t("rnaseq.tabGallery")}
+        <span class="mynx-num text-caption2 opacity-80">({allFigures.length})</span>
+      </button>
+    </div>
 
-      <div class="ml-auto flex flex-wrap items-center gap-1.5">
-        {#if rnaseq.resultDir}
-          <CopyableText text={rnaseq.resultDir} label={baseName(rnaseq.resultDir)} />
-          <button
-            type="button"
-            class="mynx-btn h-7 w-7 p-0"
-            aria-label={t("rnaseq.openResults")}
-            title={t("rnaseq.openResults")}
-            onclick={() => void openPath(rnaseq.resultDir)}
-          >
-            <IconFolderOpen size={13} stroke={1.75} aria-hidden="true" />
-          </button>
-        {/if}
+    <div class="ml-auto flex flex-wrap items-center gap-1.5">
+      {#if rnaseq.resultDir}
+        <CopyableText text={rnaseq.resultDir} label={baseName(rnaseq.resultDir)} />
+        <button
+          type="button"
+          class="mynx-btn h-7 w-7 p-0"
+          aria-label={t("rnaseq.openResults")}
+          title={t("rnaseq.openResults")}
+          onclick={() => void openPath(rnaseq.resultDir)}
+        >
+          <IconFolderOpen size={13} stroke={1.75} aria-hidden="true" />
+        </button>
+      {/if}
+      {#if hasDeResult}
+        <button
+          type="button"
+          class="mynx-btn"
+          onclick={() => void exportReproducibleRScript()}
+        >
+          <IconCode size={13} stroke={1.75} aria-hidden="true" />
+          {t("rnaseq.exportRScriptBtn")}
+        </button>
         <button
           type="button"
           class="mynx-btn"
@@ -519,10 +552,48 @@
           <IconFileText size={13} stroke={1.75} aria-hidden="true" />
           {t("rnaseq.exportMethodsBtn")}
         </button>
-      </div>
+      {/if}
     </div>
+  </div>
 
-    {#if activeTab === "overview"}
+  {#if !hasDeResult && activeTab !== "gallery" && activeTab !== "studio"}
+    <div class="mynx-card flex flex-col items-center gap-3 p-6">
+      <EmptyState
+        title={t(
+          partialRunOnly
+            ? "rnaseq.partialRunTitle"
+            : activeTab === "overview"
+              ? hasCountsInput
+                ? "rnaseq.overviewNeedsDeTitle"
+                : "rnaseq.overviewEmptyTitle"
+              : hasCountsInput
+                ? "rnaseq.degNeedsDeTitle"
+                : "rnaseq.degEmptyTitle",
+        )}
+        hint={t(
+          partialRunOnly
+            ? "rnaseq.partialRunHint"
+            : activeTab === "overview"
+              ? hasCountsInput
+                ? "rnaseq.overviewNeedsDeHint"
+                : "rnaseq.overviewEmptyHint"
+              : hasCountsInput
+                ? "rnaseq.degNeedsDeHint"
+                : "rnaseq.degEmptyHint",
+        )}
+      />
+      <button
+        type="button"
+        class="mynx-btn mynx-btn-primary"
+        onclick={() => goStep(hasCountsInput ? "design" : "import")}
+      >
+        <IconArrowLeft size={13} stroke={1.75} aria-hidden="true" />
+        {t(hasCountsInput ? "rnaseq.goRunDeStepBtn" : "rnaseq.goImportFirst")}
+      </button>
+    </div>
+  {:else if activeTab === "studio"}
+    <PlotsStep embedded={true} />
+  {:else if activeTab === "overview"}
       <!-- KPI strip -->
       <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <div class="mynx-card flex flex-col gap-0.5 p-3">
@@ -548,9 +619,9 @@
         <IconDna2 size={15} stroke={1.75} class="text-accent" aria-hidden="true" />
         <span class="text-callout font-medium">{t("rnaseq.nextStepsLabel")}</span>
         <div class="ml-auto flex flex-wrap items-center gap-1.5">
-          <button type="button" class="mynx-btn" onclick={() => goStep("plots")}>
+          <button type="button" class="mynx-btn" onclick={() => setTab("studio")}>
             <IconPalette size={13} stroke={1.75} aria-hidden="true" />
-            {t("rnaseq.goPlots")}
+            {t("rnaseq.tabFigureStudio")}
           </button>
           {#if enrichrState.matrixFiles.length > 0}
             <select
@@ -559,6 +630,7 @@
               onchange={(ev) => {
                 const val = ev.currentTarget.value;
                 if (val) {
+                  enrichrState.engineTab = "enrichr";
                   void importMatrixCsvPath(val, true).then(() => goStep("enrich"));
                   ev.currentTarget.value = "";
                 }
@@ -585,6 +657,7 @@
               type="button"
               class="mynx-btn mynx-btn-primary"
               onclick={() => {
+                enrichrState.engineTab = "enrichr";
                 void extractClustersFromActiveRun(true);
                 goStep("enrich");
               }}
@@ -696,31 +769,89 @@
           </button>
         </div>
 
-        <label class="flex items-center gap-1.5 text-footnote text-text-secondary">
-          <span>Adj.P &lt;</span>
-          <input
-            type="number"
-            class="mynx-input mynx-num h-7 w-16"
-            min="0.0001"
-            max="1"
-            step="0.01"
-            bind:value={livePadj}
-          />
-        </label>
-        <label class="flex items-center gap-1.5 text-footnote text-text-secondary">
-          <span>|log2FC| ≥</span>
-          <input
-            type="number"
-            class="mynx-input mynx-num h-7 w-16"
-            min="0"
-            max="10"
-            step="0.25"
-            bind:value={liveLfc}
-          />
-        </label>
+        <div class="flex flex-wrap items-center gap-2">
+          <label class="flex items-center gap-1.5 text-footnote text-text-secondary">
+            <span>Adj.P &lt;</span>
+            <input
+              type="range"
+              class="w-20 accent-accent"
+              min="0.001"
+              max="0.2"
+              step="0.001"
+              aria-label="Adjusted P threshold slider"
+              bind:value={livePadj}
+            />
+            <input
+              type="number"
+              class="mynx-input mynx-num h-7 w-16"
+              min="0.0001"
+              max="1"
+              step="0.01"
+              bind:value={livePadj}
+            />
+          </label>
+          <label class="flex items-center gap-1.5 text-footnote text-text-secondary">
+            <span>|log2FC| ≥</span>
+            <input
+              type="range"
+              class="w-20 accent-accent"
+              min="0"
+              max="4"
+              step="0.1"
+              aria-label="log2FC threshold slider"
+              bind:value={liveLfc}
+            />
+            <input
+              type="number"
+              class="mynx-input mynx-num h-7 w-16"
+              min="0"
+              max="10"
+              step="0.25"
+              bind:value={liveLfc}
+            />
+          </label>
+          <div class="flex flex-wrap items-center gap-1">
+            {#each [
+              { label: "0.05 / 1", p: 0.05, l: 1.0 },
+              { label: "0.01 / 1.5", p: 0.01, l: 1.5 },
+              { label: "0.05 / 0.58", p: 0.05, l: 0.58 },
+            ] as pr (pr.label)}
+              <button
+                type="button"
+                class="mynx-chip text-caption2 {livePadj === pr.p && liveLfc === pr.l
+                  ? 'border-accent bg-accent/10 text-accent'
+                  : ''}"
+                onclick={() => {
+                  livePadj = pr.p;
+                  liveLfc = pr.l;
+                }}
+              >
+                {pr.label}
+              </button>
+            {/each}
+            {#if livePadj !== rnaseq.config.de.padj || liveLfc !== rnaseq.config.de.log2fc}
+              <button
+                type="button"
+                class="mynx-btn h-6 px-2 text-caption2"
+                onclick={() => {
+                  const safePadj = Number.isFinite(livePadj) ? Math.min(1, Math.max(0.000001, livePadj)) : 0.05;
+                  const safeLfc = Number.isFinite(liveLfc) ? Math.max(0, liveLfc) : 1.0;
+                  livePadj = safePadj;
+                  liveLfc = safeLfc;
+                  rnaseq.config.de.padj = safePadj;
+                  rnaseq.config.de.log2fc = safeLfc;
+                  pushToast("success", t("rnaseq.liveThresholdsApplied", { padj: safePadj, lfc: safeLfc }));
+                }}
+              >
+                {t("rnaseq.applyLiveThresholds")}
+              </button>
+            {/if}
+          </div>
+        </div>
 
         <span class="mynx-badge mynx-badge-queued mynx-num text-danger">Up {liveCounts.up}</span>
         <span class="mynx-badge mynx-badge-queued mynx-num text-accent">Down {liveCounts.down}</span>
+        <span class="mynx-badge mynx-badge-queued mynx-num" title={t("rnaseq.notEvaluatedHint")}>{t("rnaseq.notEvaluated")}: {liveCounts.notEvaluated}</span>
 
         <button
           type="button"
@@ -732,6 +863,13 @@
           {t("rnaseq.exportFilteredCsv")}
         </button>
       </section>
+
+      {#if activeComparisonSummary?.path === "noreplicate"}
+        <aside class="flex items-start gap-2 rounded-xl border border-warning/35 bg-warning/8 px-3 py-2.5 text-footnote text-text-secondary" role="note">
+          <IconFlame size={15} stroke={1.8} class="mt-0.5 shrink-0 text-warning" aria-hidden="true" />
+          <p>{t("rnaseq.exploratoryResultNotice")}</p>
+        </aside>
+      {/if}
 
       {#if rnaseq.deTablePhase === "running"}
         <div class="mynx-card p-6 text-center text-callout text-text-secondary">
@@ -804,6 +942,9 @@
                       role="button"
                       tabindex="0"
                       onmouseenter={() => (hoveredPoint = pt)}
+                      onmouseleave={() => {
+                        if (hoveredPoint?.gene === pt.gene) hoveredPoint = null;
+                      }}
                       onclick={() => void inspectGeneExpression(pt.gene)}
                       onkeydown={(e) => {
                         if (e.key === "Enter" || e.key === " ") void inspectGeneExpression(pt.gene);
@@ -863,16 +1004,28 @@
             <!-- Per-sample expression mini-chart for clicked gene -->
             {#if rnaseq.inspectedGene}
               <div class="mynx-card flex flex-col gap-2 p-3">
-                <div class="flex items-center gap-2">
+                <div class="flex flex-wrap items-center gap-2">
                   <span class="text-callout font-semibold italic">{rnaseq.inspectedGene}</span>
                   <span class="text-footnote text-text-secondary">log2(CPM + 1)</span>
-                  <button
-                    type="button"
-                    class="mynx-btn ml-auto h-6 px-2 text-footnote"
-                    onclick={() => sendGenesToOverallMarkers([rnaseq.inspectedGene])}
-                  >
-                    {t("rnaseq.addMarkerGene")}
-                  </button>
+                  <div class="ml-auto flex items-center gap-1">
+                    <button
+                      type="button"
+                      class="mynx-btn h-6 px-2 text-footnote"
+                      onclick={() => sendGenesToVolcanoLabels([rnaseq.inspectedGene])}
+                    >
+                      {t("rnaseq.sendToVolcano")}
+                    </button>
+                    <button
+                      type="button"
+                      class="mynx-btn h-6 px-2 text-footnote"
+                      onclick={() => {
+                        sendGenesToOverallMarkers([rnaseq.inspectedGene]);
+                        openStudioFigure("overall");
+                      }}
+                    >
+                      {t("rnaseq.addMarkerGene")}
+                    </button>
+                  </div>
                 </div>
                 {#if rnaseq.geneExprPhase === "running"}
                   <span class="text-footnote text-text-secondary">{t("common.loading")}</span>
@@ -915,7 +1068,7 @@
                 bind:value={geneQuery}
               />
               <div class="inline-flex rounded-lg border border-border bg-surface-2 p-0.5 text-footnote">
-                {#each ["all", "Up", "Down", "NS"] as rf (rf)}
+                {#each ["all", "Up", "Down", "NS", "NA"] as rf (rf)}
                   <button
                     type="button"
                     class="rounded-md px-2 py-0.5 {regFilter === rf
@@ -923,7 +1076,11 @@
                       : 'text-text-secondary'}"
                     onclick={() => (regFilter = rf as typeof regFilter)}
                   >
-                    {rf === "all" ? t("rnaseq.catAll") : rf}
+                    {rf === "all"
+                      ? t("rnaseq.catAll")
+                      : rf === "NA"
+                        ? t("rnaseq.notEvaluated")
+                        : rf}
                   </button>
                 {/each}
               </div>
@@ -944,9 +1101,30 @@
                 <button
                   type="button"
                   class="mynx-btn h-6 px-2 text-footnote"
-                  onclick={() => sendGenesToOverallMarkers(pickedGenes)}
+                  onclick={() => sendGenesToVolcanoLabels(pickedGenes)}
+                >
+                  {t("rnaseq.sendToVolcano")}
+                </button>
+                <button
+                  type="button"
+                  class="mynx-btn h-6 px-2 text-footnote"
+                  onclick={() => {
+                    sendGenesToOverallMarkers(pickedGenes);
+                    openStudioFigure("overall");
+                  }}
                 >
                   {t("rnaseq.sendToHeatmap")}
+                </button>
+                <button
+                  type="button"
+                  class="mynx-btn h-6 px-2 text-footnote"
+                  onclick={() =>
+                    sendGenesToSelectedCluster(
+                      rnaseq.activeComparison || "Selected",
+                      pickedGenes,
+                    )}
+                >
+                  {t("rnaseq.sendToSelectedHeatmap")}
                 </button>
                 <button
                   type="button"
@@ -1027,8 +1205,9 @@
                             : row.liveReg === 'Down'
                               ? 'mynx-badge-running'
                               : 'mynx-badge-queued'}"
+                          title={row.liveReg === "NA" ? t("rnaseq.notEvaluatedHint") : undefined}
                         >
-                          {row.liveReg}
+                          {row.liveReg === "NA" ? t("rnaseq.notEvaluated") : row.liveReg}
                         </span>
                       </td>
                     </tr>
@@ -1077,18 +1256,13 @@
 
         {#if filteredFigures.length === 0}
           <p class="py-8 text-center text-callout text-text-secondary">
-            {t("rnaseq.galleryCategoryEmpty")}
+            {t(allFigures.length === 0 ? "rnaseq.galleryEmpty" : "rnaseq.galleryCategoryEmpty")}
           </p>
         {:else}
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-            {#each filteredFigures as fig, idx (fig.key)}
+            {#each filteredFigures as fig (fig.key)}
               <figure class="flex min-w-0 flex-col overflow-hidden rounded-lg border border-border bg-surface">
-                <button
-                  type="button"
-                  class="relative flex aspect-[16/10] items-center justify-center overflow-hidden bg-surface-2/60 p-2 transition-colors hover:bg-hover"
-                  title={fig.stem}
-                  onclick={() => openLightbox(idx)}
-                >
+                <div class="relative flex aspect-[16/10] items-center justify-center overflow-hidden bg-surface-2/60 p-2">
                   {#if isImageName(fig.primary.name)}
                     <img
                       src={fileUrl(fig.primary.subdir, fig.primary.name)}
@@ -1101,7 +1275,7 @@
                       {fig.primary.name.split(".").pop()?.toUpperCase()}
                     </span>
                   {/if}
-                </button>
+                </div>
                 <figcaption class="flex items-center gap-1.5 border-t border-separator px-2.5 py-2">
                   <div class="min-w-0 flex-1">
                     <div class="mynx-truncate text-footnote font-medium" title={fig.stem}>
@@ -1131,84 +1305,21 @@
       </div>
     {/if}
 
-    <!-- Next-Step Guidance Bar -->
-    <section class="mynx-card flex flex-wrap items-center justify-between gap-2.5 px-3 py-2.5">
-      <div class="flex min-w-0 flex-wrap items-center gap-2 text-footnote">
-        <button type="button" class="mynx-btn" onclick={() => goStep("design")}>
-          <IconArrowLeft size={13} stroke={1.8} aria-hidden="true" />
-          <span>{t("rnaseq.prevBtnDesign")}</span>
-        </button>
-        <span class="text-text-secondary">{t("rnaseq.nextHintResults")}</span>
-      </div>
-      <div class="ml-auto flex flex-wrap items-center gap-1.5">
-        <button type="button" class="mynx-btn" onclick={() => goStep("plots")}>
-          <span>{t("rnaseq.nextBtnPlots")}</span>
-          <IconArrowRight size={13} stroke={1.8} aria-hidden="true" />
-        </button>
-        <button type="button" class="mynx-btn mynx-btn-primary" onclick={() => goStep("enrich")}>
-          <span>{t("rnaseq.nextBtnEnrich")}</span>
-          <IconArrowRight size={13} stroke={1.8} aria-hidden="true" />
-        </button>
-      </div>
-    </section>
-  </div>
-{/if}
-
-<!-- Keyboard-navigable Lightbox Modal -->
-<Modal bind:open={lightboxOpen} title={activeLightbox?.stem ?? ""} width={960}>
-  {#if activeLightbox}
-    <div class="flex flex-col items-center gap-3">
-      <div class="flex w-full items-center justify-center gap-2">
-        {#if filteredFigures.length > 1}
-          <button
-            type="button"
-            class="mynx-btn h-8 w-8 shrink-0 p-0"
-            aria-label="Previous"
-            onclick={() => stepLightbox(-1)}
-          >
-            <IconArrowLeft size={15} stroke={1.75} aria-hidden="true" />
+    {#if hasDeResult}
+      <section class="mynx-card flex flex-wrap items-center justify-between gap-2.5 px-3 py-2.5">
+        <div class="flex min-w-0 flex-wrap items-center gap-2 text-footnote">
+          <button type="button" class="mynx-btn" onclick={() => goStep("design")}>
+            <IconArrowLeft size={13} stroke={1.8} aria-hidden="true" />
+            <span>{t("rnaseq.prevBtnDesign")}</span>
           </button>
-        {/if}
-        <div class="flex min-h-[260px] flex-1 items-center justify-center overflow-hidden rounded-lg bg-surface-2/50 p-2">
-          {#if isImageName(activeLightbox.primary.name)}
-            <img
-              src={fileUrl(activeLightbox.primary.subdir, activeLightbox.primary.name)}
-              alt={activeLightbox.stem}
-              class="max-h-[64vh] max-w-full object-contain"
-            />
-          {:else}
-            <span class="text-callout text-text-secondary">{activeLightbox.primary.name}</span>
-          {/if}
+          <span class="text-text-secondary">{t("rnaseq.nextHintResults")}</span>
         </div>
-        {#if filteredFigures.length > 1}
-          <button
-            type="button"
-            class="mynx-btn h-8 w-8 shrink-0 p-0"
-            aria-label="Next"
-            onclick={() => stepLightbox(1)}
-          >
-            <IconArrowRight size={15} stroke={1.75} aria-hidden="true" />
-          </button>
-        {/if}
-      </div>
-
-      <div class="flex w-full flex-wrap items-center gap-2 border-t border-separator pt-2">
-        <span class="mynx-num text-footnote text-text-secondary">
-          {lightboxIdx + 1} / {filteredFigures.length}
-        </span>
         <div class="ml-auto flex flex-wrap items-center gap-1.5">
-          {#each activeLightbox.variants as v (v.name)}
-            <button
-              type="button"
-              class="mynx-btn"
-              onclick={() => void openPath(fullPathOf(v.subdir, v.name))}
-            >
-              <IconFolderOpen size={13} stroke={1.75} aria-hidden="true" />
-              {v.name.split(".").pop()?.toUpperCase()}
-            </button>
-          {/each}
+          <button type="button" class="mynx-btn mynx-btn-primary" onclick={() => goStep("enrich")}>
+            <span>{t("rnaseq.nextBtnEnrich")}</span>
+            <IconArrowRight size={13} stroke={1.8} aria-hidden="true" />
+          </button>
         </div>
-      </div>
-    </div>
-  {/if}
-</Modal>
+      </section>
+    {/if}
+  </div>

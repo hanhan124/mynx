@@ -24,6 +24,7 @@ pub enum MatrixFormat {
 pub enum DeMethod {
     Deseq2,
     Edger,
+    LimmaVoom,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
@@ -33,6 +34,7 @@ pub enum ShrinkMethod {
     None,
     Apeglm,
     Ashr,
+    Normal,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
@@ -41,6 +43,7 @@ pub enum ShrinkMethod {
 pub enum FilterMethod {
     #[serde(rename = "filterByExpr")]
     FilterByExpr,
+    MinCpm,
     MinCount,
     None,
 }
@@ -68,6 +71,7 @@ pub enum CountRounding {
 #[serde(rename_all = "snake_case")]
 pub enum HeatmapTransform {
     Vst,
+    Rlog,
     Logcpm,
 }
 
@@ -104,6 +108,15 @@ pub enum LegendPos {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(export, export_to = "rnaseq/")]
 #[serde(rename_all = "snake_case")]
+pub enum VolcanoLabelMode {
+    Auto,
+    Both,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "rnaseq/")]
+#[serde(rename_all = "snake_case")]
 pub enum GeneSource {
     Variable,
     Deg,
@@ -124,7 +137,14 @@ pub enum ComparisonMode {
 #[serde(untagged)]
 pub enum TopN {
     Count(u32),
-    All(String),
+    All(TopNAll),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "rnaseq/")]
+#[serde(rename_all = "snake_case")]
+pub enum TopNAll {
+    All,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
@@ -136,6 +156,9 @@ pub struct InputOptions {
     pub drop_empty_gene: bool,
     pub duplicate_genes: DuplicateGenes,
     pub rounding: CountRounding,
+    pub species: String,
+    pub convert_gene_ids: bool,
+    pub target_id_type: String,
 }
 
 impl Default for InputOptions {
@@ -146,6 +169,9 @@ impl Default for InputOptions {
             drop_empty_gene: true,
             duplicate_genes: DuplicateGenes::Sum,
             rounding: CountRounding::Round,
+            species: "none".into(),
+            convert_gene_ids: false,
+            target_id_type: "symbol".into(),
         }
     }
 }
@@ -157,6 +183,7 @@ pub struct DeFilter {
     pub method: FilterMethod,
     pub min_count: f64,
     pub min_total_count: f64,
+    pub min_cpm: f64,
     pub min_samples: u32,
 }
 
@@ -166,6 +193,7 @@ impl Default for DeFilter {
             method: FilterMethod::FilterByExpr,
             min_count: 10.0,
             min_total_count: 15.0,
+            min_cpm: 0.5,
             min_samples: 2,
         }
     }
@@ -176,11 +204,18 @@ impl Default for DeFilter {
 #[serde(rename_all = "snake_case", default)]
 pub struct DeOptions {
     pub method: DeMethod,
+    pub modeling_scope: String,
     pub padj: f64,
     pub log2fc: f64,
     pub bcv: f64,
     pub shrink: ShrinkMethod,
     pub use_batch: bool,
+    pub p_adjust_method: String,
+    pub fit_type: String,
+    pub independent_filtering: bool,
+    pub cooks_cutoff: bool,
+    pub norm_method: String,
+    pub lfc_threshold_test: bool,
     pub filter: DeFilter,
 }
 
@@ -188,11 +223,18 @@ impl Default for DeOptions {
     fn default() -> Self {
         Self {
             method: DeMethod::Deseq2,
+            modeling_scope: "global".into(),
             padj: 0.05,
             log2fc: 1.0,
             bcv: 0.4,
             shrink: ShrinkMethod::None,
             use_batch: true,
+            p_adjust_method: "BH".into(),
+            fit_type: "parametric".into(),
+            independent_filtering: true,
+            cooks_cutoff: true,
+            norm_method: "TMM".into(),
+            lfc_threshold_test: false,
             filter: DeFilter::default(),
         }
     }
@@ -224,11 +266,24 @@ pub struct HeatmapStyle {
     pub gene_group_palette: String,
     pub cluster_rows: bool,
     pub cluster_columns: bool,
+    pub show_row_dend: bool,
+    pub show_column_dend: bool,
+    pub border: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cell_border_color: Option<String>,
+    pub show_cell_values: bool,
+    pub column_split_by_group: bool,
+    pub row_gap_mm: f64,
+    pub column_gap_mm: f64,
+    pub legend_pos: LegendPos,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legend_title: Option<String>,
     pub row_distance: String,
     pub column_distance: String,
     pub cluster_method: String,
     pub column_names_rot: f64,
     pub column_names_side: Side,
+    pub row_names_side: Side,
     pub group_bar_height: f64,
     pub cluster_bar_width: f64,
     pub cluster_bar_side: Side,
@@ -237,16 +292,29 @@ pub struct HeatmapStyle {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_row_names: Option<bool>,
     pub show_row_title: bool,
+    pub cluster_label_on_bar: bool,
     pub row_names_italic: bool,
-    pub show_column_names: bool,
-    pub show_annotation_name: bool,
+    pub row_names_bold: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub row_names_size: Option<f64>,
+    pub show_column_names: bool,
+    pub column_names_bold: bool,
+    pub column_names_italic: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column_names_size: Option<f64>,
+    pub show_annotation_name: bool,
     pub group_legend_title: Option<String>,
     pub show_title: bool,
     pub show_batch: bool,
     pub font_size: f64,
     pub marker_font_size: f64,
     pub max_cluster_rows: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row_mm: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub use_raster: Option<bool>,
     pub raster_quality: u32,
@@ -266,19 +334,36 @@ impl Default for HeatmapStyle {
             gene_group_palette: "Dark2".into(),
             cluster_rows: true,
             cluster_columns: false,
+            show_row_dend: false,
+            show_column_dend: false,
+            border: false,
+            cell_border_color: None,
+            show_cell_values: false,
+            column_split_by_group: false,
+            row_gap_mm: 1.0,
+            column_gap_mm: 1.0,
+            legend_pos: LegendPos::Right,
+            legend_title: None,
             row_distance: "pearson".into(),
             column_distance: "euclidean".into(),
             cluster_method: "ward.D2".into(),
             column_names_rot: 0.0,
             column_names_side: Side::Top,
+            row_names_side: Side::Right,
             group_bar_height: 1.0,
             cluster_bar_width: 5.0,
             cluster_bar_side: Side::Left,
             row_title_rot: 0.0,
             show_row_names: None,
             show_row_title: true,
+            cluster_label_on_bar: true,
             row_names_italic: true,
+            row_names_bold: false,
+            row_names_size: None,
             show_column_names: true,
+            column_names_bold: false,
+            column_names_italic: false,
+            column_names_size: None,
             show_annotation_name: false,
             group_legend_title: Some(String::new()),
             show_title: false,
@@ -286,6 +371,9 @@ impl Default for HeatmapStyle {
             font_size: 9.0,
             marker_font_size: 8.0,
             max_cluster_rows: 5000,
+            width: None,
+            height: None,
+            row_mm: None,
             use_raster: None,
             raster_quality: 1,
             formats: vec!["png".into()],
@@ -309,9 +397,16 @@ pub struct OverallHeatmap {
     pub marker_genes: Vec<String>,
     pub marker_add_missing: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub samples: Option<Vec<String>>,
     pub n_clusters: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legend_pos: Option<LegendPos>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_bar_side: Option<Side>,
     pub sample_correlation: bool,
+    pub correlation_method: String,
     pub correlation_palette: String,
+    pub correlation_show_numbers: bool,
     pub correlation_show_annotation_name: bool,
 }
 
@@ -321,15 +416,20 @@ impl Default for OverallHeatmap {
             enabled: true,
             name: "overall".into(),
             gene_source: GeneSource::Variable,
-            top_n: TopN::All("all".into()),
+            top_n: TopN::All(TopNAll::All),
             expressed_only: true,
             comparisons: None,
             max_genes: 2000,
             marker_genes: Vec::new(),
             marker_add_missing: true,
+            samples: None,
             n_clusters: Some(3),
+            legend_pos: None,
+            cluster_bar_side: None,
             sample_correlation: true,
+            correlation_method: "pearson".into(),
             correlation_palette: "YlOrRd".into(),
+            correlation_show_numbers: false,
             correlation_show_annotation_name: false,
         }
     }
@@ -351,9 +451,19 @@ pub struct SelectedHeatmapOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub border: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub cell_border_color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_cell_values: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub show_row_title: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legend_pos: Option<LegendPos>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_bar_side: Option<Side>,
 }
 
 
@@ -372,7 +482,6 @@ pub struct SelectedHeatmapJob {
     #[ts(type = "Record<string, string[]> | null")]
     #[schemars(schema_with = "crate::json_any_schema")]
     pub gene_groups: Option<serde_json::Map<String, serde_json::Value>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub n_clusters: Option<u32>,
     #[serde(default)]
     pub options: SelectedHeatmapOptions,
@@ -390,10 +499,21 @@ pub struct PcaJob {
     pub enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub samples: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub palette: Option<String>,
     pub ntop: u32,
     pub pcs: [u32; 2],
+    pub scale_pca: bool,
+    pub point_size: f64,
+    pub point_alpha: f64,
+    pub shape_by: String,
     pub label_samples: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_size: Option<f64>,
     pub ellipse: bool,
+    pub ellipse_level: f64,
+    pub ellipse_fill: bool,
+    pub show_zero_lines: bool,
     pub legend_pos: LegendPos,
     pub square_panel: bool,
     pub width_mm: f64,
@@ -407,10 +527,19 @@ impl Default for PcaJob {
             title: None,
             enabled: None,
             samples: None,
+            palette: None,
             ntop: 500,
             pcs: [1, 2],
+            scale_pca: false,
+            point_size: 2.2,
+            point_alpha: 0.95,
+            shape_by: "none".into(),
             label_samples: true,
+            label_size: None,
             ellipse: false,
+            ellipse_level: 0.95,
+            ellipse_fill: false,
+            show_zero_lines: true,
             legend_pos: LegendPos::Right,
             square_panel: true,
             width_mm: 76.0,
@@ -429,7 +558,28 @@ pub struct VolcanoOptions {
     pub label_top: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label_genes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_mode: Option<VolcanoLabelMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_size: Option<f64>,
+    pub label_italic: bool,
+    pub label_boxed: bool,
+    pub highlight_custom_genes: bool,
+    pub y_metric: String,
     pub point_size: f64,
+    pub point_alpha: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub up_color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub down_color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ns_color: Option<String>,
+    pub show_threshold_lines: bool,
+    pub square_panel: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub xlim: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ylim: Option<f64>,
     pub width_mm: f64,
     pub height_mm: f64,
     pub legend_pos: LegendPos,
@@ -443,7 +593,21 @@ impl Default for VolcanoOptions {
             comparisons: None,
             label_top: 10,
             label_genes: None,
+            label_mode: None,
+            label_size: None,
+            label_italic: true,
+            label_boxed: false,
+            highlight_custom_genes: false,
+            y_metric: "padj".into(),
             point_size: 0.5,
+            point_alpha: 0.7,
+            up_color: None,
+            down_color: None,
+            ns_color: None,
+            show_threshold_lines: true,
+            square_panel: true,
+            xlim: None,
+            ylim: None,
             width_mm: 78.0,
             height_mm: 70.0,
             legend_pos: LegendPos::Right,
@@ -465,6 +629,7 @@ pub struct AdditionalPlotsOptions {
     pub deg_summary: bool,
     pub deg_dotplot: bool,
     pub gene_expression: bool,
+    pub gene_expr_style: String,
     pub upset: bool,
     pub deg_matrix: bool,
     pub pca_scree: bool,
@@ -490,6 +655,7 @@ impl Default for AdditionalPlotsOptions {
             deg_summary: true,
             deg_dotplot: true,
             gene_expression: true,
+            gene_expr_style: "box_jitter".into(),
             upset: true,
             deg_matrix: true,
             pca_scree: true,
@@ -513,6 +679,22 @@ pub struct PlotsConfig {
     pub dpi: u32,
     pub font_family: String,
     pub base_size: f64,
+    pub plot_theme: String,
+    pub show_grid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title_size: Option<f64>,
+    pub title_bold: bool,
+    pub title_italic: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axis_title_size: Option<f64>,
+    pub axis_title_bold: bool,
+    pub axis_title_italic: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axis_text_size: Option<f64>,
+    pub axis_text_bold: bool,
+    pub axis_text_italic: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legend_text_size: Option<f64>,
     pub group_palette: String,
     pub plot_pad_mm: f64,
     pub label_halo: bool,
@@ -529,6 +711,18 @@ impl Default for PlotsConfig {
             dpi: 300,
             font_family: "Arial".into(),
             base_size: 7.0,
+            plot_theme: "bw".into(),
+            show_grid: "major".into(),
+            title_size: None,
+            title_bold: true,
+            title_italic: false,
+            axis_title_size: None,
+            axis_title_bold: false,
+            axis_title_italic: false,
+            axis_text_size: None,
+            axis_text_bold: false,
+            axis_text_italic: false,
+            legend_text_size: None,
             group_palette: "npg".into(),
             plot_pad_mm: 2.0,
             label_halo: true,
@@ -852,6 +1046,12 @@ pub struct LocalEnrichRequest {
     pub qvalue_cutoff: f64,
     pub top_n: u32,
     pub gene_id_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank_metric: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_gs_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gs_size: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -885,4 +1085,51 @@ pub struct LocalEnrichResult {
     pub terms: Vec<LocalEnrichTerm>,
     pub plot_files: Vec<String>,
     pub error: Option<String>,
+}
+
+/// Interactive PCA sample coordinate row read from `plots/<job>_coords.csv`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "rnaseq/")]
+#[serde(rename_all = "camelCase")]
+pub struct PcaPlotPoint {
+    pub sample: String,
+    pub group: String,
+    pub coords: Vec<f64>,
+}
+
+/// Interactive PCA payload for the Figure Studio canvas.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "rnaseq/")]
+#[serde(rename_all = "camelCase")]
+pub struct PcaPlotData {
+    pub v: u32,
+    pub name: String,
+    pub pcs: Vec<String>,
+    pub variance: Vec<f64>,
+    pub points: Vec<PcaPlotPoint>,
+}
+
+/// Single gene row in an interactive heatmap matrix.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "rnaseq/")]
+#[serde(rename_all = "camelCase")]
+pub struct HeatmapMatrixRow {
+    pub gene: String,
+    pub group: Option<String>,
+    pub values: Vec<f64>,
+}
+
+/// Interactive heatmap payload. Correlation is present only when the engine's
+/// original correlation matrix is available; it is never inferred from a transformed heatmap.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(export, export_to = "rnaseq/")]
+#[serde(rename_all = "camelCase")]
+pub struct HeatmapMatrixData {
+    pub v: u32,
+    pub stem: String,
+    pub samples: Vec<String>,
+    pub total_rows: u32,
+    pub rows: Vec<HeatmapMatrixRow>,
+    pub correlation: Option<Vec<Vec<f64>>>,
+    pub correlation_method: Option<String>,
 }

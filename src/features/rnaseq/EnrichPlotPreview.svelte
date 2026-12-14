@@ -60,6 +60,11 @@
   } | null>(null);
 
   const result = $derived(enrichrState.result);
+
+  $effect(() => {
+    void result;
+    hoveredCell = null;
+  });
   const libraries = $derived(result?.libraries ?? []);
 
   const matrix = $derived(

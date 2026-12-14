@@ -2,6 +2,12 @@
 # Mynx RNA-seq Enrichr Publication Plot Runner
 # Usage: Rscript rnaseq_enrichment_plot.R <params.json>
 
+if (.Platform$OS.type == "windows") {
+  for (.loc in c("English_United States.utf8", "C.UTF-8", "Chinese (Simplified)_China.utf8")) {
+    if (!is.na(suppressWarnings(tryCatch(Sys.setlocale("LC_CTYPE", .loc), error = function(e) NA)))) break
+  }
+}
+
 suppressPackageStartupMessages({
   library(jsonlite)
   library(ggplot2)
@@ -14,7 +20,8 @@ if (length(args) < 1 || !nzchar(args[1])) {
   stop("Missing params.json argument")
 }
 
-cfg <- jsonlite::fromJSON(args[1], simplifyVector = FALSE)
+raw_json <- paste(readLines(args[1], encoding = "UTF-8", warn = FALSE), collapse = "\n")
+cfg <- jsonlite::fromJSON(raw_json, simplifyVector = FALSE)
 
 nz <- function(x, fallback) {
   if (is.null(x) || (is.character(x) && !nzchar(x))) fallback else x
@@ -45,9 +52,9 @@ if (identical(nz(cfg$task, ""), "local_enrich")) {
 
     organism <- tolower(as.character(nz(cfg$organism, "human")))
     org_pkg <- org_pkg_map[[organism]]
-    if (is.null(org_pkg)) org_pkg <- "org.Hs.eg.db"
-    kegg_code <- nz(kegg_org_map[[organism]], "hsa")
-    reactome_org <- nz(reactome_org_map[[organism]], "human")
+    if (is.null(org_pkg)) stop("Unsupported organism for local enrichment: ", organism, call. = FALSE)
+    kegg_code <- kegg_org_map[[organism]]
+    reactome_org <- reactome_org_map[[organism]]
 
     req <- c("clusterProfiler", org_pkg)
     miss <- req[!vapply(req, requireNamespace, logical(1), quietly = TRUE)]
@@ -69,30 +76,95 @@ if (identical(nz(cfg$task, ""), "local_enrich")) {
     org_db <- get(org_pkg)
 
     de_csv <- as.character(nz(cfg$deCsv, ""))
+    source_de_csv <- as.character(nz(cfg$sourceDeCsv, de_csv))
     out_dir <- as.character(nz(cfg$outputDir, "."))
     dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
     mode <- tolower(as.character(nz(cfg$mode, "ora")))
+    if (!mode %in% c("ora", "gsea")) stop("mode must be ora or gsea", call. = FALSE)
     comparison <- as.character(nz(cfg$comparison, "Comparison"))
+    analysis_method <- as.character(nz(cfg$analysisMethod, ""))
+    if (grepl("exactTest|BCV", analysis_method, ignore.case = TRUE)) {
+      message("[WARN] This comparison used a fixed-BCV, no-replicate model. Enrichment is exploratory and must not be interpreted as confirmatory evidence.")
+    } else if (!nzchar(analysis_method)) {
+      message("[WARN] The recorded DE method could not be verified for this result directory; interpret enrichment as exploratory.")
+    }
     direction <- tolower(as.character(nz(cfg$direction, "up")))
+    if (!direction %in% c("up", "down", "both")) stop("direction must be up, down, or both", call. = FALSE)
     dbs <- vapply(cfg$databases, as.character, character(1))
     if (length(dbs) == 0L) dbs <- c("GO_BP", "KEGG")
+    invalid_dbs <- setdiff(dbs, c("GO_BP", "GO_MF", "GO_CC", "KEGG", "Reactome"))
+    if (length(invalid_dbs)) stop("Unsupported enrichment database(s): ", paste(invalid_dbs, collapse = ", "), call. = FALSE)
     p_cut <- as.numeric(nz(cfg$pvalueCutoff, 0.05))
     q_cut <- as.numeric(nz(cfg$qvalueCutoff, 0.2))
-    top_n <- max(1L, as.integer(nz(cfg$topN, 15)))
+    if (length(p_cut) != 1L || !is.finite(p_cut) || p_cut < 0 || p_cut > 1 ||
+        length(q_cut) != 1L || !is.finite(q_cut) || q_cut < 0 || q_cut > 1) {
+      stop("pvalueCutoff and qvalueCutoff must be finite values between 0 and 1", call. = FALSE)
+    }
+    top_n <- as.integer(nz(cfg$topN, 15))
+    if (length(top_n) != 1L || is.na(top_n) || top_n < 1L) stop("topN must be a positive integer", call. = FALSE)
     id_type <- tolower(as.character(nz(cfg$geneIdType, "auto")))
+    if (!id_type %in% c("auto", "symbol", "ensembl", "entrez")) {
+      stop("geneIdType must be one of: auto, symbol, ensembl, entrez", call. = FALSE)
+    }
+    rank_metric <- tolower(as.character(nz(cfg$rankMetric, "stat")))
+    if (!rank_metric %in% c("stat", "log2fc", "signed_p")) {
+      stop("rankMetric must be stat, log2fc, or signed_p", call. = FALSE)
+    }
+    effective_rank_metric <- if (mode == "gsea") rank_metric else NULL
+    collision_ids <- character()
+    min_gs <- as.integer(nz(cfg$minGsSize, 15))
+    max_gs <- as.integer(nz(cfg$maxGsSize, 500))
+    if (length(min_gs) != 1L || is.na(min_gs) || min_gs < 3L ||
+        length(max_gs) != 1L || is.na(max_gs) || max_gs <= min_gs) {
+      stop("Gene set size bounds must be integers with 3 <= minGsSize < maxGsSize", call. = FALSE)
+    }
+    mapping_summary <- list()
 
     df <- utils::read.csv(de_csv, check.names = FALSE, stringsAsFactors = FALSE)
     if (!("gene" %in% colnames(df))) stop("DE CSV missing 'gene' column", call. = FALSE)
+    gene_ids <- trimws(as.character(df$gene))
+    df$gene <- gene_ids
+    usable_gene_ids <- gene_ids[!is.na(gene_ids) & nzchar(gene_ids)]
+    duplicate_gene_ids <- unique(usable_gene_ids[duplicated(usable_gene_ids)])
+    if (length(duplicate_gene_ids)) {
+      stop("DE CSV contains duplicate gene IDs; resolve duplicates before enrichment (e.g. ",
+           paste(utils::head(duplicate_gene_ids, 5L), collapse = ", "), ")", call. = FALSE)
+    }
     if (!("log2FC" %in% colnames(df)) && "log2FoldChange" %in% colnames(df)) {
       df$log2FC <- df$log2FoldChange
     }
 
-    map_to_entrez <- function(ids) {
+    map_to_entrez <- function(ids, context, source_override = NULL) {
       ids <- unique(trimws(as.character(ids)))
       ids <- ids[!is.na(ids) & nzchar(ids)]
-      if (length(ids) == 0L) return(data.frame(InputID = character(), ENTREZID = character()))
+      if (length(ids) == 0L) {
+        mapping_summary[[length(mapping_summary) + 1L]] <<- list(
+          context = context, input_ids = 0L, mapped_input_ids = 0L,
+          unique_entrez_ids = 0L, ambiguous_input_ids = 0L, source_type = id_type
+        )
+        return(data.frame(InputID = character(), ENTREZID = character()))
+      }
       looks_ens <- grepl("^ENS[A-Z]*G[0-9]+(?:\\.[0-9]+)?$", ids, ignore.case = TRUE)
-      from_type <- if (id_type == "ensembl" || (id_type == "auto" && mean(looks_ens) >= 0.4)) "ENSEMBL" else "SYMBOL"
+      looks_ent <- grepl("^[0-9]+$", ids)
+      mapping_type <- if (is.null(source_override)) id_type else source_override
+      if (mapping_type == "auto") {
+        groups <- list(ensembl = ids[looks_ens], entrez = ids[looks_ent],
+                       symbol = ids[!looks_ens & !looks_ent])
+        groups <- groups[lengths(groups) > 0L]
+        if (length(groups) > 1L) {
+          message("[INFO] Mixed gene ID types detected; mapping Ensembl, Entrez, and SYMBOL IDs separately")
+          by_type <- lapply(names(groups), function(type) map_to_entrez(groups[[type]], context, type))
+          return(do.call(rbind, by_type))
+        }
+      }
+      if (mapping_type == "entrez" || (mapping_type == "auto" && mean(looks_ent) >= 0.6)) {
+        mapping_summary[[length(mapping_summary) + 1L]] <<- list(
+          context = context, input_ids = length(ids), mapped_input_ids = length(ids),
+          unique_entrez_ids = length(ids), ambiguous_input_ids = 0L, source_type = "ENTREZID"
+        )
+        return(data.frame(InputID = ids, ENTREZID = ids, stringsAsFactors = FALSE))
+      }
+      from_type <- if (mapping_type == "ensembl" || (mapping_type == "auto" && mean(looks_ens) >= 0.4)) "ENSEMBL" else "SYMBOL"
       lookup <- if (from_type == "ENSEMBL") sub("\\..*$", "", ids) else ids
       mapped <- tryCatch(
         clusterProfiler::bitr(lookup, fromType = from_type, toType = "ENTREZID", OrgDb = org_db),
@@ -102,18 +174,42 @@ if (identical(nz(cfg$task, ""), "local_enrich")) {
         }
       )
       if (is.null(mapped) || nrow(mapped) == 0L) {
+        mapping_summary[[length(mapping_summary) + 1L]] <<- list(
+          context = context, input_ids = length(ids), mapped_input_ids = 0L, unique_entrez_ids = 0L,
+          ambiguous_input_ids = 0L, source_type = from_type
+        )
         return(data.frame(InputID = character(), ENTREZID = character()))
       }
-      mapped$InputID <- ids[match(as.character(mapped[[from_type]]), lookup)]
+      lookup_map <- data.frame(lookup = lookup, InputID = ids, stringsAsFactors = FALSE)
+      mapped <- merge(mapped, lookup_map, by.x = from_type, by.y = "lookup", all = FALSE)
       mapped <- mapped[!is.na(mapped$InputID) & !is.na(mapped$ENTREZID), c("InputID", "ENTREZID"), drop = FALSE]
-      message(sprintf("[INFO] Mapped %d genes (%s -> ENTREZID)", length(unique(mapped$ENTREZID)), from_type))
+      entrez_per_input <- tapply(mapped$ENTREZID, mapped$InputID, function(values) length(unique(values)))
+      ambiguous_ids <- names(entrez_per_input)[entrez_per_input > 1L]
+      if (length(ambiguous_ids)) {
+        message(sprintf("[WARN] Excluding %d ambiguous input IDs with multiple Entrez mappings in %s (e.g. %s)",
+                        length(ambiguous_ids), context,
+                        paste(utils::head(ambiguous_ids, 5L), collapse = ", ")))
+        mapped <- mapped[!mapped$InputID %in% ambiguous_ids, , drop = FALSE]
+      }
+      mapped_ids <- length(unique(mapped$InputID))
+      mapping_summary[[length(mapping_summary) + 1L]] <<- list(
+        context = context, input_ids = length(ids), mapped_input_ids = mapped_ids,
+        unique_entrez_ids = length(unique(mapped$ENTREZID)), ambiguous_input_ids = length(ambiguous_ids),
+        source_type = from_type
+      )
+      message(sprintf("[INFO] Mapped %d / %d input genes (%s -> ENTREZID; %.1f%%; %d unique Entrez IDs)",
+                      mapped_ids, length(ids), from_type,
+                      100 * mapped_ids / max(1, length(ids)), length(unique(mapped$ENTREZID))))
+      if (length(ambiguous_ids)) {
+        message(sprintf("[INFO] Excluded %d ambiguous input IDs from this enrichment universe/ranking", length(ambiguous_ids)))
+      }
       mapped
     }
 
     all_terms <- list()
     push_terms <- function(tbl, db_name, dir_label) {
       if (is.null(tbl) || nrow(tbl) == 0L) return(invisible(NULL))
-      utils::write.csv(tbl, file.path(out_dir, sprintf("%s_%s_%s.csv", mode, db_name, dir_label)), row.names = FALSE)
+      utils::write.csv(tbl, file.path(out_dir, sprintf("%s_%s_%s.csv", mode, db_name, dir_label)), row.names = FALSE, fileEncoding = "UTF-8")
       for (i in seq_len(nrow(tbl))) {
         row <- tbl[i, , drop = FALSE]
         raw_genes <- if ("geneID" %in% colnames(row)) as.character(row$geneID)
@@ -139,19 +235,43 @@ if (identical(nz(cfg$task, ""), "local_enrich")) {
 
     if (mode == "ora") {
       message(sprintf("[INFO] Local ORA (%s | %s | dir=%s)", comparison, organism, direction))
+      universe_column <- if ("pvalue" %in% colnames(df)) "pvalue"
+                         else if ("padj" %in% colnames(df)) "padj"
+                         else if ("stat" %in% colnames(df)) "stat"
+                         else NULL
+      if (is.null(universe_column)) {
+        stop("ORA requires a finite test result column (pvalue, padj, or stat) to define the tested-gene universe", call. = FALSE)
+      }
+      tested_values <- suppressWarnings(as.numeric(df[[universe_column]]))
+      tested_mask <- is.finite(tested_values)
+      if (universe_column %in% c("pvalue", "padj")) {
+        tested_mask <- tested_mask & tested_values >= 0 & tested_values <= 1
+      }
       reg_low <- tolower(as.character(df$regulation))
-      sel_mask <- if (direction == "up") reg_low == "up"
-                  else if (direction == "down") reg_low == "down"
-                  else reg_low %in% c("up", "down")
+      sel_mask <- if (direction == "up") !is.na(reg_low) & reg_low == "up"
+                  else if (direction == "down") !is.na(reg_low) & reg_low == "down"
+                  else !is.na(reg_low) & (reg_low %in% c("up", "down"))
+      sel_mask <- sel_mask & tested_mask & !is.na(df$gene) & nzchar(df$gene)
       deg_genes <- unique(df$gene[sel_mask])
       if (length(deg_genes) < 3L) {
         stop(sprintf("Only %d DEGs in direction '%s'; need at least 3 genes for ORA", length(deg_genes), direction), call. = FALSE)
       }
-      entrez_df <- map_to_entrez(deg_genes)
+      entrez_df <- map_to_entrez(deg_genes, "ora_selected_genes")
       if (nrow(entrez_df) < 3L) stop("Too few genes mapped to Entrez IDs for ORA", call. = FALSE)
       entrez_ids <- unique(entrez_df$ENTREZID)
-      univ_df <- map_to_entrez(df$gene)
-      universe <- if (nrow(univ_df) >= 20L) unique(univ_df$ENTREZID) else NULL
+      if (length(entrez_ids) < 3L) stop("Too few unique Entrez IDs after duplicate resolution for ORA", call. = FALSE)
+      tested_background <- df$gene[tested_mask]
+      univ_df <- map_to_entrez(tested_background, "ora_tested_background")
+      universe <- unique(univ_df$ENTREZID)
+      if (length(universe) == 0L) {
+        stop("No tested genes could be mapped for the ORA background; refusing to use the database default universe", call. = FALSE)
+      }
+      tested_ids <- unique(trimws(as.character(tested_background)))
+      tested_ids <- tested_ids[!is.na(tested_ids) & nzchar(tested_ids)]
+      mapped_background_ids <- length(unique(univ_df$InputID))
+      message(sprintf("[INFO] ORA background: %d / %d tested IDs mapped (%.1f%%); %d unique Entrez IDs",
+                      mapped_background_ids, length(tested_ids),
+                      100 * mapped_background_ids / max(1, length(tested_ids)), length(universe)))
       dir_label <- if (direction == "up") "Up" else if (direction == "down") "Down" else "Up+Down"
 
       for (db in dbs) {
@@ -160,6 +280,7 @@ if (identical(nz(cfg$task, ""), "local_enrich")) {
           ont <- sub("^GO_", "", db)
           res <- tryCatch(
             clusterProfiler::enrichGO(entrez_ids, universe = universe, OrgDb = org_db, ont = ont,
+                                      minGSSize = min_gs, maxGSSize = max_gs,
                                       pvalueCutoff = p_cut, qvalueCutoff = q_cut, readable = TRUE),
             error = function(e) { message("  [WARN] ", db, " failed: ", conditionMessage(e)); NULL }
           )
@@ -167,6 +288,7 @@ if (identical(nz(cfg$task, ""), "local_enrich")) {
         } else if (db == "KEGG") {
           res <- tryCatch(
             clusterProfiler::enrichKEGG(entrez_ids, universe = universe, organism = kegg_code,
+                                        minGSSize = min_gs, maxGSSize = max_gs,
                                         pvalueCutoff = p_cut, qvalueCutoff = q_cut),
             error = function(e) { message("  [WARN] KEGG failed: ", conditionMessage(e)); NULL }
           )
@@ -180,6 +302,7 @@ if (identical(nz(cfg$task, ""), "local_enrich")) {
           } else {
             res <- tryCatch(
               ReactomePA::enrichPathway(entrez_ids, universe = universe, organism = reactome_org,
+                                        minGSSize = min_gs, maxGSSize = max_gs,
                                         pvalueCutoff = p_cut, qvalueCutoff = q_cut, readable = TRUE),
               error = function(e) { message("  [WARN] Reactome failed: ", conditionMessage(e)); NULL }
             )
@@ -188,16 +311,46 @@ if (identical(nz(cfg$task, ""), "local_enrich")) {
         }
       }
     } else {
-      message(sprintf("[INFO] Local GSEA (%s | %s)", comparison, organism))
-      clean <- df[is.finite(df$log2FC) & !is.na(df$pvalue), , drop = FALSE]
-      if (nrow(clean) < 20L) stop("Too few valid genes for GSEA ranking", call. = FALSE)
-      pv <- pmax(clean$pvalue, 1e-300)
-      clean$rank_metric <- sign(clean$log2FC) * (-log10(pv))
-      entrez_df <- map_to_entrez(clean$gene)
+      message(sprintf("[INFO] Local GSEA (%s | %s | metric=%s | gs=%d..%d)", comparison, organism, rank_metric, min_gs, max_gs))
+      if (rank_metric == "stat") {
+        stat_values <- if ("stat" %in% colnames(df)) suppressWarnings(as.numeric(df$stat)) else rep(NA_real_, nrow(df))
+        has_stat <- mean(is.finite(stat_values)) > 0.5
+        effective_rank_metric <- if (has_stat) "stat" else "signed_p"
+      }
+      if (effective_rank_metric != rank_metric) {
+        message("[WARN] No finite test statistics are available; using signed -log10(pvalue) for GSEA ranking")
+      }
+      if (effective_rank_metric == "log2fc") {
+        clean <- df[is.finite(suppressWarnings(as.numeric(df$log2FC))), , drop = FALSE]
+        clean$rank_metric <- as.numeric(clean$log2FC)
+      } else if (effective_rank_metric == "stat") {
+        clean <- df[is.finite(stat_values), , drop = FALSE]
+        clean$rank_metric <- stat_values[is.finite(stat_values)]
+        if (grepl("edger", analysis_method, ignore.case = TRUE) &&
+            !grepl("exactTest|BCV", analysis_method, ignore.case = TRUE)) {
+          message("[INFO] edgeR QL uses signed sqrt(F) as the directional ranking score; it is not a Wald/t statistic.")
+        }
+      } else {
+        if (!all(c("log2FC", "pvalue") %in% colnames(df))) {
+          stop("signed_p GSEA ranking requires both log2FC and pvalue columns", call. = FALSE)
+        }
+        lfc <- suppressWarnings(as.numeric(df$log2FC))
+        pvalue <- suppressWarnings(as.numeric(df$pvalue))
+        valid <- is.finite(lfc) & is.finite(pvalue) & pvalue >= 0 & pvalue <= 1
+        clean <- df[valid, , drop = FALSE]
+        clean$rank_metric <- sign(lfc[valid]) * (-log10(pmax(pvalue[valid], 1e-300)))
+      }
+      clean <- clean[is.finite(clean$rank_metric), , drop = FALSE]
+      entrez_df <- map_to_entrez(clean$gene, "gsea_ranked_genes")
       if (nrow(entrez_df) < 20L) stop("Too few genes mapped to Entrez IDs for GSEA", call. = FALSE)
       merged <- merge(clean[, c("gene", "rank_metric")], entrez_df, by.x = "gene", by.y = "InputID")
-      merged <- merged[order(-abs(merged$rank_metric)), , drop = FALSE]
-      merged <- merged[!duplicated(merged$ENTREZID), , drop = FALSE]
+      collision_counts <- table(merged$ENTREZID)
+      collision_ids <- names(collision_counts[collision_counts > 1L])
+      if (length(collision_ids)) {
+        message(sprintf("[WARN] Excluded %d Entrez IDs receiving multiple input genes from the GSEA ranking", length(collision_ids)))
+        merged <- merged[!merged$ENTREZID %in% collision_ids, , drop = FALSE]
+      }
+      if (nrow(merged) < 20L) stop("Too few unique, unambiguous Entrez IDs for GSEA ranking", call. = FALSE)
       merged <- merged[order(-merged$rank_metric), , drop = FALSE]
       gene_list <- merged$rank_metric
       names(gene_list) <- merged$ENTREZID
@@ -208,7 +361,9 @@ if (identical(nz(cfg$task, ""), "local_enrich")) {
         if (db %in% c("GO_BP", "GO_MF", "GO_CC")) {
           ont <- sub("^GO_", "", db)
           res <- tryCatch(
-            clusterProfiler::gseGO(gene_list, OrgDb = org_db, ont = ont, pvalueCutoff = p_cut, readable = TRUE, eps = 1e-50),
+            clusterProfiler::gseGO(gene_list, OrgDb = org_db, ont = ont,
+                                   minGSSize = min_gs, maxGSSize = max_gs,
+                                   pvalueCutoff = p_cut, readable = TRUE, eps = 1e-50),
             error = function(e) { message("  [WARN] GSEA ", db, " failed: ", conditionMessage(e)); NULL }
           )
           if (!is.null(res) && nrow(as.data.frame(res)) > 0L) {
@@ -217,7 +372,9 @@ if (identical(nz(cfg$task, ""), "local_enrich")) {
           }
         } else if (db == "KEGG") {
           res <- tryCatch(
-            clusterProfiler::gseKEGG(gene_list, organism = kegg_code, pvalueCutoff = p_cut, eps = 1e-50),
+            clusterProfiler::gseKEGG(gene_list, organism = kegg_code,
+                                     minGSSize = min_gs, maxGSSize = max_gs,
+                                     pvalueCutoff = p_cut, eps = 1e-50),
             error = function(e) { message("  [WARN] GSEA KEGG failed: ", conditionMessage(e)); NULL }
           )
           if (!is.null(res) && nrow(as.data.frame(res)) > 0L) {
@@ -230,7 +387,9 @@ if (identical(nz(cfg$task, ""), "local_enrich")) {
             message("  [WARN] ReactomePA not installed; skipping Reactome GSEA")
           } else {
             res <- tryCatch(
-              ReactomePA::gsePathway(gene_list, organism = reactome_org, pvalueCutoff = p_cut, readable = TRUE, eps = 1e-50),
+              ReactomePA::gsePathway(gene_list, organism = reactome_org,
+                                     minGSSize = min_gs, maxGSSize = max_gs,
+                                     pvalueCutoff = p_cut, readable = TRUE, eps = 1e-50),
               error = function(e) { message("  [WARN] GSEA Reactome failed: ", conditionMessage(e)); NULL }
             )
             if (!is.null(res) && nrow(as.data.frame(res)) > 0L) {
@@ -261,6 +420,48 @@ if (identical(nz(cfg$task, ""), "local_enrich")) {
 
     # Write structured terms.json for the Svelte frontend
     jsonlite::write_json(all_terms, file.path(out_dir, "terms.json"), auto_unbox = TRUE, pretty = TRUE)
+
+    package_names <- c("clusterProfiler", org_pkg, "AnnotationDbi", "ReactomePA", "enrichplot")
+    package_versions <- lapply(package_names, function(package_name) {
+      if (requireNamespace(package_name, quietly = TRUE)) as.character(utils::packageVersion(package_name)) else NULL
+    })
+    names(package_versions) <- package_names
+    annotation_metadata <- tryCatch(
+      stats::setNames(as.list(AnnotationDbi::metadata(org_db)$value),
+                      AnnotationDbi::metadata(org_db)$name),
+      error = function(e) NULL
+    )
+    input_md5 <- if (file.exists(source_de_csv)) unname(tools::md5sum(source_de_csv)) else NA_character_
+    analysis_record <- list(
+      schema_version = 1L,
+      task = "local_enrichment",
+      mode = mode,
+      comparison = comparison,
+      comparison_method = analysis_method,
+      organism = organism,
+      databases = as.list(dbs),
+      direction = direction,
+      pvalue_cutoff = p_cut,
+      qvalue_cutoff = q_cut,
+      qvalue_cutoff_applied = if (mode == "ora") q_cut else NULL,
+      p_adjust_method = "BH",
+      top_n = top_n,
+      gene_id_type = id_type,
+      rank_metric = rank_metric,
+      effective_rank_metric = effective_rank_metric,
+      gsea_entrez_collisions_excluded = length(collision_ids),
+      min_gene_set_size = min_gs,
+      max_gene_set_size = max_gs,
+      source_de_csv = source_de_csv,
+      source_de_md5 = input_md5,
+      mappings = mapping_summary,
+      packages = package_versions,
+      annotation_metadata = annotation_metadata,
+      analysis_date_utc = format(Sys.time(), tz = "UTC", usetz = TRUE),
+      session_info = capture.output(utils::sessionInfo())
+    )
+    jsonlite::write_json(analysis_record, file.path(out_dir, "analysis.json"),
+                         auto_unbox = TRUE, pretty = TRUE, null = "null", na = "null")
 
     # Render summary dotplot when terms exist
     if (length(all_terms) > 0L) {
@@ -449,7 +650,7 @@ df$termDisplay <- if (multi_lib) {
 df$termWrapped <- wrap_label(df$termDisplay, 46L)
 
 pick_top_per_cluster <- function(data, n_per_cluster) {
-  sig <- data[data$adjustedPValue <= padj_cut, , drop = FALSE]
+  sig <- data[!is.na(data$adjustedPValue) & data$adjustedPValue <= padj_cut, , drop = FALSE]
   use_fallback <- nrow(sig) == 0L
   pool <- if (use_fallback) data else sig
   selected <- list()
@@ -529,7 +730,7 @@ if (plot_kind == "compare_dotplot") {
     pub_theme +
     ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 25, hjust = 1))
 } else if (plot_kind == "barplot") {
-  sub_df$uid <- paste0(as.character(sub_df$cluster), "___", sub_df$termWrapped)
+  sub_df$uid <- make.unique(paste0(as.character(sub_df$cluster), "___", sub_df$termWrapped))
   sub_df <- sub_df[order(sub_df$cluster, sub_df$metricVal), , drop = FALSE]
   sub_df$uid <- factor(sub_df$uid, levels = unique(sub_df$uid))
   lab_map <- stats::setNames(as.character(sub_df$termWrapped), as.character(sub_df$uid))
@@ -609,11 +810,13 @@ if (plot_kind == "compare_dotplot") {
   max_genes <- max(8L, as.integer(nz(cfg$maxGenesNetwork, 32L)))
   edges_list <- list()
   for (r in seq_len(nrow(net_terms))) {
-    gs <- strsplit(net_terms$overlapGenes[r], ";", fixed = TRUE)[[1]]
-    gs <- gs[nzchar(gs)]
+    tm_label <- trimws(as.character(net_terms$termDisplay[r]))
+    if (is.na(tm_label) || !nzchar(tm_label)) next
+    gs <- trimws(strsplit(net_terms$overlapGenes[r], ";", fixed = TRUE)[[1]])
+    gs <- gs[!is.na(gs) & nzchar(gs)]
     if (!length(gs)) next
     edges_list[[r]] <- data.frame(
-      term = as.character(net_terms$termDisplay[r]),
+      term = tm_label,
       cluster = as.character(net_terms$clusterRaw[r]),
       gene = gs,
       stringsAsFactors = FALSE
@@ -663,12 +866,12 @@ if (plot_kind == "compare_dotplot") {
 
   pos_map <- stats::setNames(
     split(rbind(term_nodes[, c("x", "y")], gene_nodes[, c("x", "y")]), seq_len(nt + ng)),
-    c(term_nodes$node, gene_nodes$node)
+    c(paste0("T::", term_nodes$node), paste0("G::", gene_nodes$node))
   )
-  edges$x <- vapply(edges$term, function(tm) pos_map[[tm]]$x, numeric(1))
-  edges$y <- vapply(edges$term, function(tm) pos_map[[tm]]$y, numeric(1))
-  edges$xend <- vapply(edges$gene, function(g) pos_map[[g]]$x, numeric(1))
-  edges$yend <- vapply(edges$gene, function(g) pos_map[[g]]$y, numeric(1))
+  edges$x <- vapply(edges$term, function(tm) pos_map[[paste0("T::", tm)]]$x, numeric(1))
+  edges$y <- vapply(edges$term, function(tm) pos_map[[paste0("T::", tm)]]$y, numeric(1))
+  edges$xend <- vapply(edges$gene, function(g) pos_map[[paste0("G::", g)]]$x, numeric(1))
+  edges$yend <- vapply(edges$gene, function(g) pos_map[[paste0("G::", g)]]$y, numeric(1))
 
   p <- ggplot2::ggplot() +
     ggplot2::geom_segment(
@@ -754,8 +957,7 @@ for (fmt in unique(tolower(formats))) {
   } else if (fmt == "svg") {
     if (requireNamespace("svglite", quietly = TRUE)) {
       svglite::svglite(target, width = width_in, height = height_in)
-      print(p)
-      grDevices::dev.off()
+      tryCatch(print(p), finally = grDevices::dev.off())
     } else {
       ggplot2::ggsave(target, plot = p, device = grDevices::svg, width = width_in, height = height_in, units = "in")
     }
@@ -763,8 +965,7 @@ for (fmt in unique(tolower(formats))) {
   } else if (fmt == "png") {
     if (requireNamespace("ragg", quietly = TRUE)) {
       ragg::agg_png(target, width = width_in, height = height_in, units = "in", res = dpi)
-      print(p)
-      grDevices::dev.off()
+      tryCatch(print(p), finally = grDevices::dev.off())
     } else {
       ggplot2::ggsave(target, plot = p, width = width_in, height = height_in, units = "in", dpi = dpi)
     }

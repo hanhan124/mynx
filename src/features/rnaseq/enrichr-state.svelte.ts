@@ -115,10 +115,14 @@ export interface EnrichrState {
   localPvalueCutoff: number;
   localQvalueCutoff: number;
   localTopN: number;
-  localGeneIdType: "auto" | "symbol" | "ensembl";
+  localGeneIdType: "auto" | "symbol" | "ensembl" | "entrez";
+  localRankMetric: "stat" | "log2fc" | "signed_p";
+  localMinGsSize: number;
+  localMaxGsSize: number;
   localStatus: RunPhase;
   localLogs: LogLine[];
   localResult: LocalEnrichResult | null;
+  localResultRevision: number;
 }
 
 export const enrichrState = $state<EnrichrState>({
@@ -177,7 +181,7 @@ export const enrichrState = $state<EnrichrState>({
   genemapPhase: "idle",
   genemapResult: null,
   genemapSearch: "",
-  engineTab: "enrichr",
+  engineTab: "local",
   localMode: "gsea",
   localComparison: "",
   localOrganism: "human",
@@ -187,10 +191,68 @@ export const enrichrState = $state<EnrichrState>({
   localQvalueCutoff: 0.2,
   localTopN: 15,
   localGeneIdType: "auto",
+  localRankMetric: "stat",
+  localMinGsSize: 15,
+  localMaxGsSize: 500,
   localStatus: "idle",
   localLogs: [],
   localResult: null,
+  localResultRevision: 0,
 });
+
+function safeFloat(val: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof val === "number" ? val : Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function safeInt(val: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof val === "number" ? val : Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+let catalogRequestId = 0;
+let matrixImportRequestId = 0;
+let deExtractRequestId = 0;
+let userListRequestId = 0;
+let enrichmentRequestId = 0;
+let localEnrichmentRequestId = 0;
+let genemapRequestId = 0;
+let runDirSyncRequestId = 0;
+let rPlotRequestId = 0;
+
+export function clearEnrichmentRunState(): void {
+  deExtractRequestId += 1;
+  userListRequestId += 1;
+  enrichmentRequestId += 1;
+  localEnrichmentRequestId += 1;
+  genemapRequestId += 1;
+  runDirSyncRequestId += 1;
+  rPlotRequestId += 1;
+  catalogRequestId += 1;
+  matrixImportRequestId += 1;
+  enrichrState.clusters = [];
+  enrichrState.backgroundGenes = [];
+  enrichrState.backgroundSourceLabel = "";
+  enrichrState.status = "idle";
+  enrichrState.logs = [];
+  enrichrState.sourceLabel = "";
+  enrichrState.matrixFiles = [];
+  enrichrState.result = null;
+  enrichrState.loadedRunDir = "";
+  enrichrState.selectedClusterFilter = "";
+  enrichrState.resultSearch = "";
+  enrichrState.plotLibraryFilter = "";
+  enrichrState.rPlotPhase = "idle";
+  enrichrState.rPlotFiles = [];
+  enrichrState.rPlotLogs = [];
+  enrichrState.localResult = null;
+  enrichrState.localStatus = "idle";
+  enrichrState.localLogs = [];
+  enrichrState.localComparison = "";
+  enrichrState.extractComparisons = [];
+}
 
 function errMsg(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
@@ -201,6 +263,19 @@ function errMsg(err: unknown): string {
 export async function setEnrichrPortal(portal: EnrichrPortal): Promise<void> {
   if (enrichrState.portal === portal) return;
   enrichrState.portal = portal;
+  catalogRequestId += 1;
+  userListRequestId += 1;
+  genemapRequestId += 1;
+  enrichmentRequestId += 1;
+  rPlotRequestId += 1;
+  enrichrState.status = "idle";
+  enrichrState.logs = [];
+  enrichrState.result = null;
+  enrichrState.rPlotPhase = "idle";
+  enrichrState.rPlotFiles = [];
+  enrichrState.rPlotLogs = [];
+  enrichrState.genemapResult = null;
+  enrichrState.genemapPhase = "idle";
   enrichrState.catalog = null;
   enrichrState.catalogCategoryId = null;
   enrichrState.selectedLibraries = [...portalMetaOf(portal).defaultLibraries];
@@ -209,13 +284,16 @@ export async function setEnrichrPortal(portal: EnrichrPortal): Promise<void> {
 
 /** Load complete library catalog (`/datasetStatistics`) for active portal. */
 export async function loadEnrichrCatalog(forceRefresh = false): Promise<void> {
-  if (enrichrState.catalogPhase === "running") return;
+  const requestId = ++catalogRequestId;
+  const portal = enrichrState.portal;
   enrichrState.catalogPhase = "running";
   try {
-    const catalog = await rnaseqEnrichrLibraries(enrichrState.portal, forceRefresh);
+    const catalog = await rnaseqEnrichrLibraries(portal, forceRefresh);
+    if (requestId !== catalogRequestId || portal !== enrichrState.portal) return;
     enrichrState.catalog = catalog;
     enrichrState.catalogPhase = "success";
   } catch (err) {
+    if (requestId !== catalogRequestId || portal !== enrichrState.portal) return;
     enrichrState.catalogPhase = "error";
     pushToast("error", errMsg(err));
   }
@@ -340,6 +418,7 @@ export async function extractClustersFromActiveRun(replaceExisting = false): Pro
   const padjVal = Number(enrichrState.extractPadj.trim());
   const lfcVal = Number(enrichrState.extractLog2fc.trim());
   const topVal = Number(enrichrState.extractTopN.trim());
+  const requestId = ++deExtractRequestId;
   try {
     const res = await rnaseqEnrichrExtractDeClusters({
       v: RNASEQ_WIRE_VERSION,
@@ -354,6 +433,7 @@ export async function extractClustersFromActiveRun(replaceExisting = false): Pro
       includeBackground: enrichrState.extractIncludeBackground,
       includeGeneClusters: enrichrState.extractIncludeGeneClusters,
     });
+    if (requestId !== deExtractRequestId || runDir !== currentRunDirCandidate()) return;
     if (replaceExisting) {
       enrichrState.clusters = res.clusters;
     } else {
@@ -382,6 +462,7 @@ export async function extractClustersFromActiveRun(replaceExisting = false): Pro
       );
     }
   } catch (err) {
+    if (requestId !== deExtractRequestId || runDir !== currentRunDirCandidate()) return;
     pushToast("error", errMsg(err));
   }
 }
@@ -393,8 +474,11 @@ export async function importExistingUserListId(rawId: string, customName?: strin
     pushToast("error", t("rnaseq.enrichrInvalidListId"));
     return false;
   }
+  const portal = enrichrState.portal;
+  const requestId = ++userListRequestId;
   try {
-    const info = await rnaseqEnrichrInspectList(enrichrState.portal, parsed);
+    const info = await rnaseqEnrichrInspectList(portal, parsed);
+    if (requestId !== userListRequestId || portal !== enrichrState.portal) return false;
     const name =
       customName?.trim() ||
       info.description.trim() ||
@@ -411,6 +495,7 @@ export async function importExistingUserListId(rawId: string, customName?: strin
     pushToast("success", t("rnaseq.enrichrListImported", { name, count: info.genes.length }));
     return true;
   } catch (err) {
+    if (requestId !== userListRequestId || portal !== enrichrState.portal) return false;
     pushToast("error", errMsg(err));
     return false;
   }
@@ -434,6 +519,8 @@ export async function runEnrichmentAnalysis(): Promise<void> {
   enrichrState.status = "running";
   enrichrState.logs = [];
   const runDir = currentRunDirCandidate();
+  const portal = enrichrState.portal;
+  const requestId = ++enrichmentRequestId;
 
   try {
     const res = await rnaseqEnrichrRun(
@@ -445,18 +532,24 @@ export async function runEnrichmentAnalysis(): Promise<void> {
         backgroundGenes: [...enrichrState.backgroundGenes],
         backgroundName: enrichrState.backgroundSourceLabel || null,
         runDir: runDir || null,
-        padjCutoff: enrichrState.padjCutoff,
-        topTermsPerCluster: enrichrState.plotTopN,
-        maxTermsPerLibrary: enrichrState.maxTermsPerLibrary,
+        padjCutoff: safeFloat(enrichrState.padjCutoff, 0.05, 0.000001, 1),
+        topTermsPerCluster: safeInt(enrichrState.plotTopN, 10, 1, 100),
+        maxTermsPerLibrary: safeInt(enrichrState.maxTermsPerLibrary, 10, 1, 500),
         useCache: enrichrState.useCache,
         requestDelayMs: enrichrState.selectedLibraries.length >= 40 ? 250 : 150,
         sourceLabel: enrichrState.sourceLabel || null,
       },
       (line) => {
+        if (requestId !== enrichmentRequestId || runDir !== currentRunDirCandidate()) return;
         enrichrState.logs.push(line);
         if (enrichrState.logs.length > 500) enrichrState.logs.shift();
       },
     );
+    if (requestId !== enrichmentRequestId) return;
+    if (runDir !== currentRunDirCandidate() || portal !== enrichrState.portal) {
+      enrichrState.status = "idle";
+      return;
+    }
     enrichrState.status =
       res.status === "done" ? "done" : res.status === "cancelled" ? "cancelled" : "failed";
     if (res.status === "done") {
@@ -471,6 +564,11 @@ export async function runEnrichmentAnalysis(): Promise<void> {
       pushToast("error", res.error || t("rnaseq.enrichrRunFailed"));
     }
   } catch (err) {
+    if (requestId !== enrichmentRequestId) return;
+    if (runDir !== currentRunDirCandidate() || portal !== enrichrState.portal) {
+      enrichrState.status = "idle";
+      return;
+    }
     enrichrState.status = "failed";
     pushToast("error", errMsg(err));
   }
@@ -509,7 +607,20 @@ export async function syncEnrichmentForRunDir(dir: string, force = false): Promi
   if (!switchedRun && !force) return;
 
   enrichrState.loadedRunDir = dir;
+  const requestId = ++runDirSyncRequestId;
   if (switchedRun) {
+    deExtractRequestId += 1;
+    enrichmentRequestId += 1;
+    localEnrichmentRequestId += 1;
+    genemapRequestId += 1;
+    matrixImportRequestId += 1;
+    rPlotRequestId += 1;
+    enrichrState.clusters = [];
+    enrichrState.backgroundGenes = [];
+    enrichrState.backgroundSourceLabel = "";
+    enrichrState.sourceLabel = "";
+    enrichrState.status = "idle";
+    enrichrState.logs = [];
     enrichrState.result = null;
     enrichrState.rPlotFiles = [];
     enrichrState.rPlotLogs = [];
@@ -519,29 +630,35 @@ export async function syncEnrichmentForRunDir(dir: string, force = false): Promi
     enrichrState.extractComparisons = [];
     enrichrState.matrixFiles = [];
     enrichrState.localResult = null;
-    enrichrState.localLogs = [];
     enrichrState.localStatus = "idle";
+    enrichrState.localLogs = [];
     enrichrState.localComparison = "";
+    enrichrState.genemapResult = null;
+    enrichrState.genemapPhase = "idle";
   }
 
   void rnaseqEnrichrListMatrixFiles(dir)
     .then((files) => {
-      if (enrichrState.loadedRunDir === dir) {
+      if (requestId === runDirSyncRequestId && enrichrState.loadedRunDir === dir) {
         enrichrState.matrixFiles = files;
       }
     })
     .catch(() => {
-      if (enrichrState.loadedRunDir === dir) {
+      if (requestId === runDirSyncRequestId && enrichrState.loadedRunDir === dir) {
         enrichrState.matrixFiles = [];
       }
     });
   try {
     const loaded = await rnaseqEnrichrLoadLatest(dir);
-    if (enrichrState.loadedRunDir !== dir) return;
+    if (requestId !== runDirSyncRequestId || enrichrState.loadedRunDir !== dir) return;
     if (loaded) {
+      const prevPortal = enrichrState.portal;
       enrichrState.result = loaded;
       enrichrState.portal = loaded.portal;
       enrichrState.xlsxTopN = loaded.maxTermsPerLibrary;
+      if (loaded.portal !== prevPortal) {
+        void loadEnrichrCatalog(false);
+      }
     }
   } catch {
     // Missing latest.json is normal for runs before enrichment was executed
@@ -552,8 +669,10 @@ export async function syncEnrichmentForRunDir(dir: string, force = false): Promi
 export async function importMatrixCsvPath(path: string, replace = true): Promise<void> {
   const cleaned = path.trim();
   if (!cleaned) return;
+  const requestId = ++matrixImportRequestId;
   try {
     const imported = await rnaseqEnrichrImportMatrixCsv(cleaned);
+    if (requestId !== matrixImportRequestId) return;
     if (replace) {
       enrichrState.clusters = imported.clusters;
     } else {
@@ -573,6 +692,7 @@ export async function importMatrixCsvPath(path: string, replace = true): Promise
       }),
     );
   } catch (err) {
+    if (requestId !== matrixImportRequestId) return;
     pushToast("error", errMsg(err));
   }
 }
@@ -656,13 +776,18 @@ export async function cancelEnrichmentAnalysis(): Promise<void> {
 export async function lookupGenemap(gene: string): Promise<void> {
   const sym = gene.trim();
   if (!sym) return;
+  const requestId = ++genemapRequestId;
+  const portal = enrichrState.portal;
   enrichrState.genemapGene = sym;
   enrichrState.genemapPhase = "running";
   enrichrState.resultTab = "genemap";
   try {
-    enrichrState.genemapResult = await rnaseqEnrichrGenemap(enrichrState.portal, sym);
+    const result = await rnaseqEnrichrGenemap(portal, sym);
+    if (requestId !== genemapRequestId || sym !== enrichrState.genemapGene || portal !== enrichrState.portal) return;
+    enrichrState.genemapResult = result;
     enrichrState.genemapPhase = "success";
   } catch (err) {
+    if (requestId !== genemapRequestId) return;
     enrichrState.genemapPhase = "error";
     pushToast("error", errMsg(err));
   }
@@ -745,24 +870,27 @@ export async function exportPublicationPlotViaR(): Promise<void> {
     title: enrichrState.plotTitle.trim() || "Enrichr Functional Enrichment",
     subtitle: null,
     palette: enrichrState.plotPalette,
-    topN: enrichrState.plotTopN,
-    widthIn: enrichrState.plotWidthIn,
-    heightIn: enrichrState.plotHeightIn,
-    dpi: enrichrState.plotDpi,
+    topN: safeInt(enrichrState.plotTopN, 10, 1, 100),
+    widthIn: safeFloat(enrichrState.plotWidthIn, 8, 2, 30),
+    heightIn: safeFloat(enrichrState.plotHeightIn, 6, 2, 30),
+    dpi: safeInt(enrichrState.plotDpi, 300, 72, 1200),
     fontFamily: "Arial",
     baseSize: 9,
     formats: [...enrichrState.plotFormats],
     clusters: $state.snapshot(res.clusters),
     libraryFilter: enrichrState.plotLibraryFilter || null,
-    padjCutoff: enrichrState.plotPadjCutoff,
-    maxGenesNetwork: enrichrState.maxGenesNetwork,
+    padjCutoff: safeFloat(enrichrState.plotPadjCutoff, 0.05, 0.000001, 1),
+    maxGenesNetwork: safeInt(enrichrState.maxGenesNetwork, 40, 5, 200),
   };
 
+  const requestId = ++rPlotRequestId;
   try {
     const out = await rnaseqEnrichrPlotR(req, (line) => {
+      if (requestId !== rPlotRequestId) return;
       enrichrState.rPlotLogs.push(line);
       if (enrichrState.rPlotLogs.length > 200) enrichrState.rPlotLogs.shift();
     });
+    if (requestId !== rPlotRequestId) return;
     if (out.status === "done") {
       enrichrState.rPlotPhase = "success";
       enrichrState.rPlotFiles = out.files;
@@ -779,6 +907,7 @@ export async function exportPublicationPlotViaR(): Promise<void> {
       pushToast("error", out.error || t("rnaseq.enrichrRPlotFailed"));
     }
   } catch (err) {
+    if (requestId !== rPlotRequestId) return;
     enrichrState.rPlotPhase = "error";
     pushToast("error", errMsg(err));
   }
@@ -812,6 +941,7 @@ export async function runLocalEnrichment(): Promise<void> {
   enrichrState.localComparison = comparison;
   enrichrState.localStatus = "running";
   enrichrState.localLogs = [];
+  const requestId = ++localEnrichmentRequestId;
 
   try {
     const res = await rnaseqLocalEnrichRun(
@@ -823,20 +953,33 @@ export async function runLocalEnrichment(): Promise<void> {
         organism: enrichrState.localOrganism,
         databases: [...enrichrState.localDatabases],
         direction: enrichrState.localDirection,
-        pvalueCutoff: enrichrState.localPvalueCutoff,
-        qvalueCutoff: enrichrState.localQvalueCutoff,
-        topN: enrichrState.localTopN,
+        pvalueCutoff: safeFloat(enrichrState.localPvalueCutoff, 0.05, 0.000001, 1),
+        qvalueCutoff: safeFloat(enrichrState.localQvalueCutoff, 0.2, 0.000001, 1),
+        topN: safeInt(enrichrState.localTopN, 15, 1, 200),
         geneIdType: enrichrState.localGeneIdType,
+        rankMetric: enrichrState.localRankMetric,
+        minGsSize: safeInt(enrichrState.localMinGsSize, 15, 3, 5000),
+        maxGsSize: Math.max(
+          safeInt(enrichrState.localMinGsSize, 15, 3, 5000) + 1,
+          safeInt(enrichrState.localMaxGsSize, 500, 4, 10000),
+        ),
       },
       (line) => {
+        if (requestId !== localEnrichmentRequestId || runDir !== currentRunDirCandidate()) return;
         enrichrState.localLogs.push(line);
         if (enrichrState.localLogs.length > 500) enrichrState.localLogs.shift();
       },
     );
+    if (requestId !== localEnrichmentRequestId) return;
+    if (runDir !== currentRunDirCandidate()) {
+      enrichrState.localStatus = "idle";
+      return;
+    }
     enrichrState.localStatus =
       res.status === "done" ? "done" : res.status === "cancelled" ? "cancelled" : "failed";
     if (res.status === "done") {
       enrichrState.localResult = res;
+      enrichrState.localResultRevision += 1;
       pushToast("success", t("rnaseq.localEnrichDone", { count: res.terms.length }));
     } else if (res.status === "cancelled") {
       pushToast("info", t("rnaseq.enrichrCancelled"));
@@ -844,6 +987,11 @@ export async function runLocalEnrichment(): Promise<void> {
       pushToast("error", res.error || t("rnaseq.enrichrRunFailed"));
     }
   } catch (err) {
+    if (requestId !== localEnrichmentRequestId) return;
+    if (runDir !== currentRunDirCandidate()) {
+      enrichrState.localStatus = "idle";
+      return;
+    }
     enrichrState.localStatus = "failed";
     pushToast("error", errMsg(err));
   }
