@@ -9,6 +9,7 @@
     INTERACTIVE_CHART_COLORS,
     PALETTE_SWATCHES,
     interpolatePaletteColor,
+    resolveHeatmapSampleOrder,
   } from "./model.js";
   import {
     inspectGeneExpression,
@@ -141,16 +142,47 @@
     value: number;
   } | null>(null);
 
+  $effect(() => {
+    void heatmapData;
+    hoveredCell = null;
+    hoveredCorr = null;
+  });
+
+  const activeHeatmapSpec = $derived(
+    kind === "overall"
+      ? (cfg.overall_heatmap?.samples ?? null)
+      : kind === "selected"
+        ? (cfg.selected_heatmaps?.find((j) => j.enabled !== false)?.samples ?? null)
+        : null,
+  );
+
+  const sampleGroupLookup = $derived.by(() => {
+    const map: Record<string, string> = {};
+    for (const [group, list] of Object.entries(cfg.groups ?? {})) {
+      for (const sample of list ?? []) map[sample] = group;
+    }
+    return map;
+  });
+
+  const heatmapSampleResolution = $derived.by(() => {
+    if (!heatmapData || heatmapData.samples.length === 0) {
+      return { indices: [] as number[], missingCount: 0 };
+    }
+    return resolveHeatmapSampleOrder(heatmapData.samples, cfg.groups, activeHeatmapSpec);
+  });
+
   const selectedHeatmapGeo = $derived.by(() => {
     if (!heatmapData || heatmapData.rows.length === 0 || heatmapData.samples.length === 0) {
       return null;
     }
+    const colIndices = heatmapSampleResolution.indices;
+    if (colIndices.length === 0) return null;
     const nRows = heatmapData.rows.length;
-    const nCols = heatmapData.samples.length;
+    const nCols = colIndices.length;
     const cellW = Math.max(22, Math.min(48, Math.floor(380 / Math.max(nCols, 1))));
     const cellH = Math.max(14, Math.min(22, Math.floor(420 / Math.max(nRows, 1))));
     const padL = 112;
-    const padT = 68;
+    const padT = 76;
     const padR = 16;
     const padB = 18;
     const W = padL + nCols * cellW + padR;
@@ -161,13 +193,26 @@
       new Set(heatmapData.rows.map((r) => r.group).filter((g): g is string => Boolean(g))),
     );
     const clusterPalette = PALETTE_SWATCHES[cfg.heatmap.gene_group_palette] ?? GROUP_COLORS;
+    const sampleGroupPalette = PALETTE_SWATCHES[cfg.heatmap.group_palette] ?? GROUP_COLORS;
+    const allGroupNames = Object.keys(cfg.groups);
+    const sampleGroupColorOf = (g: string | null) => {
+      if (!g) return null;
+      const idx = allGroupNames.indexOf(g);
+      return idx >= 0 ? sampleGroupPalette[idx % sampleGroupPalette.length] : null;
+    };
+
+    const orderedRows = heatmapData.rows.map((r) => ({
+      gene: r.gene,
+      group: r.group,
+      values: colIndices.map((ci) => r.values[ci] ?? 0),
+    }));
 
     let minVal = -zlim;
     let maxVal = zlim;
     if (cfg.heatmap.scale === "none") {
       minVal = Infinity;
       maxVal = -Infinity;
-      for (const r of heatmapData.rows) {
+      for (const r of orderedRows) {
         for (const v of r.values) {
           if (!Number.isFinite(v)) continue;
           if (v < minVal) minVal = v;
@@ -198,8 +243,17 @@
       padT,
       cellW,
       cellH,
-      samples: heatmapData.samples.map((s) => ({ raw: s, display: sampleDisplay(s) })),
-      rows: heatmapData.rows,
+      samples: colIndices.map((ci) => {
+        const raw = heatmapData.samples[ci];
+        const grp = sampleGroupLookup[raw] ?? null;
+        return {
+          raw,
+          display: sampleDisplay(raw),
+          group: grp,
+          groupColor: sampleGroupColorOf(grp),
+        };
+      }),
+      rows: orderedRows,
       colorOf,
       groupColorOf,
       minVal,
@@ -218,7 +272,9 @@
     if (!heatmapData || heatmapData.samples.length === 0 || !heatmapData.correlation?.length) {
       return null;
     }
-    const n = heatmapData.samples.length;
+    const colIndices = heatmapSampleResolution.indices;
+    const n = colIndices.length;
+    if (n === 0) return null;
     const cell = Math.max(26, Math.min(54, Math.floor(360 / Math.max(n, 1))));
     const padL = 96;
     const padT = 82;
@@ -227,9 +283,13 @@
     const W = padL + n * cell + padR;
     const H = padT + n * cell + padB;
 
+    const matrix: number[][] = colIndices.map((ri) =>
+      colIndices.map((ci) => heatmapData.correlation?.[ri]?.[ci] ?? Number.NaN),
+    );
+
     let minR = 1;
     for (let i = 0; i < n; i += 1) {
-      const corrRow = heatmapData.correlation[i];
+      const corrRow = matrix[i];
       if (!corrRow) continue;
       for (let j = 0; j < n; j += 1) {
         const val = corrRow[j];
@@ -252,8 +312,11 @@
       padT,
       cell,
       minR,
-      samples: heatmapData.samples.map((s) => ({ raw: s, display: sampleDisplay(s) })),
-      matrix: heatmapData.correlation,
+      samples: colIndices.map((ci) => {
+        const raw = heatmapData.samples[ci];
+        return { raw, display: sampleDisplay(raw) };
+      }),
+      matrix,
       colorOf,
     };
   });
@@ -479,14 +542,25 @@
           {#each selectedHeatmapGeo.samples as sp, ci (sp.raw)}
             <text
               x={selectedHeatmapGeo.padL + ci * selectedHeatmapGeo.cellW + selectedHeatmapGeo.cellW / 2}
-              y={selectedHeatmapGeo.padT - 8}
+              y={selectedHeatmapGeo.padT - 14}
               font-size="10"
               text-anchor="start"
               fill={INTERACTIVE_CHART_COLORS.ink}
-              transform={`rotate(-35, ${selectedHeatmapGeo.padL + ci * selectedHeatmapGeo.cellW + selectedHeatmapGeo.cellW / 2}, ${selectedHeatmapGeo.padT - 8})`}
+              transform={`rotate(-35, ${selectedHeatmapGeo.padL + ci * selectedHeatmapGeo.cellW + selectedHeatmapGeo.cellW / 2}, ${selectedHeatmapGeo.padT - 14})`}
             >
               {sp.display}
             </text>
+            {#if sp.groupColor}
+              <rect
+                x={selectedHeatmapGeo.padL + ci * selectedHeatmapGeo.cellW}
+                y={selectedHeatmapGeo.padT - 8}
+                width={selectedHeatmapGeo.cellW - 0.5}
+                height="6"
+                fill={sp.groupColor}
+              >
+                <title>{sp.group}</title>
+              </rect>
+            {/if}
           {/each}
 
           {#each selectedHeatmapGeo.rows as row, ri (row.gene + ri)}
@@ -551,6 +625,18 @@
           {/each}
         </svg>
       </div>
+
+      {#if heatmapSampleResolution.missingCount > 0}
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/30 bg-warning/10 px-2.5 py-1.5 text-caption2 text-text">
+          <span>{t("rnaseq.interactiveSamplesOutdated", { count: heatmapSampleResolution.missingCount })}</span>
+          {#if onRenderRequest}
+            <button type="button" class="mynx-btn h-6 px-2 text-caption2" onclick={onRenderRequest}>
+              <IconPlayerPlay size={11} stroke={1.8} aria-hidden="true" />
+              {t("rnaseq.renderNow")}
+            </button>
+          {/if}
+        </div>
+      {/if}
 
       <div class="flex min-h-6 flex-wrap items-center gap-2 text-footnote text-text-secondary">
         {#if hoveredCell}
@@ -669,7 +755,9 @@
               {rowSp.display}
             </text>
             {#each corrHeatmapGeo.samples as colSp, ci (colSp.raw)}
-              {@const rVal = corrHeatmapGeo.matrix[ri]?.[ci] ?? 0}
+              {@const rawR = corrHeatmapGeo.matrix[ri]?.[ci]}
+              {@const hasR = typeof rawR === "number" && Number.isFinite(rawR)}
+              {@const rVal = hasR ? rawR : 0}
               {@const isHov =
                 hoveredCorr?.rowSample === rowSp.display && hoveredCorr?.colSample === colSp.display}
               <rect
@@ -695,13 +783,25 @@
                   fill={INTERACTIVE_CHART_COLORS.ink}
                   pointer-events="none"
                 >
-                  {rVal.toFixed(2)}
+                  {hasR ? rVal.toFixed(2) : "—"}
                 </text>
               {/if}
             {/each}
           {/each}
         </svg>
       </div>
+      {#if heatmapSampleResolution.missingCount > 0}
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/30 bg-warning/10 px-2.5 py-1.5 text-caption2 text-text">
+          <span>{t("rnaseq.interactiveSamplesOutdated", { count: heatmapSampleResolution.missingCount })}</span>
+          {#if onRenderRequest}
+            <button type="button" class="mynx-btn h-6 px-2 text-caption2" onclick={onRenderRequest}>
+              <IconPlayerPlay size={11} stroke={1.8} aria-hidden="true" />
+              {t("rnaseq.renderNow")}
+            </button>
+          {/if}
+        </div>
+      {/if}
+
       <div class="flex min-h-6 flex-wrap items-center gap-2 text-footnote text-text-secondary">
         {#if hoveredCorr}
           <span class="font-semibold text-text">

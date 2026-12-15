@@ -3583,6 +3583,17 @@ html[data-ui-style] .mynx-column-resizer.mynx-column-resizer--edge-start:is(:hov
   background: color-mix(in srgb, var(--color-accent) 60%, transparent);
 }
 
+/* Match the floating nav rail's vertical inset (52px top, 8px bottom) and stop
+   the hover/focus hairline at its corner radius tangents so it never pokes out. */
+html[data-ui-style] .mynx-shell-body > .mynx-column-resizer--edge-start {
+  margin-block: 52px 8px;
+}
+
+html[data-ui-style] .mynx-shell-body > .mynx-column-resizer--edge-start::before {
+  inset-block: var(--mynx-radius-panel);
+  border-radius: 999px;
+}
+
 /* Chat sessions sidebar: the drag track IS the boundary — one hairline that
    turns accent on hover/focus. The aside draws no border of its own. */
 

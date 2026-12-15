@@ -20,6 +20,8 @@ import {
   groupResultFigures,
   inferGroupsFromSamples,
   joinPath,
+  normalizeGroupSpec,
+  orderedGroupsForSpec,
   parentDir,
   parseGeneList,
   parsePastedColumn,
@@ -28,6 +30,7 @@ import {
   renameMapKey,
   replicationRegimeOf,
   requiredPackagesForConfig,
+  resolveHeatmapSampleOrder,
   RNA_SEQ_REQUIRED_PACKAGES,
   sanitizeComparisonName,
   validComparisonsOf,
@@ -578,5 +581,51 @@ describe("scientific design & gallery helpers", () => {
       "hiRPE D28",
       "hiRPE D42",
     ]);
+  });
+
+  it("handles heatmap group inclusion, custom drag ordering, and interactive sample resolution", () => {
+    const groups = {
+      Control: ["C1", "C2"],
+      CaseA: ["A1", "A2"],
+      CaseB: ["B1", "B2"],
+    };
+    const names = Object.keys(groups);
+
+    // Default null spec includes all groups in original order
+    expect(orderedGroupsForSpec(names, null)).toEqual([
+      { group: "Control", included: true },
+      { group: "CaseA", included: true },
+      { group: "CaseB", included: true },
+    ]);
+
+    // Custom subset and reordered spec keeps custom order first, excluded groups last
+    const custom = orderedGroupsForSpec(names, ["CaseB", "Control"]);
+    expect(custom).toEqual([
+      { group: "CaseB", included: true },
+      { group: "Control", included: true },
+      { group: "CaseA", included: false },
+    ]);
+
+    // All included in default order normalizes back to null; reordered all stays an explicit array
+    expect(normalizeGroupSpec(orderedGroupsForSpec(names, null), names)).toBeNull();
+    expect(
+      normalizeGroupSpec(
+        [
+          { group: "CaseB", included: true },
+          { group: "Control", included: true },
+          { group: "CaseA", included: true },
+        ],
+        names,
+      ),
+    ).toEqual(["CaseB", "Control", "CaseA"]);
+
+    // Interactive sample column resolution filters and reorders samples according to group spec
+    const available = ["C1", "C2", "A1", "A2", "B1", "B2"];
+    const resolved = resolveHeatmapSampleOrder(available, groups, ["CaseB", "Control"]);
+    expect(resolved).toEqual({ indices: [4, 5, 0, 1], missingCount: 0 });
+
+    // Missing samples (e.g. re-enabled group not in cached matrix) are reported cleanly
+    const partial = resolveHeatmapSampleOrder(["C1", "C2"], groups, ["CaseB", "Control"]);
+    expect(partial).toEqual({ indices: [0, 1], missingCount: 2 });
   });
 });

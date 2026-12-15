@@ -708,7 +708,7 @@
                         ? 'text-danger'
                         : 'text-accent'}"
                     >
-                      {term.nes !== null ? term.nes.toFixed(2) : "—"}
+                      {term.nes != null && Number.isFinite(term.nes) ? term.nes.toFixed(2) : "—"}
                     </td>
                   {/if}
                   <td class="mynx-num px-2 py-1.5 text-right">{formatSci(term.padj)}</td>

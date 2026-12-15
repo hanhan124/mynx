@@ -1095,3 +1095,112 @@ export function buildReproducibleRScript(
   }
   return `${lines.join("\n")}\n`;
 }
+
+export interface GroupOrderEntry {
+  group: string;
+  included: boolean;
+}
+
+/**
+ * Resolve the ordered list of groups and inclusion flags from a heatmap/PCA
+ * `samples` spec (`null` = all configured groups in default order).
+ */
+export function orderedGroupsForSpec(
+  groupNames: string[],
+  spec: string[] | null | undefined,
+): GroupOrderEntry[] {
+  if (!spec || spec.length === 0) {
+    return groupNames.map((group) => ({ group, included: true }));
+  }
+  const groupSet = new Set(groupNames);
+  const included: string[] = [];
+  const seen = new Set<string>();
+  for (const item of spec) {
+    if (groupSet.has(item) && !seen.has(item)) {
+      seen.add(item);
+      included.push(item);
+    }
+  }
+  // If spec contains only individual sample names (legacy manual JSON), show all groups as included
+  if (included.length === 0) {
+    return groupNames.map((group) => ({ group, included: true }));
+  }
+  const excluded = groupNames.filter((group) => !seen.has(group));
+  return [
+    ...included.map((group) => ({ group, included: true })),
+    ...excluded.map((group) => ({ group, included: false })),
+  ];
+}
+
+/**
+ * Normalize an edited group order/inclusion list back to the contract `samples`
+ * field: returns `null` when all groups are included in their default order, or
+ * the exact ordered list of included group names otherwise.
+ */
+export function normalizeGroupSpec(
+  items: GroupOrderEntry[],
+  defaultGroups: string[],
+): string[] | null {
+  const selected = items.filter((item) => item.included).map((item) => item.group);
+  if (selected.length === 0) return null;
+  if (
+    selected.length === defaultGroups.length &&
+    selected.every((group, idx) => group === defaultGroups[idx])
+  ) {
+    return null;
+  }
+  return selected;
+}
+
+/**
+ * Map a heatmap `samples` spec (group names and/or sample names) into ordered
+ * column indices against the available sample columns in a loaded matrix.
+ */
+export function resolveHeatmapSampleOrder(
+  availableSamples: string[],
+  groups: Record<string, string[]>,
+  spec: string[] | null | undefined,
+): { indices: number[]; missingCount: number } {
+  const indexBySample = new Map<string, number>();
+  availableSamples.forEach((sample, idx) => indexBySample.set(sample, idx));
+
+  if (!spec || spec.length === 0) {
+    return {
+      indices: availableSamples.map((_, idx) => idx),
+      missingCount: 0,
+    };
+  }
+
+  const expanded: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of spec) {
+    const members = Object.prototype.hasOwnProperty.call(groups, entry)
+      ? groups[entry]
+      : [entry];
+    for (const sample of members) {
+      if (!seen.has(sample)) {
+        seen.add(sample);
+        expanded.push(sample);
+      }
+    }
+  }
+
+  const indices: number[] = [];
+  let missingCount = 0;
+  for (const sample of expanded) {
+    const idx = indexBySample.get(sample);
+    if (idx !== undefined) {
+      indices.push(idx);
+    } else {
+      missingCount += 1;
+    }
+  }
+
+  if (indices.length === 0) {
+    return {
+      indices: availableSamples.map((_, idx) => idx),
+      missingCount,
+    };
+  }
+  return { indices, missingCount };
+}

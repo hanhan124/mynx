@@ -1176,7 +1176,7 @@ export async function startRun(
   if (typeof runCfg.overall_heatmap.top_n === "number") {
     runCfg.overall_heatmap.top_n = clampI(runCfg.overall_heatmap.top_n, 2000, 1);
   }
-  if (runCfg.overall_heatmap.n_clusters !== null) {
+  if (runCfg.overall_heatmap.n_clusters != null) {
     const nc = clampI(runCfg.overall_heatmap.n_clusters, 0, 0);
     runCfg.overall_heatmap.n_clusters = nc >= 2 ? nc : null;
   }

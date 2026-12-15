@@ -24,6 +24,7 @@
   import type { SelectedHeatmapJob } from "../../lib/contracts/generated/rnaseq/SelectedHeatmapJob.js";
   import type { Side } from "../../lib/contracts/generated/rnaseq/Side.js";
   import type { VolcanoLabelMode } from "../../lib/contracts/generated/rnaseq/VolcanoLabelMode.js";
+  import GroupOrderPicker from "./GroupOrderPicker.svelte";
   import InteractiveFigureCanvas from "./InteractiveFigureCanvas.svelte";
   import { resultFileUrl, rnaseqReadHeatmapData, rnaseqReadPcaData } from "./client.js";
   import {
@@ -353,28 +354,6 @@
   function setClusterGenes(name: string, raw: string): void {
     updateConfig((draft) => {
       draft.gene_clusters[name] = parseGeneList(raw);
-    });
-  }
-
-  function toggleJobSample(jobIndex: number, group: string): void {
-    updateConfig((draft) => {
-      const job = draft.selected_heatmaps[jobIndex];
-      if (!job) return;
-      const current = job.samples ?? [];
-      const next = current.includes(group)
-        ? current.filter((item) => item !== group)
-        : [...current, group];
-      job.samples = next.length > 0 ? next : null;
-    });
-  }
-
-  function toggleOverallSample(group: string): void {
-    updateConfig((draft) => {
-      const current = draft.overall_heatmap.samples ?? [];
-      const next = current.includes(group)
-        ? current.filter((item) => item !== group)
-        : [...current, group];
-      draft.overall_heatmap.samples = next.length > 0 ? next : null;
     });
   }
 
@@ -1750,23 +1729,14 @@
         </label>
 
         {#if groupNames.length > 0}
-          <div class="flex flex-col gap-1">
-            <span class="text-footnote text-text-secondary">{t("rnaseq.includeGroupsOptional")}</span>
-            <div class="flex flex-wrap gap-1">
-              {#each groupNames as group (group)}
-                <button
-                  type="button"
-                  aria-pressed={(cfg.overall_heatmap.samples ?? []).includes(group)}
-                  class="mynx-chip {(cfg.overall_heatmap.samples ?? []).includes(group)
-                    ? 'border-accent bg-accent/10 text-accent'
-                    : ''}"
-                  onclick={() => toggleOverallSample(group)}
-                >
-                  {group}
-                </button>
-              {/each}
-            </div>
-          </div>
+          <GroupOrderPicker
+            {groupNames}
+            groupsMap={cfg.groups}
+            samples={cfg.overall_heatmap.samples ?? null}
+            clusterColumns={cfg.heatmap.cluster_columns}
+            onSamplesChange={(next) => (cfg.overall_heatmap.samples = next)}
+            onClusterColumnsChange={(next) => (cfg.heatmap.cluster_columns = next)}
+          />
         {/if}
 
         {@render toggleRow(
@@ -2032,11 +2002,6 @@
                   t("rnaseq.clusterRows"),
                 )}
                 {@render toggleRow(
-                  job.options.cluster_columns ?? false,
-                  (next) => (cfg.selected_heatmaps[ji].options.cluster_columns = next),
-                  t("rnaseq.clusterColumns"),
-                )}
-                {@render toggleRow(
                   job.options.show_row_dend ?? true,
                   (next) => (cfg.selected_heatmaps[ji].options.show_row_dend = next),
                   t("rnaseq.showRowDend"),
@@ -2063,22 +2028,15 @@
                   t("rnaseq.showClusterNames"),
                 )}
                 {#if groupNames.length > 0}
-                  <div class="flex flex-col gap-1">
-                    <span class="text-caption2 text-text-secondary">{t("rnaseq.includeGroupsOptional")}</span>
-                    <div class="flex flex-wrap gap-1">
-                      {#each groupNames as group (group)}
-                        <button
-                          type="button"
-                          class="mynx-chip {(job.samples ?? []).includes(group)
-                            ? 'border-accent bg-accent/10 text-accent'
-                            : ''}"
-                          onclick={() => toggleJobSample(ji, group)}
-                        >
-                          {group}
-                        </button>
-                      {/each}
-                    </div>
-                  </div>
+                  <GroupOrderPicker
+                    {groupNames}
+                    groupsMap={cfg.groups}
+                    samples={job.samples ?? null}
+                    clusterColumns={job.options.cluster_columns ?? false}
+                    onSamplesChange={(next) => (cfg.selected_heatmaps[ji].samples = next)}
+                    onClusterColumnsChange={(next) =>
+                      (cfg.selected_heatmaps[ji].options.cluster_columns = next)}
+                  />
                 {/if}
               </div>
             </details>
